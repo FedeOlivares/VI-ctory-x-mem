@@ -20,6 +20,7 @@ pub use victory_gpu::frames_begun;
 pub use victory_gpu::node_probe;
 
 pub mod modules;
+pub mod rainrange;
 mod registry;
 pub mod runtime;
 
@@ -34,6 +35,8 @@ pub use victory_gpu::pipeline::known as known_pipelines;
 /// Renderer port #2's switch and marks, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;
+#[cfg(windows)]
+pub use victory_gpu::slotfree;
 #[cfg(windows)]
 pub use victory_gpu::um::require as require_unified_memory;
 

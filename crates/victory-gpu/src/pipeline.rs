@@ -35,6 +35,11 @@ const PIPELINE_IIDS: [Iid; 4] = [
     PAGEABLE_IIDS[2],
 ];
 
+#[cfg(windows)]
+pub fn feed_watchdog_at(at: usize) {
+    make::feed_watchdog_at(at);
+}
+
 #[repr(C)]
 pub(crate) struct Bytecode {
     code: *const u8,

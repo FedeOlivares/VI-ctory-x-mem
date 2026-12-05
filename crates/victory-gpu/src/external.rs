@@ -70,6 +70,7 @@ impl Recording<'_> {
                 depth,
                 motion,
                 frame,
+                camera: crate::framegen::read_camera(),
             },
         );
     }
@@ -117,6 +118,24 @@ pub struct FrameInputs {
     pub flags: u32,
     pub depth_desc: [u32; 8],
     pub motion_desc: [u32; 8],
+}
+
+/// The title's camera for the frame being drawn, read from its viewport
+/// record on the thread recording the upscaler dispatch.
+#[derive(Clone, Copy, Debug)]
+pub struct Camera {
+    /// Row-major camera-to-world matrix (rows: right, up, back, position).
+    pub matrix: [[f32; 4]; 4],
+    pub near: f32,
+    pub far: f32,
+    pub fov_degrees: f32,
+    pub aspect: f32,
+}
+
+/// Installs the callback that reads the title's active camera for frame
+/// generation.
+pub fn set_camera_source(source: fn() -> Option<Camera>) {
+    crate::framegen::set_camera_source(source);
 }
 
 /// Turns on AMD frame generation from `amd_fidelityfx_framegeneration_dx12.dll`

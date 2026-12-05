@@ -7,6 +7,9 @@ use crate::{Console, Unimplemented};
 #[cfg(windows)]
 #[path = "fsr.rs"]
 mod fsr;
+#[cfg(windows)]
+#[path = "hooks.rs"]
+mod hooks;
 
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
@@ -425,6 +428,7 @@ pub fn run(
         // 0xffff in is_free_node (+0xad52e2).
         // SAFETY: as above.
         unsafe { victory_loader::range_allocator::apply(image.base(), size) };
+        hooks::install(&hash, image.base());
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

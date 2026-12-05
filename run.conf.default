@@ -49,6 +49,11 @@ VICTORY_FSR=
 # label: FSR 4 for the game's upscaler
 VICTORY_FSR_HOST=
 
+# FSR RCAS sharpening strength (0.0: off, up to 1.0).
+# choices: 0.0|0.2|0.4|0.6|0.8|1.0
+# label: FSR sharpening
+VICTORY_FSR_SHARPNESS=0.0
+
 # AMD frame generation on top of FSR 4. Set it together with
 # VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1 and VICTORY_UI_PLANE=3840x2160:
 # without them the interface glitches and fewer frames are rendered.
@@ -236,6 +241,11 @@ VICTORY_POOL_MOVE=1
 # Share GPU-written mips with compatible placed views.
 # label: Share GPU-written mips
 VICTORY_PLACED_COPIED=
+
+# Drop the finest 1 or 2 streamed texture mip bands to reduce VRAM use (0: full detail).
+# choices: 0|1|2
+# label: Texture mip drop
+VICTORY_MIP_DROP=0
 
 # Keep individual GPU-written mips through deferred uploads.
 # label: Keep GPU-written mips
