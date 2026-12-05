@@ -117,6 +117,16 @@ left, closes, prepares them and opens again. Leave it alone until then.
 
 Saves, caches and logs all stay in the `local/` folder inside this one.
 
+## Desktop launcher
+
+If you prefer a desktop UI over terminal commands, install the native GNOME/Libadwaita Flatpak launcher:
+
+```sh
+./install-launcher.sh
+```
+
+It runs `./run.sh`, `./setup.sh`, and `./build.sh` inside your checkout without bundling drivers or touching an existing `run.conf`, adds a plain-English `run.conf` editor, checks shader and pipeline caches with safe pruning, offers opt-in hardware recommendations, and checks hourly for repository updates. See [launcher/README.md](launcher/README.md) for details.
+
 ## Updating
 
 ```sh

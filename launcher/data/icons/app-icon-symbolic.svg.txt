@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 16x16 GNOME symbolic icon for VIctory Launcher. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <path d="M3 1C1.892 1 1 1.892 1 3v10c0 1.108.892 2 2 2h10c1.108 0 2-.892 2-2V3c0-1.108-.892-2-2-2zm0 2h10v10H3zm1.5 1.5L7.1 11.5h1.8l2.6-7H9.8L8 9.6 6.2 4.5z" fill="#222222"/>
+</svg>
