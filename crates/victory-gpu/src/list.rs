@@ -216,7 +216,7 @@ fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
 pub(crate) struct Detached {
     host: crate::host::HostList,
     _uploads: Vec<Upload>,
-    _state: crate::draw::State,
+    _state: Option<crate::draw::State>,
 }
 
 #[cfg(windows)]
@@ -229,7 +229,9 @@ impl Detached {
     /// has completed, without waiting for the lag its host list is reset
     /// after (`crate::host::BURY_LAG`): the slots ran out at ~10k draws a frame.
     pub(crate) fn release_tables(&mut self) {
-        self._state.tables_done();
+        if let Some(state) = &mut self._state {
+            state.tables_done();
+        }
     }
 }
 
@@ -259,6 +261,21 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// profile cpu-1), and the most upload memory they may keep between them.
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+
+/// Cleared draw states of recycled lists, keeping their internal vector and
+/// hash-map capacities so detached lists do not re-grow them every recording.
+#[cfg(windows)]
+static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn spare_state() -> crate::draw::State {
+    SPARE_STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_default()
+}
 
 #[cfg(windows)]
 pub(crate) static TRIMMED_LISTS: std::sync::atomic::AtomicU64 =
@@ -322,7 +339,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     ) in lists.into_iter().enumerate()
     {
         // The descriptor slots and the upload memory its commands named.
-        drop(_state);
+        if let Some(mut state) = _state {
+            state.reset(std::ptr::null());
+            let mut spares = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            if spares.len() < IDLE_MOST.0 {
+                spares.push(state);
+            }
+        }
         drop(_uploads);
         if !ran.contains(&i)
             || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0
@@ -403,6 +426,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     };
+    let open = crate::query::hand_over(current);
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -421,6 +445,7 @@ fn cut(this: This, wait: ValueWait) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
+        crate::query::take_over(host, open);
     }
 }
 
@@ -484,7 +509,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let state = std::mem::replace(
+            &mut *list.state.lock().unwrap_or_else(|e| e.into_inner()),
+            spare_state(),
+        );
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -494,7 +522,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     Detached {
                         host: part.host,
                         _uploads: Vec::new(),
-                        _state: Default::default(),
+                        _state: None,
                     },
                 )
             })
@@ -504,7 +532,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             Detached {
                 host,
                 _uploads: uploads,
-                _state: state,
+                _state: Some(state),
             },
         ));
         let mut last = None;
@@ -550,8 +578,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             };
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+            let state = std::mem::replace(
+                &mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()),
+                spare_state(),
+            );
             (host, uploads, state)
         };
         order.push(taken.len());
@@ -560,7 +590,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             Detached {
                 host,
                 _uploads: uploads,
-                _state: state,
+                _state: Some(state),
             },
         ));
     }
@@ -682,7 +712,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         borrow_recording: false,
         #[cfg(windows)]
         state: {
-            let mut state = crate::draw::State::default();
+            let mut state = spare_state();
             state.set_pipeline(pipeline);
             std::sync::Mutex::new(state)
         },
@@ -1683,35 +1713,68 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _ = (this, x, y, z, flags);
 }
 
-/// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
-/// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+/// `BeginQuery(heap, type, index)`: occlusion queries run on the host
+/// (`crate::query`).
+extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(windows)]
+    if let Some(host) = host_list(this) {
+        crate::query::begin(host, heap, kind, index);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, kind, index);
+}
+
+/// `EndQuery(heap, type, index)`, likewise.
+extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(windows)]
+    if let Some(host) = host_list(this) {
+        crate::query::end(host, heap, kind, index);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, kind, index);
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
-/// each query's result into the buffer once the list has run. Timestamps
-/// (type 2) are the GPU clock then; occlusion counts (0) say a million
-/// samples passed and binary occlusion (1) visible, so nothing is culled
-/// by a query.
-/// shortcut: no query runs on the host GPU; results are plausible values,
-/// not measured ones (time spans come out as the submission's length).
+/// each query's result into the buffer once the list has run. Occlusion
+/// counts (0) of an occlusion heap come from the host GPU (`crate::query`);
+/// timestamps (type 2) are the GPU clock then; occlusion counts of an
+/// unowned heap say a million samples passed and binary occlusion (1)
+/// visible, so nothing is culled by a query.
 extern "system" fn resolve_queries(
     this: This,
-    _heap: This,
+    heap: This,
     kind: u32,
-    _first: u32,
+    first: u32,
     count: u32,
     buffer: This,
     offset: u64,
 ) {
-    const OCCLUSION: u32 = 0;
-    const BINARY: u32 = 1;
-    const TIMESTAMP: u32 = 2;
-    const PIPELINE_STATISTICS: u32 = 3;
+    use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, OLD, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
+    if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
+        let Some(end) = offset.checked_add(at.len() as u64 * 8) else {
+            return;
+        };
+        if end > size {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(list) = host_list(this) {
+            list.queries().hold(answers);
+        }
+        #[cfg(not(windows))]
+        let _ = answers;
+        for (i, &from) in at.iter().enumerate() {
+            // SAFETY: inside the buffer, checked above.
+            let to = unsafe { data.add((offset + i as u64 * 8) as usize) };
+            defer_write(this, to as u64, Written::Answer(from), 8);
+        }
+        return;
+    }
     let (what, bytes) = match kind {
-        OCCLUSION => (Written::Value(1 << 20), 8),
+        OCCLUSION => (Written::Value(OLD), 8),
         BINARY => (Written::Value(1), 8),
         TIMESTAMP => (Written::GpuTimestamp, 8),
         PIPELINE_STATISTICS => (Written::Value(0), 88),
@@ -1753,49 +1816,68 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _ = this;
 }
 
-/// Pipeline syncs: waits for earlier work and cache flushes, at the top or
-/// bottom of the pipe `(flags, control, address, size)`. The host orders
-/// nothing between dispatches by itself: what shaders wrote is waited for
-/// here as at the title's barriers (the ray-tracing structure builder has
-/// no other wait between its stages).
-/// (Arguments may be what earlier shaders wrote from here on:
-/// `State::synced`.)
-extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+/// Pipeline syncs: cache write-back/invalidate (slot 129, vt+0x418 on newer
+/// lists) and wait for earlier work (slot 130, vt+0x420).
+///
+/// The cache action records nothing when the console BVH builder is off (host
+/// barriers already make shader memory visible); when the builder runs we keep
+/// the UAV barrier because its stages have no other barrier between them.
+extern "system" fn sync_cache(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
-    {
-        with_state(this, |_, state| state.synced(crate::waits::SHADERS));
-        if let Some(list) = host_list(this) {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            #[cfg(feature = "diagnostics")]
-            crate::waits::count(crate::waits::Count::Syncs);
-            #[cfg(feature = "diagnostics")]
-            {
-                // The shapes of the title's calls, each once.
-                static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> =
-                    std::sync::Mutex::new(Vec::new());
-                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                let shape = (flags, control, address == 0);
-                if seen.len() < 64 && !seen.contains(&shape) {
-                    seen.push(shape);
-                    tracing::info!(
-                        flags = format_args!("{flags:#x}"),
-                        control = format_args!("{control:#x}"),
-                        address = format_args!("{address:#x}"),
-                        size = format_args!("{size:#x}"),
-                        "a pipeline sync"
-                    );
-                }
-                crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
-            }
-            // SAFETY: the same layout; no resource named.
-            let barrier =
-                unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.barriers(&[barrier]) };
-            list.waited_mem(crate::waits::SHADERS);
-        }
+    if crate::pipeline::builder_runs() {
+        sync_uav(this, flags, control, address, size);
     }
     let _ = (this, flags, control, address, size);
+}
+
+/// Wait for earlier work (slot 130, vt+0x420): a global UAV barrier.
+///
+/// An enhanced `ALL -> ALL / COMMON -> COMMON` global barrier lowers on RADV
+/// to full EOP CB/DB + L2 flushes; the UAV barrier matches the baseline path
+/// while `sync_cache` (`0x418`) remains a no-op when the BVH builder is off.
+extern "system" fn sync_wait(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    #[cfg(windows)]
+    sync_uav(this, flags, control, address, size);
+    #[cfg(not(windows))]
+    let _ = (this, flags, control, address, size);
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn note_sync(flags: u32, control: u32, address: u64, size: u64) {
+    crate::waits::count(crate::waits::Count::Syncs);
+    // The shapes of the title's calls, each once.
+    static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let shape = (flags, control, address == 0);
+    if seen.len() < 64 && !seen.contains(&shape) {
+        seen.push(shape);
+        tracing::info!(
+            flags = format_args!("{flags:#x}"),
+            control = format_args!("{control:#x}"),
+            address = format_args!("{address:#x}"),
+            size = format_args!("{size:#x}"),
+            "a pipeline sync"
+        );
+    }
+    crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+}
+
+#[cfg(windows)]
+fn sync_uav(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    with_state(this, |_, state| state.synced(crate::waits::SHADERS));
+    if let Some(list) = host_list(this) {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        #[cfg(feature = "diagnostics")]
+        note_sync(flags, control, address, size);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (flags, control, address, size);
+        // SAFETY: the same layout; no resource named.
+        let barrier =
+            unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        // SAFETY: an open list.
+        unsafe { list.list.barriers(&[barrier]) };
+        list.waited_mem(crate::waits::SHADERS);
+    }
 }
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
@@ -1826,12 +1908,11 @@ impl Upload {
 /// same address; null on failure. The title's BVH builder puts
 /// its instance descriptions there (and wrote through our old
 /// `E_NOTIMPL` as a pointer).
-extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
-    let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size)
-        .ok()
-        .and_then(|s| s.checked_add(align))
-    else {
+extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    // Both arguments are 32-bit in the console ABI; reading them as u64 picks
+    // up garbage upper register halves.
+    let align = (alignment as usize).max(16);
+    let Some(len) = (size as usize).checked_add(align) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
@@ -1903,6 +1984,9 @@ mod state {
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+    }
+    pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
+        with_binding(this, |s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_binding(this, |s| s.set_heaps(items(heaps, count)));
@@ -1980,6 +2064,23 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
+        // SAFETY: the title passes a handle or null.
+        let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+        if count <= 8 {
+            let mut stack = [0u64; 8];
+            let n = if handles.is_null() { 0 } else { count as usize };
+            if one_range != 0 && n > 0 {
+                // SAFETY: the title passes the first handle.
+                let first = unsafe { *handles };
+                for (i, slot) in stack[..n].iter_mut().enumerate() {
+                    *slot = first + 128 * i as u64;
+                }
+            } else if n > 0 {
+                stack[..n].copy_from_slice(items(handles, count));
+            }
+            with_state(this, |list, s| s.set_targets(list, &stack[..n], depth));
+            return;
+        }
         let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
@@ -1987,8 +2088,6 @@ mod state {
         } else {
             items(handles, count).to_vec()
         };
-        // SAFETY: the title passes a handle or null.
-        let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
         with_state(this, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
@@ -2072,6 +2171,7 @@ mod state {
     pub(super) use super::ignored_state as scissors;
     pub(super) use super::ignored_state as stencil_ref;
     pub(super) use super::ignored_state as depth_bounds;
+    pub(super) use super::ignored_state as quad_mask;
     pub(super) use super::ignored_state as targets;
     pub(super) use super::ignored_state as topology;
     pub(super) use super::ignored_state as vertex_buffers;
@@ -2146,6 +2246,9 @@ extern "system" fn execute_indirect(
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
+        if let Some(list) = host_list_held(this) {
+            crate::query::drawn(list, false);
+        }
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
@@ -2592,15 +2695,15 @@ const METHODS: [(usize, *const ()); 52] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (28, begin_query as *const ()),            // 0xe0 BeginQuery
+    (29, end_query as *const ()),              // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310
     (99, driver_hint as *const ()),            // 0x318
-    // Pipeline syncs at the top and bottom of the pipe, 0x408 and 0x410.
-    (129, sync as *const ()),
-    (130, sync as *const ()),
+    // Pipeline syncs: cache action (0x418) and wait for earlier work (0x420).
+    (129, sync_cache as *const ()),
+    (130, sync_wait as *const ()),
     (137, reset_x as *const ()), // 0x448
 ];
 
@@ -2617,12 +2720,11 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`:
+/// quad sample mask (16 sample-enable bits per pixel of a 2x2 quad), cleared
+/// on the next pipeline set.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, state::quad_mask as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

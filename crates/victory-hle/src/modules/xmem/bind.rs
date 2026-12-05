@@ -4,16 +4,23 @@ use super::*;
 enum Mode {
     Open,
     Replace,
+    Unchanged,
     Close,
     Empty,
 }
 
 fn mode(physical: &Physical, op: &Op) -> Mode {
-    match (physical.views.contains_key(&op.at), op.slice.is_some()) {
-        (true, true) => Mode::Replace,
-        (true, false) => Mode::Close,
-        (false, true) => Mode::Open,
-        (false, false) => Mode::Empty,
+    match (physical.views.get(&op.at), &op.slice) {
+        (Some(existing), Some(wanted))
+            if Arc::ptr_eq(&existing.section, &wanted.section)
+                && existing.index == wanted.index =>
+        {
+            Mode::Unchanged
+        }
+        (Some(_), Some(_)) => Mode::Replace,
+        (Some(_), None) => Mode::Close,
+        (None, Some(_)) => Mode::Open,
+        (None, None) => Mode::Empty,
     }
 }
 
@@ -29,7 +36,7 @@ fn compatible(first: &Op, next: &Op, n: usize) -> bool {
 }
 
 fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
-    if mode == Mode::Empty {
+    if mode == Mode::Empty || mode == Mode::Unchanged {
         return true;
     }
     let base = ops[0].at;

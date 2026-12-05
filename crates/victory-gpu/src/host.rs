@@ -1473,6 +1473,8 @@ pub(crate) struct HostList {
     /// Stages that executed in this list since the last wait covering them
     /// (initialized to `ALL_WORK` at list start for cross-list safety).
     ran: std::sync::atomic::AtomicU8,
+    /// Host occlusion query segments recorded on this list.
+    queries: crate::query::OnList,
     /// Stages that may have written since the last memory barrier covering
     /// them (not cleared by execution-only WAR barriers).
     dirty: std::sync::atomic::AtomicU8,
@@ -4180,6 +4182,7 @@ impl Host {
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 ran: std::sync::atomic::AtomicU8::new(crate::waits::ALL_WORK),
+                queries: crate::query::OnList::default(),
                 dirty: std::sync::atomic::AtomicU8::new(crate::waits::ALL_WORK),
                 had_copies: std::sync::atomic::AtomicBool::new(false),
                 title_kind: std::sync::atomic::AtomicU8::new(0),
@@ -5215,8 +5218,13 @@ impl Host {
 }
 
 impl HostList {
+    pub(crate) fn queries(&self) -> &crate::query::OnList {
+        &self.queries
+    }
+
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        crate::query::close(self);
         // Planes noted late by a use no draw or dispatch followed: their
         // pass is `twins_to_depth`'s.
         self.plane_late
@@ -5284,6 +5292,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        crate::query::reset(self);
         self.arena_uses.store(false, Ordering::Release);
         self.ran.store(crate::waits::ALL_WORK, Ordering::Relaxed);
         self.dirty.store(crate::waits::ALL_WORK, Ordering::Relaxed);
@@ -5658,7 +5667,9 @@ impl HostList {
         let Some(plane) = &twin.plane else { return };
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
-        record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        crate::query::outside(self, || {
+            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        });
         self.ran(crate::waits::DRAWS);
         self.settle(plane, UNORDERED_ACCESS);
     }
@@ -8698,7 +8709,7 @@ impl Host {
             copy.keep(texture);
             if p.direct.is_some() {
                 if let Some(i) = slot
-                    && format == DXGI_FORMAT_R8G8B8A8_UNORM
+                    && crate::framegen::supports_format(format)
                     && let Some(shown) = self.present_direct(
                         p,
                         i,
@@ -9088,14 +9099,9 @@ impl Host {
         let fg = direct.as_mut()?;
         let same_size =
             [desc.Width as u32, desc.Height] == display && rect == [0, 0, display[0], display[1]];
-        let rgba8 = matches!(
-            desc.Format,
-            DXGI_FORMAT_R8G8B8A8_TYPELESS
-                | DXGI_FORMAT_R8G8B8A8_UNORM
-                | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-        );
+        let same_fmt = crate::framegen::same_family(desc.Format, *format);
         let scene_view = crate::compose::view(desc);
-        if !(same_size && rgba8) && scene_view.is_none() {
+        if !(same_size && same_fmt) && scene_view.is_none() {
             return None;
         }
         if *direct_composer_failed {
@@ -9103,7 +9109,7 @@ impl Host {
             return None;
         }
         if direct_composer.is_none() {
-            match crate::compose::Composer::new(self, DXGI_FORMAT_R8G8B8A8_UNORM) {
+            match crate::compose::Composer::new(self, *format) {
                 Ok(c) => *direct_composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "FidelityFX frame generation (direct): no composer; real frames only");
@@ -9152,12 +9158,12 @@ impl Host {
                 display,
                 rect,
                 // The interface goes over S, whatever format the title's frame is in.
-                DXGI_FORMAT_R8G8B8A8_UNORM,
+                *format,
             )
         });
         // An interface the generator would have to take apart goes into S.
         let scene_over = overlay.filter(|_| ui.is_none());
-        let copyable = same_size && rgba8 && scene_over.is_none();
+        let copyable = same_size && same_fmt && scene_over.is_none();
         let ui = ui.or_else(|| fg.clear_ui(self, copy, display))?;
         let shader_read = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
         let pixel_read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -9249,7 +9255,7 @@ impl Host {
             *format,
         );
         ui.finish(copy);
-        let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let fmt = *format;
         let present = D3D12_RESOURCE_STATE_PRESENT;
         let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
         let real_state = crate::framegen::REAL_STATE;
@@ -9266,7 +9272,7 @@ impl Host {
                         self,
                         at,
                         list,
-                        [(from, rgba), (ui.texture(), rgba)],
+                        [(from, fmt), (ui.texture(), fmt)],
                         to,
                         (display[0], display[1]),
                         full,

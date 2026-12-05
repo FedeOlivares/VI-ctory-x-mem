@@ -503,6 +503,8 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs.
     pub(crate) root_uavs: Vec<(u8, u32)>,
     pub(crate) page_param: Option<u32>,
+    /// Bitset of title root slots whose user data carries `USER_VIEW_BIAS`.
+    biased: [u64; 4],
 }
 
 impl Stage {
@@ -510,6 +512,11 @@ impl Stage {
         self.shader
             .translated()
             .expect("host pipelines are made from translated shaders")
+    }
+
+    #[inline]
+    pub(crate) fn is_biased(&self, slot: u8) -> bool {
+        (self.biased[usize::from(slot >> 6)] >> (slot & 63)) & 1 != 0
     }
 }
 
@@ -529,6 +536,10 @@ pub(crate) struct HostPipeline {
     /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// Target sample count (1 for compute or single-sample graphics).
+    pub(crate) samples: u32,
+    /// Pipeline sample mask (`u32::MAX` for compute).
+    pub(crate) sample_mask: u32,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -619,6 +630,12 @@ impl HostPipeline {
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
+            let mut biased = [0u64; 4];
+            for u in &t.user_data {
+                if u.root == victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_BIAS) {
+                    biased[usize::from(u.slot >> 6)] |= 1u64 << (u.slot & 63);
+                }
+            }
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -626,6 +643,7 @@ impl HostPipeline {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 page_param: None,
+                biased,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -801,6 +819,8 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                samples: 1,
+                sample_mask: u32::MAX,
                 state: String::new(),
             });
         }
@@ -864,6 +884,8 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                samples: g.samples.Count.max(1),
+                sample_mask: g.sample_mask,
                 state: String::new(),
             });
         }
@@ -993,6 +1015,8 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            samples: g.samples.Count.max(1),
+            sample_mask: g.sample_mask,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

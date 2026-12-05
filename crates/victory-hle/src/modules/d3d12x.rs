@@ -37,6 +37,14 @@ fn host_gpu_failed(what: &str) -> ! {
     unreachable!("the process has ended")
 }
 
+/// Feeds the title's watchdog heartbeat while host pipelines compile or wait.
+pub fn feed_watchdog_at(at: usize) {
+    #[cfg(windows)]
+    victory_gpu::pipeline::feed_watchdog_at(at);
+    #[cfg(not(windows))]
+    let _ = at;
+}
+
 /// Translates `container` into the cache ([`use_shader_cache`]) ahead of
 /// any run: whether it was there already, or why it does not translate.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {

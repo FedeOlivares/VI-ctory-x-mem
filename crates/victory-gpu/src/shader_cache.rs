@@ -292,6 +292,11 @@ fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     if victory_shader::emit::sick::applies_to(container) {
         key = blake3::derive_key(&victory_shader::emit::sick::revision(), build);
     }
+    let by_hash = victory_shader::emit::by_hash::rule_key(container);
+    if by_hash != 0 {
+        let ctx = format!("victory by_hash {by_hash:016x}");
+        key = blake3::derive_key(&ctx, &key);
+    }
     [&key[..], container].concat()
 }
 

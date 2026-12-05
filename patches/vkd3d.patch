@@ -1,5 +1,5 @@
 diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
-index 08b9e26..2d05ef8 100644
+index 08b9e26..e7a66f6 100644
 --- a/libs/vkd3d/device.c
 +++ b/libs/vkd3d/device.c
 @@ -116,6 +116,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
@@ -107,7 +107,16 @@ index 08b9e26..2d05ef8 100644
  static void vkd3d_compute_shader_interface_key(struct d3d12_device *device)
  {
      /* This key needs to hold all state which could potentially affect shader compilation.
-@@ -10413,6 +10435,9 @@ static void vkd3d_compute_shader_interface_key(struct d3d12_device *device)
+@@ -10342,6 +10364,8 @@ static void vkd3d_compute_shader_interface_key(struct d3d12_device *device)
+     key = hash_fnv1_iterate_u32(key, device->d3d12_caps.options1.WaveLaneCountMin);
+     key = hash_fnv1_iterate_u32(key, device->d3d12_caps.options1.WaveLaneCountMax);
+     key = hash_fnv1_iterate_u32(key, device->bindless_state.flags);
++    /* Invalidate cached SPIR-V after adding TypedBuffer thread-group coherence. */
++    key = hash_fnv1_iterate_u32(key, 0x54425546u);
+ 
+     if (d3d12_device_use_descriptor_heap(device))
+     {
+@@ -10413,6 +10437,9 @@ static void vkd3d_compute_shader_interface_key(struct d3d12_device *device)
          key = hash_fnv1_iterate_string(key, env);
      }
  
@@ -117,7 +126,7 @@ index 08b9e26..2d05ef8 100644
      device->shader_interface_key = key;
  }
  
-@@ -10729,6 +10754,9 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
+@@ -10729,6 +10756,9 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
      d3d12_device_caps_init(device);
  
      vkd3d_init_shader_extensions(device);

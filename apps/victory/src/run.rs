@@ -7,6 +7,9 @@ use crate::{Console, Unimplemented};
 #[cfg(windows)]
 #[path = "fsr.rs"]
 mod fsr;
+#[cfg(windows)]
+#[path = "hooks.rs"]
+mod hooks;
 
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
@@ -425,13 +428,28 @@ pub fn run(
         // 0xffff in is_free_node (+0xad52e2).
         // SAFETY: as above.
         unsafe { victory_loader::range_allocator::apply(image.base(), size) };
+        hooks::install(&hash, image.base());
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
     victory_loader::report_crashes();
-    victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
+    #[cfg(windows)]
+    victory_hle::modules::kernel::report_host_aborts();
+    #[cfg(windows)]
+    victory_hle::modules::placement::start();
+    victory_loader::set_before_thread_shutdown(|| {
+        victory_loader::dualsense::shutdown();
+        victory_hle::known_pipelines::flush();
+    });
+    struct DualSenseGuard;
+    impl Drop for DualSenseGuard {
+        fn drop(&mut self) {
+            victory_loader::dualsense::shutdown();
+        }
+    }
+    let _dualsense_guard = DualSenseGuard;
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     #[cfg(windows)]
     hang_watch();
@@ -450,6 +468,11 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: imports are bound; from here on we run title code.
+    #[cfg(windows)]
+    let main = unsafe {
+        Arc::new(image).spawn_main_with(dlls, victory_hle::modules::placement::title_thread)?
+    };
+    #[cfg(not(windows))]
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
         .join()

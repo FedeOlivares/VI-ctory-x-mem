@@ -3242,6 +3242,32 @@ impl HostHeap {
         }
     }
 
+    /// Slot `index` now views `resource` (a borrowed ref): skips the COM
+    /// `AddRef`/`Release` when the slot already keeps the same host resource.
+    fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
+        if index < self.count {
+            crate::host::image_fence::published(Some(resource));
+        }
+        let Some(slot) = self.kept.get(index as usize) else {
+            return;
+        };
+        let old = {
+            use windows::core::Interface;
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().map(Interface::as_raw) == Some(resource.as_raw()) {
+                return;
+            }
+            #[cfg(feature = "diagnostics")]
+            if crate::gpuvm::on() {
+                crate::gpuvm::publish(std::ptr::from_ref(self) as usize, index, Some(resource));
+            }
+            slot.replace(resource.clone())
+        };
+        if let Some(old) = old {
+            crate::host::retire_resource(old);
+        }
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         if index < self.count {
@@ -3364,7 +3390,7 @@ impl HostHeap {
         }
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, Some(resource.clone()));
+        self.keep_shown(index, resource);
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -3395,7 +3421,7 @@ impl HostHeap {
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_shown(index, buffer);
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3438,7 +3464,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_shown(index, buffer);
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -4155,6 +4181,7 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] =
 /// no raw view. An AMD descriptor of a raw buffer is its address (48 bits),
 /// its bytes and flags; only one that says just that is changed, and only
 /// where what the handle points at is the descriptor. False: not moved.
+#[cfg(test)]
 pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) -> bool {
     // (Off dwords too, as the typed view it stands for begins there: a view
     // of 16 bit values at an odd one.)
@@ -4192,6 +4219,7 @@ pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, 
 /// The bytes a buffer view the host takes ([`buffer_view_ok`]) shows as a raw
 /// view (first dword, dwords, and the bytes past that dword it begins: a raw
 /// view begins on 16 bytes); of a buffer of `width` bytes.
+#[cfg(test)]
 fn twin_window(
     format: DXGI_FORMAT,
     first: u64,
@@ -4347,6 +4375,32 @@ fn mirrored_uav(
     Some(Some(buffer))
 }
 
+/// How many of `count` elements of `element` bytes from `first` on lie in
+/// `width` bytes: the console lets a view reach past its buffer's end, the
+/// host refuses one (and the slot was left null: every read of it zero). A
+/// view with no element inside keeps its count (and is refused).
+fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
+    let room = (width / element.max(1)).saturating_sub(first);
+    match u32::try_from(room) {
+        Ok(0) | Err(_) => count,
+        Ok(room) => count.min(room),
+    }
+}
+
+/// The typed format a typed shader view of a typeless 32-bit-channel format is
+/// made in: its float counterpart. The host refuses typeless typed views, while
+/// translated shaders declare typed buffers with float channels and a 32-bit
+/// load converts nothing regardless of number format.
+fn typeless_as_float(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    Some(match format {
+        DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R32G32B32_TYPELESS => DXGI_FORMAT_R32G32B32_FLOAT,
+        DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
+        _ => return None,
+    })
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
@@ -4401,6 +4455,14 @@ fn buffer_srv(
             Flags: D3D12_BUFFER_SRV_FLAG_RAW,
         };
     }
+    let typed = window.is_none() && {
+        // SAFETY: a buffer view's union member.
+        let b = unsafe { desc.Anonymous.Buffer };
+        b.StructureByteStride == 0 && b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 == 0
+    };
+    if typed && let Some(float) = typeless_as_float(desc.Format) {
+        desc.Format = float;
+    }
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
@@ -4415,13 +4477,15 @@ fn buffer_srv(
         }
         buffer.FirstElement += offset / element;
     }
+    let width = shadow.width();
+    let unit = if window.is_some() { 4 } else { element };
+    buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (
         buffer.FirstElement,
         buffer.NumElements,
         buffer.StructureByteStride,
     );
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-    let width = shadow.width();
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -4457,32 +4521,6 @@ fn buffer_srv(
             host.device
                 .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin)
         };
-    } else if let Some(twin) = twin {
-        let window = twin_window(desc.Format, first, count, stride, raw, width);
-        if let Some((first, count, by)) = window {
-            desc.Format = DXGI_FORMAT_R32_TYPELESS;
-            desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
-                FirstElement: first,
-                NumElements: count,
-                StructureByteStride: 0,
-                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-            };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device
-                    .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
-            if by > 0
-                && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr)
-                    && move_raw(twin, start, count.saturating_mul(4), by))
-            {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
-            }
-        } else {
-            null_buffer_view(twin);
-        }
     }
     Some(Some(shadow.buffer.clone()))
 }
@@ -4573,6 +4611,10 @@ fn buffer_uav(
         buffer.FirstElement += offset / element;
     }
     buffer.CounterOffsetInBytes = 0;
+    // SAFETY: a live buffer.
+    let width = unsafe { shadow.buffer.GetDesc() }.Width;
+    let unit = if window.is_some() { 4 } else { element };
+    buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (
         buffer.FirstElement,
         buffer.NumElements,
@@ -4584,8 +4626,6 @@ fn buffer_uav(
         // refused by `buffer_view_ok` and left null, runs 15 and 16.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
-    // SAFETY: a live buffer.
-    let width = unsafe { shadow.buffer.GetDesc() }.Width;
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -4625,46 +4665,141 @@ fn buffer_uav(
                 twin,
             )
         };
-    } else if let Some(twin) = twin {
-        let window = twin_window(desc.Format, first, count, stride, raw, width);
-        if let Some((first, count, by)) = window {
-            desc.Format = DXGI_FORMAT_R32_TYPELESS;
-            desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
-                FirstElement: first,
-                NumElements: count,
-                StructureByteStride: 0,
-                CounterOffsetInBytes: 0,
-                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-            };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device.CreateUnorderedAccessView(
-                    &shadow.buffer,
-                    None::<&ID3D12Resource>,
-                    Some(&desc),
-                    twin,
-                );
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
-            if by > 0
-                && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr)
-                    && move_raw(twin, start, count.saturating_mul(4), by))
-            {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
-            }
-        } else {
-            null_buffer_view(twin);
-        }
     }
     Some(Some(shadow.buffer.clone()))
+}
+
+/// Pure mip/slice bounds check for [`in_texture`].
+fn in_texture_bounds(mips: u32, depth: u32, words: &[u32; 10], at: usize, unordered: bool) -> bool {
+    let within =
+        |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
+    let dimension = words[1];
+    if unordered {
+        let mip = words[at];
+        match dimension {
+            // Texture1D, Texture2D.
+            2 | 4 => mip < mips,
+            // Their arrays.
+            3 | 5 => mip < mips && within(words[at + 1], words[at + 2], depth),
+            // Texture3D: slices of the mip.
+            8 => mip < mips && within(words[at + 1], words[at + 2], (depth >> mip.min(31)).max(1)),
+            _ => true,
+        }
+    } else {
+        match dimension {
+            // Texture1D, Texture2D, Texture3D, a cube.
+            2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
+            // Texture1D and Texture2D arrays.
+            3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
+            _ => true,
+        }
+    }
+}
+
+/// Whether the mips and slices a view names are ones `texture` has.
+/// The console accepts views past a texture's mip/slice count, whereas the host
+/// maps them onto foreign memory and triggers GPU MMU faults on access.
+fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    let mips = u32::from(d.MipLevels).max(1);
+    let depth = u32::from(d.DepthOrArraySize).max(1);
+    let ok = in_texture_bounds(mips, depth, words, at, unordered);
+    if !ok {
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            tracing::warn!(
+                unordered,
+                view = ?words,
+                width = d.Width,
+                height = d.Height,
+                depth_or_array = d.DepthOrArraySize,
+                mips = d.MipLevels,
+                format = d.Format.0,
+                "texture view of a mip or slice its host texture does not have left null"
+            );
+        }
+    }
+    ok
+}
+
+/// A view's description as dwords.
+fn view_words<T>(desc: &T) -> [u32; 10] {
+    let mut words = [0u32; 10];
+    let n = std::mem::size_of::<T>().min(40);
+    // SAFETY: plain data of at most 40 bytes copied into ten dwords.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            std::ptr::from_ref(desc).cast::<u8>(),
+            words.as_mut_ptr().cast::<u8>(),
+            n,
+        )
+    };
+    words
+}
+
+/// Whether the host supports typed unordered access views in `format`.
+fn typed_store(format: u32) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // Fast lock-free cache for standard DXGI formats (0..160):
+    // 0 = unknown, 1 = unsupported, 2 = supported.
+    static FAST: [AtomicU8; 160] = [const { AtomicU8::new(0) }; 160];
+    if let Some(cell) = FAST.get(format as usize) {
+        let cached = cell.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached == 2;
+        }
+    }
+    static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
+        if let Some(cell) = FAST.get(format as usize) {
+            cell.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+        }
+        return ok;
+    }
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    let ok = host().is_some_and(|h| {
+        // SAFETY: a plain query into a struct of its size.
+        unsafe {
+            h.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+        }
+        .is_ok()
+            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+    });
+    known.push((format, ok));
+    if let Some(cell) = FAST.get(format as usize) {
+        cell.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+    }
+    ok
+}
+
+/// Whether an unordered view in `format` can be made (any other view can):
+/// a host without typed stores to that format removes the device for one.
+fn stores(format: u32, unordered: bool) -> bool {
+    if !unordered || typed_store(format) {
+        return true;
+    }
+    once!(
+        format,
+        "unordered texture view in a format the host cannot store: writes dropped"
+    );
+    false
 }
 
 /// Whether the host can make a shader (or unordered access) view of
 /// `texture` in `format` (none: the texture's own). The console allows any
 /// view; the host refuses (and removes the device for) views without the
 /// resource's permission, of typed depth, and in another format than a
-/// typed resource's. A view of a typed texture in another format of its
+/// typed resource's. A view in a format the texture was made castable to
+/// (`casts`) keeps it. A view of a typed texture in another format of its
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
@@ -4673,6 +4808,7 @@ fn fits(
     mut format: Option<&mut DXGI_FORMAT>,
     unordered: bool,
     castable_r9g9b9e5: bool,
+    casts: &[u32],
 ) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -4707,12 +4843,16 @@ fn fits(
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
     if view == 0 {
-        return !typeless;
+        return !typeless && stores(own, unordered);
     }
     // Relaxed format casting: R32_UINT / R32_TYPELESS UAV texture viewed
-    // directly as R9G9B9E5_SHAREDEXP SRV (preserve the cast view format).
+    // directly as R9G9B9E5_SHAREDEXP SRV, or any castable format passed to
+    // CreateCommittedResource3.
     if !unordered && castable_r9g9b9e5 && view == 67 && (own == 42 || own == 39) {
         return true;
+    }
+    if view != own && casts.contains(&view) {
+        return stores(view, unordered);
     }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
@@ -4720,7 +4860,7 @@ fn fits(
         if let Some(format) = format {
             *format = d.Format;
         }
-        return true;
+        return stores(own, unordered);
     }
     if family(view) != family(own) {
         once!(view, own, "view format of another family");
@@ -4730,8 +4870,9 @@ fn fits(
         && !typeless
     {
         *format = d.Format;
+        return stores(own, unordered);
     }
-    true
+    stores(view, unordered)
 }
 
 /// The title's unordered access view of a depth texture, as a view of the
@@ -4974,7 +5115,13 @@ fn make_descriptor(
                         }
                     }
                 }
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, cast_r9g9b9e5) {
+                if !fits(
+                    texture,
+                    desc.as_mut().map(|d| &mut d.Format),
+                    false,
+                    cast_r9g9b9e5,
+                    &copy.casts,
+                ) {
                     return None;
                 }
                 // A host copy that begins at a later level than the title's
@@ -4985,6 +5132,11 @@ fn make_descriptor(
                     // SAFETY: a live resource.
                     let own_mips = u32::from(unsafe { texture.GetDesc() }.MipLevels);
                     from_base(desc, copy.base, own_mips);
+                }
+                if let Some(d) = &desc
+                    && !in_texture(texture, &view_words(d), 4, false)
+                {
+                    return None;
                 }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
@@ -5005,7 +5157,7 @@ fn make_descriptor(
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
-            let Some(texture) = crate::resource::host_resource(resource) else {
+            let Some(copy) = crate::resource::host_copy(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
                         buffer_uav(data as u64, len, uav_desc(desc), at, twin)
@@ -5037,18 +5189,22 @@ fn make_descriptor(
                     let twin = crate::resource::twin_plane_resource(resource)?;
                     Some((twin, twin_uav(twin, desc.as_ref())?))
                 });
-            let texture = match twin {
+            let (texture, casts): (ID3D12Resource, &[u32]) = match twin {
                 Some((twin, view)) => {
                     desc = Some(view);
-                    twin
+                    (twin.clone(), &[])
                 }
-                None => texture,
+                None => (copy.texture.clone(), &copy.casts),
             };
-            let texture = texture.clone();
             if shared {
                 crate::host::image_fence::before(&texture);
             }
-            if !fits(&texture, desc.as_mut().map(|d| &mut d.Format), true, false) {
+            if !fits(&texture, desc.as_mut().map(|d| &mut d.Format), true, false, casts) {
+                return None;
+            }
+            if let Some(d) = &desc
+                && !in_texture(&texture, &view_words(d), 2, true)
+            {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
@@ -5961,6 +6117,52 @@ mod tests {
         assert_eq!(twin_window(u32s, 1, 10, 0, false, 4096), Some((1, 10, 0)));
         assert_eq!(twin_window(u16s, 1, 3, 0, false, 4096), Some((0, 2, 2)));
         assert_eq!(twin_window(u32s, 1, 10, 0, false, 4), None);
+    }
+
+    #[test]
+    fn buffer_view_clamping_and_typeless_float_conversion() {
+        assert_eq!(elements_inside(2, 10, 4, 32), 6);
+        assert_eq!(elements_inside(0, 4, 4, 32), 4);
+        assert_eq!(elements_inside(8, 4, 4, 32), 4);
+        assert_eq!(
+            typeless_as_float(DXGI_FORMAT_R32G32B32A32_TYPELESS),
+            Some(DXGI_FORMAT_R32G32B32A32_FLOAT)
+        );
+        assert_eq!(
+            typeless_as_float(DXGI_FORMAT_R32_TYPELESS),
+            Some(DXGI_FORMAT_R32_FLOAT)
+        );
+        assert_eq!(typeless_as_float(DXGI_FORMAT_R8G8B8A8_TYPELESS), None);
+    }
+
+    #[test]
+    fn texture_view_mip_and_slice_bounds_reject_oob() {
+        // SRV Texture2D: dimension 4, most_detailed_mip at [4], mip_levels at [5].
+        let mut srv = [0u32; 10];
+        srv[1] = 4;
+        srv[4] = 1;
+        srv[5] = 3;
+        assert!(in_texture_bounds(4, 1, &srv, 4, false));
+        assert!(!in_texture_bounds(3, 1, &srv, 4, false));
+        srv[5] = u32::MAX;
+        assert!(in_texture_bounds(2, 1, &srv, 4, false));
+        // UAV Texture2DArray: dimension 5, mip at [2], first_slice at [3], size at [4].
+        let mut uav = [0u32; 10];
+        uav[1] = 5;
+        uav[2] = 0;
+        uav[3] = 2;
+        uav[4] = 4;
+        assert!(in_texture_bounds(1, 6, &uav, 2, true));
+        assert!(!in_texture_bounds(1, 5, &uav, 2, true));
+        // UAV Texture3D: depth shrinks per mip.
+        let mut uav3d = [0u32; 10];
+        uav3d[1] = 8;
+        uav3d[2] = 2;
+        uav3d[3] = 0;
+        uav3d[4] = 2;
+        assert!(in_texture_bounds(4, 8, &uav3d, 2, true));
+        uav3d[4] = 3;
+        assert!(!in_texture_bounds(4, 8, &uav3d, 2, true));
     }
 
     /// What a slot is made as is made beside the heap and copied in whole: the

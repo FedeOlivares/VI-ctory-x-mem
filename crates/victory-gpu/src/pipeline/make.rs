@@ -378,6 +378,47 @@ fn screens_first() -> bool {
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
+/// Title threads currently blocked waiting for a host pipeline.
+static IN_WAIT: AtomicU64 = AtomicU64::new(0);
+/// Address of the title's 8-byte watchdog heartbeat timestamp (0 if unknown).
+static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers the title's watchdog heartbeat address and starts the background
+/// feeder thread that bumps it every 500 ms while pipelines are compiling or a
+/// title thread is waiting for one, preventing the 30 s hang watchdog kill.
+pub(crate) fn feed_watchdog_at(at: usize) {
+    HEARTBEAT.store(at, Ordering::Release);
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("victory-watchdog-feed".into())
+            .spawn(|| {
+                let mut fed = false;
+                loop {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let at = HEARTBEAT.load(Ordering::Acquire);
+                    if at != 0
+                        && (WAITING.load(Ordering::Relaxed) != 0
+                            || IN_WAIT.load(Ordering::Relaxed) != 0)
+                    {
+                        // SAFETY: verified per-build address of the title's
+                        // 8-byte watchdog timestamp in mapped writable data;
+                        // the watchdog only checks whether the value changed.
+                        unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
+                        if !fed {
+                            fed = true;
+                            tracing::info!(
+                                "watchdog: feeding title heartbeat while pipelines are being made"
+                            );
+                        }
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "watchdog: could not start heartbeat feeder thread");
+        }
+    });
+}
 
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
@@ -420,11 +461,13 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 }
 
 fn join(p: &Pending, budget: Duration) {
+    IN_WAIT.fetch_add(1, Ordering::Relaxed);
     let (lock, done) = &DONE;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
     let _ = done
         .wait_timeout_while(held, budget, |_| p.made.get().is_none())
         .unwrap_or_else(|e| e.into_inner());
+    IN_WAIT.fetch_sub(1, Ordering::Relaxed);
 }
 
 pub(crate) fn ready_for_dispatch(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -532,6 +575,7 @@ fn wait(p: &Pending, frame: u64) {
         }
         waited.waiting += 1;
     }
+    IN_WAIT.fetch_add(1, Ordering::Relaxed);
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -551,6 +595,7 @@ fn wait(p: &Pending, frame: u64) {
             .0;
     }
     drop(held);
+    IN_WAIT.fetch_sub(1, Ordering::Relaxed);
     {
         let mut waited = waited_of.lock().unwrap_or_else(|e| e.into_inner());
         let waited = waited.as_mut().expect("set above");

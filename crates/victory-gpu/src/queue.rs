@@ -342,11 +342,36 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
+    /// The answer of a title occlusion query at this address (`crate::query`),
+    /// as the lists that counted it left it.
+    Answer(usize),
+    /// Into the layer's own memory (`crate::query`'s answers): this value.
+    Own(u64),
+    /// Into the layer's own memory: atomically add the qword at this address
+    /// of a mapped host query read-back buffer kept until the list resets.
+    Add(usize),
 }
 
 impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at`.
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
+        match self {
+            Written::Own(v) => {
+                // SAFETY: an aligned `AtomicU64` in `crate::query::Answers`
+                // held by the list until reset.
+                unsafe { &*at.cast::<AtomicU64>() }.store(v, Ordering::Release);
+                return;
+            }
+            Written::Add(from) => {
+                // SAFETY: a qword in a persistently mapped host readback buffer
+                // held by the list until reset, and an aligned `AtomicU64` in
+                // `crate::query::Answers`.
+                let n = unsafe { std::ptr::read_volatile(from as *const u64) };
+                unsafe { &*at.cast::<AtomicU64>() }.fetch_add(n, Ordering::AcqRel);
+                return;
+            }
+            _ => {}
+        }
         let value = match self {
             Written::Value(v) => v,
             Written::GpuTimestamp => {
@@ -360,6 +385,8 @@ impl Written {
                 stamp(now, at as usize)
             }
             Written::SystemTimestamp => system_timestamp(),
+            Written::Answer(from) => crate::query::landed(from),
+            Written::Own(_) | Written::Add(_) => return,
         };
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::timeline::told("written when its list had run", at as usize, value);

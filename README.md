@@ -374,6 +374,8 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_FULLSCREEN=1` | Borderless full screen |
 | `VICTORY_FULLSCREEN_RES=2560x1440` | Its size, if not the screen's |
 | `VICTORY_FSR=quality` | FSR 4 (`quality`, `balanced`, `performance`) to the `VICTORY_OUTPUT` size, after `./setup.sh fsr4` |
+| `VICTORY_FSR_SHARPNESS=0.0` | FSR RCAS sharpening strength (`0.0` to `1.0`, off at `0.0`) |
+| `VICTORY_MIP_DROP=0` | Drop the finest `0`, `1` or `2` streamed mip bands across all streamed textures (`0`: default full detail) |
 | `VICTORY_FRAME_INTERVAL_MS=33` | Frame pacing: `33` caps at about 30 fps for steadier frame times, `10` leaves the frame rate uncapped here |
 | `VICTORY_BVH_BUILDER=0` | No ray tracing |
 | `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
@@ -382,6 +384,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
 | `VICTORY_STATIC_VRAM=0` | Keep static write-combined pools (`1w`/`5w`) as 64 KiB paged pools instead of contiguous 2 MiB-aligned VRAM allocations when card room has at least 2 GiB headroom |
 | `VICTORY_CROSS_QUEUE_JOIN=0` | On by default (`1`): joins ready submissions across console queues (Direct and Compute) into one `ExecuteCommandLists` batch. Can hurt frame rate badly on Ryzen 5800X3D and RDNA 4 (RX 9000) setups — set to `0` there to restrict joining to one queue at a time |
+| `VICTORY_CORES=fast` | CPU thread placement (`fast`, `title`, `free`). Default `fast` binds title threads to the highest-L3 / fastest core class on hybrid or dual-CCD CPUs (leaving background workers free) and passes title affinity through untouched on uniform single-CCD CPUs; `free` drops all title affinity masks; `title` maps Xbox cores 0–13 onto distinct physical cores on ≥14-core CPUs |
 | `VICTORY_SSBO_VECTORIZE=0` | Keep `robustBufferAccess2` on SSBOs/UBOs instead of relaxing them to `VK_EXT_pipeline_robustness` `ROBUST_BUFFER_ACCESS_EXT` in `vkd3d-proton` (changes the pipeline cache key; off reuses the unvectorized cache) |
 | `VICTORY_PAGES_SEEN=1` | Title memory the card was shown and the processor never touched moves to the card too. Off by default |
 | `VICTORY_PAGE_AUDIT=1` | Measurement: a page that goes to the card is summed, and summed again from the card when the processor first reaches it or it comes down; the `page touches:` line counts the pages the card changed. Touch waits are longer with it, and pages move whole (as with `VICTORY_PAGE_COPIES=0`). Off by default |
@@ -436,14 +439,16 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_EARLY_DEPTH=0` | On by default: emit `ForceEarlyDepthStencil` on every pixel shader that asks for early depth without exporting depth/stencil/coverage (`0`: cell-window prepass only). Changes the shader cache key |
 | `VICTORY_CACHE_PRUNE=1` | Off by default: have `victory shaders` remove translations unused for 14+ days and `victory warm` remove older pipeline-cache key folders (keeping the newest) |
 | `VICTORY_BENCH=rt`, `VICTORY_BENCH=nort` | A benchmark run with fixed settings (4K, FSR quality, ray tracing on or off) that closes itself after `VICTORY_BENCH_MINUTES` (5); results in `local/benchmark/`. The `F1` menu's benchmark rows start the same run |
+| `VICTORY_KEYS=1` | Log game-side keyboard events as the title reads them |
 | `VICTORY_KEYS_FILE=<file>` | Diagnostics build: holds the keys the file names, to drive a running game from a shell |
 | `VICTORY_DSP_CONVOLVE=0` | On by default: disable mono audio DSP convolutions (falls back to short pass-through / silence) to isolate DSP CPU load |
 | `VICTORY_DSP_ASYNC=0` | On by default: convolutions complete on a DSP thread of ours, beside the title's mixing thread, as on the console's coprocessor. 0 runs them on the title's thread when submitted. See docs/AUDIO-STUTTER.md |
 | `VICTORY_APU_THREADS=<n>` | Threads decoding Opus (`xapu`), default a quarter of the cores, 2-4; a stream's commands in order, streams at once. 0 decodes on the title's thread when queued. See docs/AUDIO-STUTTER.md |
 | `VICTORY_DSP_DUMP=1` | Saves each distinct impulse response the game hands the audio DSP (phone and radio voices, reverbs) to `local/dsp/`, for `tools/dsp-ir.py` to work out their layout |
 
-To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=63`
-for the default passes and `VICTORY_SHADER_OPT=191` to add the experimental
+To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=319`
+for the default passes (which include write-free buffer / host-table `FIXED`
+reuse) and `VICTORY_SHADER_OPT=447` to add the experimental `DOM_LOADS`
 pass. The shader cache keys include this setting. Compare the same capture
 with warm pipelines and check both the resulting image and GPU frame time.
 

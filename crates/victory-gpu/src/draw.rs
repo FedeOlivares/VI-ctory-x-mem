@@ -477,6 +477,104 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
         .collect()
 }
 
+/// Which root parameter binding sits in a [`Had`] cache slot.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arg {
+    Srv = 1,
+    Cbv = 2,
+    Uav = 3,
+    Table = 4,
+    Constants = 5,
+}
+
+#[derive(Default)]
+struct Had {
+    kind: u8,
+    value: u64,
+    words: Vec<u32>,
+}
+
+/// What was last sent to the host command list for each bind point (graphics /
+/// compute) and root parameter under the currently set root signature:
+/// vkd3d-proton marks parameters dirty unconditionally on every `Set*Root*`
+/// call, so skipping identical bindings avoids redundant descriptor/constant
+/// flushes across consecutive draws.
+#[derive(Default)]
+struct Sent {
+    had: [Vec<Had>; 2],
+}
+
+impl Sent {
+    fn begin(&mut self, compute: bool) {
+        self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+    }
+
+    fn forget(&mut self, compute: bool, param: u32) {
+        if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
+            h.kind = 0;
+        }
+    }
+
+    fn at(&mut self, compute: bool, param: u32) -> &mut Had {
+        let had = &mut self.had[usize::from(compute)];
+        if had.len() <= param as usize {
+            had.resize_with(param as usize + 1, Had::default);
+        }
+        &mut had[param as usize]
+    }
+
+    /// Sets the view address or descriptor table handle `value` at `param`
+    /// unless the host list already has it bound there.
+    unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
+        let had = self.at(compute, param);
+        if (had.kind, had.value) == (kind as u8, value) {
+            return;
+        }
+        (had.kind, had.value) = (kind as u8, value);
+        let l = &list.list;
+        // SAFETY: caller guarantees an open list with the matching root signature.
+        unsafe {
+            match (kind, compute) {
+                (Arg::Srv, false) => l.SetGraphicsRootShaderResourceView(param, value),
+                (Arg::Srv, true) => l.SetComputeRootShaderResourceView(param, value),
+                (Arg::Cbv, false) => l.SetGraphicsRootConstantBufferView(param, value),
+                (Arg::Cbv, true) => l.SetComputeRootConstantBufferView(param, value),
+                (Arg::Uav, false) => l.SetGraphicsRootUnorderedAccessView(param, value),
+                (Arg::Uav, true) => l.SetComputeRootUnorderedAccessView(param, value),
+                (Arg::Table, false) => {
+                    l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value })
+                }
+                (Arg::Table, true) => {
+                    l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value })
+                }
+                (Arg::Constants, _) => unreachable!("constants use Sent::constants"),
+            }
+        }
+    }
+
+    /// Sets all root constants `values` at `param` unless identical to what
+    /// the host list already has there.
+    unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
+        let had = self.at(compute, param);
+        if had.kind == Arg::Constants as u8 && had.words == values {
+            return;
+        }
+        had.kind = Arg::Constants as u8;
+        had.words.clear();
+        had.words.extend_from_slice(values);
+        let (l, count) = (&list.list, values.len() as u32);
+        // SAFETY: caller guarantees an open list and `values` covers the parameter.
+        unsafe {
+            if compute {
+                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+            } else {
+                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+            }
+        }
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -531,6 +629,10 @@ pub(crate) struct State {
     /// Graphics, compute.
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
+    /// Root arguments last sent on the host list under `host_roots`.
+    sent: Sent,
+    /// Console quad sample mask (slot 142, vt+0x470), cleared on pipeline set.
+    quad_mask: Option<u64>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -1231,6 +1333,9 @@ impl State {
             ready,
             root_side
         );
+        old.sent.begin(false);
+        old.sent.begin(true);
+        self.sent = std::mem::take(&mut old.sent);
         self.pipeline = pipeline as usize;
     }
 
@@ -1257,6 +1362,41 @@ impl State {
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.rebound(OTHERS, self.pipeline != pipeline as usize);
         self.pipeline = pipeline as usize;
+        self.quad_mask = None;
+    }
+
+    /// Console quad sample mask (slot 142, vt+0x470): 16 sample-enable bits
+    /// per pixel of a 2x2 quad, active until the next pipeline set.
+    pub(crate) fn set_quad_mask(&mut self, mask: u64) {
+        self.quad_mask = Some(mask);
+    }
+
+    /// True when the active quad sample mask disables every sample of all four
+    /// pixels in the 2x2 quad and the first stage writes no UAVs/buffers, so
+    /// the draw produces neither pixels nor side effects.
+    fn masked_out(&self) -> bool {
+        let Some(mask) = self.quad_mask else {
+            return false;
+        };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        let all = if p.samples >= 16 {
+            0xffff
+        } else {
+            (1u32 << p.samples) - 1
+        };
+        let fields = [0, 1, 2, 3].map(|i| ((mask >> (16 * i)) as u32) & all);
+        if fields.iter().all(|&f| f == p.sample_mask & all) {
+            return false;
+        }
+        if fields.iter().any(|&f| f != 0) {
+            return false;
+        }
+        !p.stages.first().is_some_and(|s| {
+            let t = s.translated();
+            t.stores || t.used.iter().any(|u| u.kind == ResourceType::Uav)
+        })
     }
 
     /// The title changed (`changed`) what the next draw or dispatch binds:
@@ -1274,6 +1414,8 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [usize::MAX; 2];
+        self.sent.begin(false);
+        self.sent.begin(true);
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -1502,6 +1644,8 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.sent.begin(false);
+        self.sent.begin(true);
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2021,6 +2165,8 @@ impl State {
             unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
+            self.sent.begin(false);
+            self.sent.begin(true);
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -2041,6 +2187,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            self.sent.begin(compute);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2063,8 +2210,10 @@ impl State {
                 self.rec_audit(&stage.shader.hash, &t.tables, compute);
             }
             if let Some(param) = stage.page_param {
+                // SAFETY: an open list with compute root signature set.
                 unsafe {
-                    l.SetComputeRootUnorderedAccessView(param, list.write_page_target());
+                    self.sent
+                        .set(list, true, param, Arg::Uav, list.write_page_target());
                 }
             }
             STORES.set(true);
@@ -2085,6 +2234,7 @@ impl State {
                     l.SetComputeRootSignature(&p.root);
                     l.SetPipelineState(&p.pso);
                 }
+                self.sent.begin(true);
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
@@ -2201,11 +2351,7 @@ impl State {
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    }
+                    self.sent.constants(list, compute, param, values);
                 }
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -2216,11 +2362,7 @@ impl State {
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
                             unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, m.directory);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, m.directory);
-                                }
+                                self.sent.set(list, compute, param, Arg::Srv, m.directory);
                             }
                         }
                         continue;
@@ -2232,11 +2374,7 @@ impl State {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
-                                }
+                                self.sent.set(list, compute, param, Arg::Srv, gpu);
                             },
                             None => {
                                 once!("a shader picks buffers from a view heap that is not set")
@@ -2255,11 +2393,7 @@ impl State {
                         continue;
                     };
                     // The shader adds the bytes a raw view begins early by.
-                    let biased = srv
-                        && t.host.user_data.iter().any(|u| {
-                            u.slot == slot
-                                && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
-                        });
+                    let biased = srv && stage.is_biased(slot);
                     if tabled {
                         if !self.root_srv_table(list, Some(address), param, compute, biased) {
                             return false;
@@ -2280,12 +2414,13 @@ impl State {
                     }
                     // SAFETY: an open list; the address is in live memory.
                     unsafe {
-                        match (compute, srv) {
-                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
-                            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
-                        }
+                        self.sent.set(
+                            list,
+                            compute,
+                            param,
+                            if srv { Arg::Srv } else { Arg::Cbv },
+                            gpu,
+                        );
                     }
                 }
             }
@@ -2299,11 +2434,7 @@ impl State {
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
                         unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, m.faults);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
-                            }
+                            self.sent.set(list, compute, param, Arg::Uav, m.faults);
                         }
                     }
                     continue;
@@ -2972,11 +3103,7 @@ impl State {
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
+            self.sent.set(list, compute, param, Arg::Table, handle.ptr);
         }
         true
     }
@@ -3054,11 +3181,7 @@ impl State {
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
+            self.sent.set(list, compute, param, Arg::Table, handle.ptr);
         }
         true
     }
@@ -4530,6 +4653,7 @@ impl State {
                     list.list
                         .SetComputeRoot32BitConstant(param, threads[0], word)
                 };
+                self.sent.forget(true, param);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -4585,6 +4709,7 @@ impl State {
             }
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.sent.begin(true);
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
@@ -4875,6 +5000,7 @@ impl State {
         if done {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.sent.begin(true);
         }
     }
 
@@ -5216,6 +5342,10 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
+        if self.masked_out() {
+            crate::query::drawn(list, true);
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
@@ -5258,6 +5388,7 @@ impl State {
                 }
                 Err(_) => false,
             };
+        crate::query::drawn(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5442,6 +5573,10 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        if self.masked_out() {
+            crate::query::drawn(list, true);
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let ready = self.prepare(list, false);
@@ -5481,6 +5616,7 @@ impl State {
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        crate::query::drawn(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5557,6 +5693,10 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        if self.masked_out() {
+            crate::query::drawn(list, true);
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
@@ -5589,6 +5729,7 @@ impl State {
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        crate::query::drawn(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5689,6 +5830,7 @@ impl State {
             crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.sent.begin(true);
         let at = table.place(id, offset, kind).ok()?;
         self.batch = Some(Batch {
             table,
@@ -5783,6 +5925,21 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        const DISPATCH: u32 = 2;
+        let ran = self.execute_indirect_inner(list, (kind, stride, max), arguments, count);
+        if kind != DISPATCH {
+            crate::query::drawn(list, ran);
+        }
+        ran
+    }
+
+    fn execute_indirect_inner(
+        &mut self,
+        list: &HostList,
+        (kind, stride, max): (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -5796,6 +5953,9 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        if kind != DISPATCH && self.masked_out() {
+            return true;
+        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
@@ -5988,6 +6148,7 @@ impl State {
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                self.sent.begin(true);
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,

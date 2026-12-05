@@ -248,6 +248,13 @@ pub fn use_frame_generation(dir: &Path) -> Result<String, String> {
     victory_gpu::external::use_frame_generation(dir)
 }
 
+pub use victory_gpu::external::Camera;
+
+/// Installs the title viewport camera reader used by host frame generation.
+pub fn set_camera_source(source: fn() -> Option<Camera>) {
+    victory_gpu::external::set_camera_source(source);
+}
+
 /// Whether the host's FidelityFX serves the title's.
 pub(crate) fn serving() -> bool {
     HOST.get().is_some()
@@ -378,6 +385,28 @@ fn link(upscale: &mut CreateUpscale, backend: &mut Backend) {
     };
     backend.header.kind = HOST_BACKEND;
     upscale.header.next = &raw mut backend.header;
+}
+
+const FFX_STATE_UNORDERED_ACCESS: u32 = 0x2;
+const FFX_STATE_COMPUTE_READ: u32 = 0x4;
+const HOST_UNORDERED_ACCESS: u32 = 0x8;
+const HOST_COMPUTE_READ: u32 = 0x40;
+
+fn parse_sharpness(raw: Option<&str>) -> f32 {
+    raw.and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.clamp(0.0, 1.0))
+}
+
+fn fsr_sharpness() -> f32 {
+    static SHARPNESS: OnceLock<f32> = OnceLock::new();
+    *SHARPNESS.get_or_init(|| {
+        let s = parse_sharpness(std::env::var("VICTORY_FSR_SHARPNESS").ok().as_deref());
+        if s > 0.0 {
+            tracing::info!(sharpness = s, "FidelityFX: RCAS sharpening enabled");
+        }
+        s
+    })
 }
 
 /// A FidelityFX resource state as the host resource state it means (as the
@@ -661,23 +690,48 @@ fn record_dispatch(
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
     let mut backing_extents = [None; 7];
+    // Inputs/output transitioned to COMPUTE_READ / UNORDERED_ACCESS around the
+    // dispatch (for example reactive & transparency masks the title leaves in
+    // UNORDERED_ACCESS after its mask pass) and restored right afterward.
+    let mut restore: Vec<(*const Object, u32)> = Vec::new();
     for (index, r) in dispatch.resources.iter_mut().enumerate() {
         if r.resource.is_null() {
             continue;
         }
-        if index < 6 && list.prepare_input(r.resource.cast::<Object>()).is_none() {
+        let title_res = r.resource.cast::<Object>();
+        if index < 6 && list.prepare_input(title_res).is_none() {
             once!(
                 warn,
                 index,
                 "FidelityFX input could not be prepared on the title command list"
             );
+            for (res, orig) in restore {
+                let _ = list.texture(res, orig);
+            }
             return PARAMETER;
         }
         let wanted = host_state(r.state);
-        let texture = wanted.and_then(|w| {
-            list.texture(r.resource.cast::<Object>(), w)
-                .filter(|&(_, state)| state == w)
-        });
+        let (need_ffx, need_host) = if index == 6 {
+            (FFX_STATE_UNORDERED_ACCESS, HOST_UNORDERED_ACCESS)
+        } else {
+            (FFX_STATE_COMPUTE_READ, HOST_COMPUTE_READ)
+        };
+        let texture = if let Some(orig_host) = wanted {
+            if r.state & need_ffx == 0
+                && let Some((tex, st)) = list
+                    .texture(title_res, need_host)
+                    .filter(|&(_, st)| st == need_host)
+            {
+                r.state = need_ffx;
+                restore.push((title_res, orig_host));
+                Some((tex, st))
+            } else {
+                list.texture(title_res, orig_host)
+                    .filter(|&(_, state)| state == orig_host)
+            }
+        } else {
+            None
+        };
         let Some((texture, _)) = texture else {
             once!(
                 warn,
@@ -685,6 +739,9 @@ fn record_dispatch(
                 state = r.state,
                 "FidelityFX: a resource has no host texture in its state; the upscaling did not run"
             );
+            for (res, orig) in restore {
+                let _ = list.texture(res, orig);
+            }
             return PARAMETER;
         };
         let desc = unsafe { texture.GetDesc() };
@@ -704,6 +761,9 @@ fn record_dispatch(
                 height = desc.Height,
                 "FidelityFX resource cannot cover the active dispatch rectangle"
             );
+            for (res, orig) in restore {
+                let _ = list.texture(res, orig);
+            }
             return PARAMETER;
         }
         r.resource = texture.as_raw();
@@ -713,9 +773,17 @@ fn record_dispatch(
         // SAFETY: a live texture.
         unsafe { t.GetDesc() }.Format.0
     }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
+    let sharpness = fsr_sharpness();
+    if sharpness > 0.0 {
+        dispatch.settings[0] = 1;
+        dispatch.settings[1] = sharpness.to_bits();
+    }
     dispatch.list = list.commands().as_raw();
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
+    for (res, orig) in restore {
+        let _ = list.texture(res, orig);
+    }
     if code == OK {
         victory_gpu::external::output_written(output);
         list.frame_generation_inputs(
@@ -872,5 +940,15 @@ mod tests {
         assert_eq!(host_state(0x2), Some(0x8));
         assert_eq!(host_state(0x200), Some(0x10));
         assert_eq!(host_state(0x14), None);
+    }
+
+    #[test]
+    fn sharpness_parses_and_clamps() {
+        assert_eq!(parse_sharpness(None), 0.0);
+        assert_eq!(parse_sharpness(Some("")), 0.0);
+        assert_eq!(parse_sharpness(Some("-0.5")), 0.0);
+        assert_eq!(parse_sharpness(Some("NaN")), 0.0);
+        assert_eq!(parse_sharpness(Some("0.4")), 0.4);
+        assert_eq!(parse_sharpness(Some("2.5")), 1.0);
     }
 }
