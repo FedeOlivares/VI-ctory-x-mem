@@ -9,12 +9,13 @@
 //! or onto two-and-a-half physical cores / slower CCDs / E-cores.
 //!
 //! `VICTORY_CORES` says what is done:
-//! - `fast`, the default: the title's `SetThreadGroupAffinity` masks are
-//!   dropped so the host scheduler spreads recording and game threads across
-//!   all cores; on heterogeneous hosts (dual-CCD X3D, hybrid P/E cores),
-//!   title threads are bound to the host's better cores (`better()`) as each
-//!   starts while background workers (pipeline compiles, storage, XMA, driver)
-//!   stay free across all of the process's processors.
+//! - `fast`, the default: on heterogeneous hosts (dual-CCD X3D, hybrid P/E
+//!   cores), title threads are bound to the host's better cores (`better()`)
+//!   as each starts and console `SetThreadGroupAffinity` masks are dropped so
+//!   they stay on those cores while background workers stay free across all
+//!   of the process's processors. On uniform hosts (e.g. a single-CCD 8-core
+//!   X3D), title affinity calls pass through untouched so the host keeps the
+//!   title's per-thread cache affinity.
 //! - `title`: translates console processor bits `0..13` to distinct host
 //!   physical cores if the host has at least 14 cores of its fastest kind;
 //!   otherwise drops the console masks.
@@ -229,7 +230,7 @@ fn chosen() -> Option<usize> {
     if wanted == 0 || wanted == allowed as u64 {
         tracing::info!(
             processors = listed(allowed as u64),
-            "thread placement: the host's cores are all alike to the process; title affinity masks are dropped"
+            "thread placement: the host's cores are all alike to the process; title affinity masks pass through"
         );
         return None;
     }
@@ -419,10 +420,16 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
-    let placed = if mode() == Mode::Title {
-        placed(asked.mask as u64)
-    } else {
-        Placed::Dropped
+    let placed = match mode() {
+        Mode::Title => placed(asked.mask as u64),
+        Mode::Free => Placed::Dropped,
+        Mode::Fast => {
+            if bound_to().is_some() {
+                Placed::Dropped
+            } else {
+                Placed::AsItIs
+            }
+        }
     };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),

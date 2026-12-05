@@ -4754,7 +4754,6 @@ impl Host {
         // lists that may read them run.
         crate::descriptor::make_waiting();
         crate::records::before_send();
-        crate::slotfree::send();
         split.part(split::HEAPS);
         let prepared = crate::clock::Instant::now();
         stage.next("submit: sending");

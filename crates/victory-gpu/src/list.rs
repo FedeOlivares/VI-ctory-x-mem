@@ -1830,36 +1830,15 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, address: u64
     let _ = (this, flags, control, address, size);
 }
 
-/// Wait for earlier work (slot 130, vt+0x420): an enhanced global barrier
-/// `ALL -> ALL / COMMON -> COMMON` when the list exposes `CommandList7`,
-/// falling back to a global UAV barrier otherwise.
+/// Wait for earlier work (slot 130, vt+0x420): a global UAV barrier.
+///
+/// An enhanced `ALL -> ALL / COMMON -> COMMON` global barrier lowers on RADV
+/// to full EOP CB/DB + L2 flushes; the UAV barrier matches the baseline path
+/// while `sync_cache` (`0x418`) remains a no-op when the BVH builder is off.
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
-    {
-        with_state(this, |_, state| state.synced(crate::waits::SHADERS));
-        if let Some(list) = host_list(this) {
-            use windows::Win32::Graphics::Direct3D12::*;
-            #[cfg(feature = "diagnostics")]
-            note_sync(flags, control, address, size);
-            if let Some(precise) = list.list.precise() {
-                let barrier = D3D12_GLOBAL_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_ALL,
-                    SyncAfter: D3D12_BARRIER_SYNC_ALL,
-                    AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-                    AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-                };
-                // SAFETY: an open list.
-                unsafe { crate::waits::record(precise, &barrier) };
-            } else {
-                // SAFETY: the same layout; no resource named.
-                let barrier =
-                    unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-                // SAFETY: an open list.
-                unsafe { list.list.barriers(&[barrier]) };
-            }
-            list.waited_mem(crate::waits::SHADERS);
-        }
-    }
+    sync_uav(this, flags, control, address, size);
+    #[cfg(not(windows))]
     let _ = (this, flags, control, address, size);
 }
 

@@ -4740,9 +4740,22 @@ fn view_words<T>(desc: &T) -> [u32; 10] {
 
 /// Whether the host supports typed unordered access views in `format`.
 fn typed_store(format: u32) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // Fast lock-free cache for standard DXGI formats (0..160):
+    // 0 = unknown, 1 = unsupported, 2 = supported.
+    static FAST: [AtomicU8; 160] = [const { AtomicU8::new(0) }; 160];
+    if let Some(cell) = FAST.get(format as usize) {
+        let cached = cell.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached == 2;
+        }
+    }
     static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
+        if let Some(cell) = FAST.get(format as usize) {
+            cell.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+        }
         return ok;
     }
     let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
@@ -4762,6 +4775,9 @@ fn typed_store(format: u32) -> bool {
             && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
     });
     known.push((format, ok));
+    if let Some(cell) = FAST.get(format as usize) {
+        cell.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+    }
     ok
 }
 

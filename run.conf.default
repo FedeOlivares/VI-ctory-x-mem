@@ -277,9 +277,9 @@ VICTORY_KEEP_HOST_BUFFERS=
 # label: Cross-queue submission join
 VICTORY_CROSS_QUEUE_JOIN=1
 
-# CPU thread placement: fast ignores Xbox affinity masks and keeps title threads
-# on the fastest / largest-L3 cores on hybrid or dual-CCD CPUs; free leaves all
-# threads unpinned; title keeps the Xbox masks.
+# CPU thread placement: fast binds title threads to the fastest / largest-L3
+# cores on hybrid or dual-CCD CPUs and passes masks through on uniform CPUs;
+# free drops all title affinity masks; title maps Xbox cores 0-13 on >=14-core CPUs.
 # choices: fast|free|title
 # label: CPU thread placement
 VICTORY_CORES=fast

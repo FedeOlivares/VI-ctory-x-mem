@@ -73,9 +73,6 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub global_tables: Option<GlobalTables>,
     pub viewports: Option<Viewports>,
-    /// `desc_view_pool_free(slot)`: pushes a freed single-view slot back onto
-    /// the pool's lock-free LIFO stack with no frame/GPU fence delay.
-    pub view_pool_free: Option<Function>,
     /// `tex_stream_band_from_thresholds(d2, thresholds, n, scale) -> band`:
     /// leaf function choosing every streamed texture's mip band (0..=3).
     pub stream_band: Option<Function>,
@@ -129,12 +126,6 @@ const HOOKS: &[Hooks] = &[Hooks {
         camera: 0xC0,
         perspective: 0x6D0,
     }),
-    // mov rax, rcx; sub rax, [rip + disp32] (pool base).
-    view_pool_free: Some(Function {
-        rva: 0x4FB_0580,
-        entry: &[0x48, 0x89, 0xC8, 0x48, 0x2B, 0x05, 0x5E, 0x6F, 0x63, 0x02],
-        rip_relative: &[6],
-    }),
     // test r8d, r8d; jz short +0x2c (verified before full replacement).
     stream_band: Some(Function {
         rva: 0x4F5_0520,
@@ -162,7 +153,6 @@ mod tests {
         assert!(h.rain_height_range.is_some());
         assert!(h.global_tables.is_some());
         assert!(h.viewports.is_some());
-        assert!(h.view_pool_free.is_some());
         assert!(h.stream_band.is_some());
         assert!(hooks("0000000000000000").is_none());
     }

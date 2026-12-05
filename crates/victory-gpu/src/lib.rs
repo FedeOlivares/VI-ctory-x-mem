@@ -100,8 +100,6 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod shadow;
 pub(crate) mod signature;
-#[cfg(windows)]
-pub mod slotfree;
 mod switch;
 #[cfg(windows)]
 mod tdr;

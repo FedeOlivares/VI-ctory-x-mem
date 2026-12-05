@@ -14,7 +14,6 @@ pub fn install(blake3_hex: &str, base: usize) {
     rain_height_range(blake3_hex, base);
     global_tables(blake3_hex, base);
     camera_source(blake3_hex, base);
-    view_pool_free(blake3_hex, base);
     stream_band(blake3_hex, base);
 }
 
@@ -238,42 +237,6 @@ fn camera_source(blake3_hex: &str, base: usize) {
     let _ = VIEWPORTS.set((viewports, base, tls_index));
     victory_hle::modules::fidelityfx::set_camera_source(camera);
     tracing::debug!(tls_index, "hook: frame generation camera source wired");
-}
-
-static VIEW_POOL_FREE: AtomicUsize = AtomicUsize::new(0);
-
-extern "system" fn view_pool_freed(slot: u64) -> u64 {
-    victory_hle::slotfree::defer(slot);
-    0
-}
-
-fn view_pool_free(blake3_hex: &str, base: usize) {
-    let Some(f) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.view_pool_free) else {
-        return;
-    };
-    // SAFETY: verified build hash, image mapped at `base`, title not running yet.
-    match unsafe {
-        victory_loader::detour::detour(
-            base + f.rva,
-            f.entry,
-            f.rip_relative,
-            view_pool_freed as *const () as usize,
-            &VIEW_POOL_FREE,
-        )
-    } {
-        Ok(()) => {
-            victory_hle::slotfree::placed(VIEW_POOL_FREE.load(Ordering::Acquire));
-            tracing::debug!(
-                rva = format_args!("{:#x}", f.rva),
-                "hook: desc_view_pool_free deferred by 3 frames + GPU completion"
-            );
-        }
-        Err(e) => tracing::warn!(
-            rva = format_args!("{:#x}", f.rva),
-            error = %e,
-            "hook: desc_view_pool_free not placed"
-        ),
-    }
 }
 
 static MIP_DROP: AtomicU32 = AtomicU32::new(0);

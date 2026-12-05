@@ -311,7 +311,7 @@ impl<W: Work> Lane<W> {
                         // a call of ours.
                         let (back, out) = self
                             .work
-                            .wait_timeout(state, Duration::from_micros(100))
+                            .wait_timeout(state, Duration::from_millis(1))
                             .unwrap_or_else(|e| e.into_inner());
                         state = back;
                         if out.timed_out() {

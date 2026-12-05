@@ -3890,4 +3890,64 @@ Because Commit 5 (`49fa1c3`) bumps `FORK_TRANSLATOR_REVISION` (`2 → 3`) and `v
 | **DXGI `vram` / free VRAM** | `10,844` (`10,978` pk) / `6,754 MiB` | Hold within `±200 MiB` (small query heap + readback pool `< 1 MiB`) `[inference]` |
 | **`>= 60 ms` / `written_to_shown` / errors** | `0.23 % (10)` / `9.22 ms` (`0 > 50 ms`) / `0` | Hold or improve (`Pool::take_unlocked` reduces texture/staging lock stalls); `0` errors/refused/gaps `> 1.4 s` `[inference]` |
 
-*Pending measured run.*
+### Measured run #1 (`f3b5541`, `play-20261205-154305`, go `2026-12-05T14:45:05Z`, 24 play windows)
+
+Shader translation and pipeline warming succeeded cleanly: `./run.sh shaders` translated `25,694` shaders in `56 s` (`0` errors/warnings); `./run.sh warm` built **`99,329 / 99,329`** pipelines on cache key **`7797143ef0cb3839`** in `456 s` (`0` bad/refused/hung; `+3` pipelines over baseline `99,326` from `PS_VoxelizeVisiblity`). Run #1 was played remotely over Sunshine (small encode/capture overhead, window fitted to 1920×1080 while internal FSR render/output stayed `1706×960 → 2560×1440`); the menu line after `Esc` (`14:47:10Z`) is excluded. Visuals had no noticeable differences.
+
+| Metric | Baseline (`-042502`) | Run #1 (`-154305`) | Delta / against expected |
+|---|---:|---:|---|
+| **Walk M1 `fps` / `norm@9500`** | `37.4` / `26.64 ms` | `34.5` / `28.84 ms` | `+2.20 ms` worse (expected flat to faster: **wrong**) |
+| **Drive M2 `fps` / `norm@9500`** | `34.1` / `29.61 ms` | `29.3` / `33.91 ms` | `+4.30 ms` worse (expected flat to faster: **wrong**) |
+| **`gpu_wait` / `preparing` / `copy` ms** | `11.31` / `4.98` / `1.28` | `14.19` / `6.40` / `1.45` | `+2.88` / `+1.42` / `+0.17 ms` (**wrong**) |
+| **Frames `>= 60 ms` / `>= 100 ms`** | `0.23 % (10)` / `0.02 % (1)` | `0.44 % (19)` / `0.05 % (2)` | Walk `0`, Drive `19` (max `111.7 ms`, worst windows `23.5` / `25.6 fps`) |
+| **Texture `pool` blocks (GO → END)** | `72 → 91` (`5,824 MiB`) | **`118 → 172` (`11,008 MiB`)** | **`+5.18 GiB` VRAM bloat** (expected `±200 MiB`: **wrong**) |
+| **Card free VRAM (GO → END)** | `8,210 → 6,754 MiB` | **`6,500 → 1,494 MiB`** | Hit 94 % cap at `14:46:56`, `4,554 MB` unshown under pressure |
+| **`demand VRAM pools`** | `690 / 2,909 MiB` (`0` in play) | `694 / 2,909 MiB` (`0` in play) | Clean, unchanged |
+| **Partial-mapped uploads / unmapped rechecks** | `1,389` / `6,847` | **`39,933` (29×) / `152,377` (22×)** | Severe texture-streaming churn |
+| **`first_viewed` (`base > 0`) copies at GO / `shrink_held`** | `79,825` / `6,214` (`3,837 MB`) | **`40,011` (-50 %) / `13,042` (`5,908 MB`, 2.1×)** | Half as many mip-trimmed copies; 2× pool live bytes from `t=30 s` |
+| **`picked_textures` `longest_lock_wait_ms[1]` (`made.lock`)** | `0.56 ms` med | **`20.84 ms` med (37×)** | Early `texture_ms` `1.11 → 11.5 ms` (**wrong**) |
+| **`written_to_shown` (`>50 ms` wins)** | `9.22 ms` (`0`) | **`19.98 ms` (`3`: `56.8, 75.9, 82.5 ms`)** | **Wrong** |
+| **`list::thin` CPU ms / `sender` subs / `full waits`** | `50.29 ms` / `38.62` / `28.55` | `59.39 ms` / `44.41` / `33.61` | `+9.10 ms` recording CPU; `+5.8` subs/joints (route/weather) |
+| **`page residency` / RADV moves / errors** | `5,185` up / `0` errors | `5,689` up (`0` seen-only), `1,129` down, `6,202 p / 363 c` (`17.1` p/c), `0` errors/refused/`>=1 s`/gaps `>1.4 s` | UM & RADV clean |
+
+### Offline root-cause isolation (`isa_probe` + source/log audit)
+
+1. **Commit 5 (`49fa1c3`, `victory-shader` + `vkd3d`) verified as a pure RDNA 3 win via offline `isa_probe` A/B:** compiled 30 real game shaders (86 stages: 64 compute, 16 pixel, 6 vertex) with `MESA_SHADER_CACHE_DISABLE=true` and `VKD3D_CONFIG=no_disk_cache` comparing `main` (`1aeb9ed`) vs. `xmem-improvements` (`49fa1c3`, `OPT=319` with `FIXED=256`):
+   - Code size **`-3.99 %`** (Compute `-4.49 %`), Spilled SGPRs **`-6.76 %`** (`13,794 → 12,862`), Instructions **`-4.81 %`** (Compute `-5.42 %`, `-16,768` insts), SALU **`-8.48 %`** (Compute `-9.88 %`), VALU **`-1.59 %`**, VMEM **`-1.69 %`** (Compute `-1.78 %`), VMEM clauses **`-1.31 %`**, Branches **`-1.23 %`**, Latency **`-0.35 %`**, Inverse Throughput **`-0.39 %`**, VGPRs / SGPRs / Subgroups per SIMD **`+0.00 %`**.
+   - **Decision:** Keep Commit 5 completely untouched (also preserving all `99,329` warmed pipelines on `7797143ef0cb3839` with zero re-warm time).
+2. **`slotfree` + `view_pool_free` hook (`Commit 2`, `31eec0c`) — primary cause of the `+5.18 GiB` VRAM explosion and 29× partial-upload churn:**
+   - In `improvement-fork`, `slotfree` integrates with `larp`'s `texevents` registry (immediately zeroing `*(u32*)slot`, notifying `texevents::slot_freed`, and calling `slot_returning`/`view_slot_returning` on drain).
+   - In our `Spans` + `TextureQueue` + `HostHeap::kept` + `port_descriptors` stack, `port_descriptors::mark` only feeds `records.rs` (canonical shader records), never `HostHeap::rest`. Holding freed LIFO pool slots for 3+ frames without clearing `*(u32*)slot` or `Spans`/`HostHeap::kept` expanded the title's LIFO working set by tens of thousands of buried slots: dead `mip 0` views remained in `Spans` (`first_viewed` returned `0` instead of `4`, halving `base > 0` copies from `79,825 → 40,011`, doubling live `TEXTURES` bytes from `t=30 s`, raising `texture_mb/frame` 1.8–2.5×, triggering 29× partial-mapped uploads / 22× unmapped rechecks / 2.1× `shrink_held` rebuilds) and buried slots held `HostHeap::kept` `ID3D12Resource`s alive (`4,554 MB` unshown under 94 % pressure). `slotfree::defer()` also ran an O(N²) mutex scan on every free.
+   - Our stack already protects in-flight GPU work from newly created pooled textures via `HostHeap::kept` + `retire_resource` + `pool::begun_before` (`NEW_LATER`).
+   - **Fix:** Removed `slotfree` and the `view_pool_free` hook; preserved the diff in `docs/tried/slotfree.patch`.
+3. **`Pool::take_unlocked` (`pool.rs`, `Commit 3`, `ffc372b`) — cause of the 37× `made.lock` wait spike:**
+   - Released `TEXTURES`/`STAGING` mutex across `CreateHeap(64 MiB)` + `MakeResident` with no in-flight growth guard and no re-check of `empty < ripe.ahead` (`2`) after re-locking. While one thread was inside `CreateHeap(64 MiB)`, every concurrent texture uploader hitting `find_existing` also saw `empty < 2` and entered `CreateHeap(64 MiB)` while holding `HostHeap::made.lock(index)`, spiking `longest_lock_wait_ms[1]` `0.56 → 20.84 ms` med (`texture_ms` `1.11 → 11.5 ms`) and creating redundant 64 MiB heaps.
+   - **Fix:** Restored `Pool::take_piece` in `staging()` and `texture_with_growth()`; preserved the diff in `docs/tried/pool-take-unlocked.patch`.
+4. **`sync_wait` (`0x420`, `list.rs`, `Commit 3`) — uncounted EOP CB/DB + L2 flushes on RADV:**
+   - Emitting `D3D12_BARRIER_SYNC_ALL / ACCESS_COMMON` via `list.list.precise()` lowers on RADV to full EOP CB/DB + L2 flushes.
+   - **Fix:** Kept `sync_cache` (`0x418`) as a no-op when `!builder_runs()`, and restored `sync_wait` (`0x420`) to `sync_uav` (`UAV_BARRIER`).
+5. **`placement.rs` (`Commit 1`, `f55a0e2`) — dropped title affinity on uniform single-CCD 7800X3D:**
+   - On Linux Ryzen 7 7800X3D, cores `0..7` are physical cores and `8..15` are SMT siblings `(0,8)..(7,15)`, so the title's Xbox affinity masks (`8..12` for recording threads) already spread across 5 distinct physical cores. `VICTORY_CORES=fast` saw a uniform CPU (`better().is_none()`) and dropped all title affinity masks (`processors="0-15"`), letting the scheduler migrate recording threads across all 16 CPUs alongside dstorage/Wine/Sunshine (`list::thin` CPU `50.29 → 59.39 ms` `[inference: combined with slotfree/pool lock contention]`).
+   - **Fix:** `VICTORY_CORES=fast` now passes `SetThreadGroupAffinity` / `SetThreadAffinityMask` through untouched (`Placed::AsItIs`) on uniform hosts while still binding heterogeneous hosts (dual-CCD X3D, hybrid P/E) to `better()`; `VICTORY_CORES=free` opts into dropping masks (`README.md` and `run.conf.default` updated).
+6. **Hot-path polish (`descriptor/host.rs`, `query.rs`, `queue/behind.rs`):**
+   - Replaced `typed_store`'s global `Mutex<Vec>` lookup on every UAV view check with a lock-free `[AtomicU8; 160]` cache.
+   - Added a `touched: AtomicBool` fast path on `query::OnList` so `close()` and `reset()` skip `Mutex<Queries>` on the ~215 query-free lists per frame.
+   - Restored `Duration::from_millis(1)` idle wait timeout in `queue/behind.rs` (avoiding 10× extra futex wakeups).
+
+### Offline verification (regression-fix pass)
+
+- `PKG=victory ./build.sh check`: **0 errors, 0 warnings**; `victory-shader` and `vkd3d` untouched (pipeline cache `7797143ef0cb3839` stays hot, 0 s warm time).
+- Wine test suites (`MemoryMax=20G`): `victory-core` **35/35**, `victory-game` **4/4**, `victory-hle` **174 passed / exact 5 known**, `victory-gpu` (`--skip descriptor::tests::views_die_with_their_resource`) **385 passed / exact 6 known**, RX 7900 XT card test `um::tests::pages_move_between_ram_and_card_with_their_bytes` **passed** (`14.71 s`).
+
+### Expected effects before measured run #2 (beside `-042502` baseline & `-154305` Run #1)
+
+| Metric | Baseline (`-042502`) | Run #1 (`-154305`) | Expected on Run #2 `[inference]` |
+|---|---:|---:|---|
+| **Texture `pool` blocks (GO → END)** | `72 → 91` (`5,824 MiB`) | `118 → 172` (`11,008 MiB`) | Return to `~70–95` blocks (`~5,800–6,100 MiB`), free VRAM **`~6,000–6,800 MiB`**, `0` 94 % pressure `[inference]` |
+| **Partial-mapped uploads / `first_viewed` at GO** | `1,389` / `79,825` | `39,933` / `40,011` | Return to `~1,000–2,000` partial uploads and `~75k–80k` `base > 0` copies `[inference]` |
+| **`picked_textures` `longest_lock_wait_ms[1]`** | `0.56 ms` med | `20.84 ms` med | Return to `< 1 ms` med; `written_to_shown` back to `~9–13 ms` (`0` windows `> 50 ms`) `[inference]` |
+| **Walk / Drive `norm@9500`** | `26.64 / 29.61 ms` | `28.84 / 33.91 ms` | Recover the entire `+2.2 / +4.3 ms` regression; land at or slightly faster than `26.6 / 29.6 ms` (allowing small remote Sunshine overhead if run over Sunshine) `[inference]` |
+| **`gpu_wait` / `preparing` / `list::thin` CPU ms** | `11.31` / `4.98` / `50.29` | `14.19` / `6.40` / `59.39` | `preparing` back to `~4.8–5.1 ms`, `list::thin` back to `~48–52 ms`, `gpu_wait` back to `~11.0–11.5 ms` (or reveal any residual RADV `ResolveQueryData` cost if `gpu_wait` stays high) `[inference]` |
+| **`>= 60 ms` / errors / refused / gaps `> 1.4 s`** | `0.23 % (10)` / `0` | `0.44 % (19)` / `0` | Return to `~0.2–0.3 %`; `0` errors/refused/gaps `> 1.4 s` `[inference]` |
+
+*Pending measured run #2.*
