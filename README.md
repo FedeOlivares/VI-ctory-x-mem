@@ -382,6 +382,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
 | `VICTORY_STATIC_VRAM=0` | Keep static write-combined pools (`1w`/`5w`) as 64 KiB paged pools instead of contiguous 2 MiB-aligned VRAM allocations when card room has at least 2 GiB headroom |
 | `VICTORY_CROSS_QUEUE_JOIN=0` | On by default (`1`): joins ready submissions across console queues (Direct and Compute) into one `ExecuteCommandLists` batch. Can hurt frame rate badly on Ryzen 5800X3D and RDNA 4 (RX 9000) setups — set to `0` there to restrict joining to one queue at a time |
+| `VICTORY_CORES=fast` | CPU thread placement (`fast`, `title`, `free`). Default `fast` ignores hardcoded Xbox affinity masks and keeps title threads on the highest-L3 / fastest core class on hybrid or dual-CCD CPUs while leaving background workers free |
 | `VICTORY_SSBO_VECTORIZE=0` | Keep `robustBufferAccess2` on SSBOs/UBOs instead of relaxing them to `VK_EXT_pipeline_robustness` `ROBUST_BUFFER_ACCESS_EXT` in `vkd3d-proton` (changes the pipeline cache key; off reuses the unvectorized cache) |
 | `VICTORY_PAGES_SEEN=1` | Title memory the card was shown and the processor never touched moves to the card too. Off by default |
 | `VICTORY_PAGE_AUDIT=1` | Measurement: a page that goes to the card is summed, and summed again from the card when the processor first reaches it or it comes down; the `page touches:` line counts the pages the card changed. Touch waits are longer with it, and pages move whole (as with `VICTORY_PAGE_COPIES=0`). Off by default |

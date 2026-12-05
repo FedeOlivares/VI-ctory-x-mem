@@ -518,8 +518,26 @@ fn pump(context: Context, voice: &mut Voice) {
         return;
     }
     while context.field(1, 31, 1) == 1 {
-        if voice.pcm.len() < SAMPLES_PER_BLOCK && !decode(context, voice) {
-            return;
+        // One decode step can leave less than a block (a switch of input buffer, a start skip
+        // of whole subframes), so it is repeated until a block is there or the stream ends; a
+        // tail shorter than a block still goes out. Sixteen steps without a sample give up.
+        let mut empty_steps = 0u32;
+        while voice.pcm.len() < SAMPLES_PER_BLOCK {
+            let before = voice.pcm.len();
+            if !decode(context, voice) {
+                if voice.pcm.is_empty() {
+                    return;
+                }
+                break;
+            }
+            if voice.pcm.len() == before {
+                empty_steps += 1;
+                if empty_steps > 16 {
+                    return;
+                }
+            } else {
+                empty_steps = 0;
+            }
         }
         // The write block is the title's too: taken modulo the ring before
         // the first write, which would otherwise land past the ring's end.

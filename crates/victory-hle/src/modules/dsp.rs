@@ -349,7 +349,12 @@ pub(crate) extern "system" fn XDspSubmitCommand(
             unsafe {
                 std::ptr::copy(command.input, command.output, samples);
                 for sample in std::slice::from_raw_parts_mut(command.output, samples) {
-                    *sample = (*sample * PASS_GAIN).clamp(-1.0, 1.0);
+                    let v = *sample * PASS_GAIN;
+                    *sample = if v.is_finite() {
+                        v.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
                 }
             }
         } else {

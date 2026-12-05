@@ -267,6 +267,13 @@ VICTORY_KEEP_HOST_BUFFERS=
 # label: Cross-queue submission join
 VICTORY_CROSS_QUEUE_JOIN=1
 
+# CPU thread placement: fast ignores Xbox affinity masks and keeps title threads
+# on the fastest / largest-L3 cores on hybrid or dual-CCD CPUs; free leaves all
+# threads unpinned; title keeps the Xbox masks.
+# choices: fast|free|title
+# label: CPU thread placement
+VICTORY_CORES=fast
+
 # Shaders find a texture's view at the places its record carries instead of
 # hashing its key; 0: off, 2: typed buffers too. Shaders are prepared again
 # once after a change.
