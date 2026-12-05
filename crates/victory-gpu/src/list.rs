@@ -783,6 +783,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     let _called = crate::timeline::span("the title's list Reset");
     // A wait recorded and never submitted goes with the recording.
+    #[cfg(not(windows))]
     VALUE_WAITS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -910,36 +911,89 @@ const UAV_BARRIER: Barrier = Barrier {
 /// state to the last; a round trip from and to unordered access becomes an
 /// unordered access wait on it, any other round trip is dropped.
 #[cfg(windows)]
-fn collapsed(translated: impl Iterator<Item = Barrier>) -> Vec<Barrier> {
+fn collapse_into(
+    translated: impl Iterator<Item = Barrier>,
+    stack: &mut [Barrier; 16],
+    overflow: &mut Vec<Barrier>,
+) -> usize {
     const UNORDERED_ACCESS: u32 = 0x8;
-    let mut host: Vec<Barrier> = Vec::new();
+    let mut len = 0usize;
     for t in translated {
-        if t.kind == 0
-            && t.flags == 0
-            && let Some(existing) = host.iter_mut().find(|h| h.kind == 0 && h.flags == 0 && h.first == t.first)
-        {
-            existing.last = t.last;
-            continue;
+        if t.kind == 0 && t.flags == 0 {
+            let cur = if overflow.is_empty() {
+                &mut stack[..len]
+            } else {
+                overflow.as_mut_slice()
+            };
+            if let Some(existing) = cur
+                .iter_mut()
+                .find(|h| h.kind == 0 && h.flags == 0 && h.first == t.first)
+            {
+                existing.last = t.last;
+                continue;
+            }
         }
-        host.push(t);
+        if overflow.is_empty() && len < stack.len() {
+            stack[len] = t;
+            len += 1;
+        } else {
+            if overflow.is_empty() {
+                overflow.extend_from_slice(&stack[..len]);
+            }
+            overflow.push(t);
+        }
     }
     let mut i = 0;
-    while i < host.len() {
-        let b = host[i];
+    loop {
+        let cur_len = if overflow.is_empty() {
+            len
+        } else {
+            overflow.len()
+        };
+        if i >= cur_len {
+            break;
+        }
+        let b = if overflow.is_empty() {
+            stack[i]
+        } else {
+            overflow[i]
+        };
         if b.kind == 0 && b.flags == 0 && (b.second >> 32) as u32 == b.last as u32 {
-            if b.last as u32 == UNORDERED_ACCESS
-                && !host.iter().any(|h| h.kind == 2 && (h.first.is_null() || h.first == b.first))
-            {
-                host[i] = Barrier { kind: 2, flags: 0, first: b.first, second: 0, last: 0 };
+            let cur: &[Barrier] = if overflow.is_empty() {
+                &stack[..len]
+            } else {
+                overflow.as_slice()
+            };
+            let has_uav = cur
+                .iter()
+                .any(|h| h.kind == 2 && (h.first.is_null() || h.first == b.first));
+            if b.last as u32 == UNORDERED_ACCESS && !has_uav {
+                let rep = Barrier {
+                    kind: 2,
+                    flags: 0,
+                    first: b.first,
+                    second: 0,
+                    last: 0,
+                };
+                if overflow.is_empty() {
+                    stack[i] = rep;
+                } else {
+                    overflow[i] = rep;
+                }
                 i += 1;
                 continue;
             }
-            host.remove(i);
+            if overflow.is_empty() {
+                stack.copy_within(i + 1..len, i);
+                len -= 1;
+            } else {
+                overflow.remove(i);
+            }
             continue;
         }
         i += 1;
     }
-    host
+    len
 }
 
 /// Returns the console's barrier "actions" (none).
@@ -953,22 +1007,47 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host = collapsed(barriers.iter().filter_map(|b| host_barrier(list, b)));
+        let mut stack = [UAV_BARRIER; 16];
+        let mut overflow = Vec::new();
+        let mut had_uav = false;
+        let mut buf_uav = false;
+        let mut len = collapse_into(
+            barriers.iter().filter_map(|b| {
+                if !buf_uav
+                    && b.kind != 1
+                    && !b.first.is_null()
+                    && crate::resource::buffer_bytes(b.first).is_some()
+                {
+                    buf_uav = true;
+                    had_uav = true;
+                } else if !had_uav && b.kind == 2 {
+                    had_uav = true;
+                }
+                host_barrier(list, b)
+            }),
+            &mut stack,
+            &mut overflow,
+        );
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        let had_uav = barriers.iter().any(|b| {
-            b.kind == 2
-                || (b.kind != 1
-                    && !b.first.is_null()
-                    && crate::resource::buffer_bytes(b.first).is_some())
-        });
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
+        if buf_uav {
+            if overflow.is_empty() && len < stack.len() {
+                stack[len] = UAV_BARRIER;
+                len += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.extend_from_slice(&stack[..len]);
+                }
+                overflow.push(UAV_BARRIER);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
+        let host: &[Barrier] = if overflow.is_empty() {
+            &stack[..len]
+        } else {
+            &overflow
+        };
         // As recorded below: every shader waited for. A transition to the
         // indirect-argument state names arguments final.
         #[cfg(feature = "diagnostics")]
@@ -2198,9 +2277,72 @@ mod state {
     pub(super) use super::ignored_state as viewports;
 }
 
+#[cfg(windows)]
+thread_local! {
+    static COUNT_BATCH: std::cell::Cell<Option<[u64; 3]>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(windows)]
+pub(crate) struct CountBatch(bool);
+
+#[cfg(windows)]
+impl CountBatch {
+    #[inline]
+    pub(crate) fn begin() -> Self {
+        let outer = COUNT_BATCH.get().is_none();
+        if outer {
+            COUNT_BATCH.set(Some([0; 3]));
+        }
+        Self(outer)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CountBatch {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let [draws, dispatches, indirects] = COUNT_BATCH.replace(None).unwrap_or([0; 3]);
+        for (dst, n) in [
+            (&DRAWS, draws),
+            (&TOTALS[0], draws),
+            (&DISPATCHES, dispatches),
+            (&TOTALS[1], dispatches),
+            (&TOTALS[2], indirects),
+        ] {
+            if n != 0 {
+                dst.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[inline]
+fn count_add(draws: u64, dispatches: u64, indirects: u64) {
+    #[cfg(windows)]
+    if let Some(mut c) = COUNT_BATCH.get() {
+        c[0] += draws;
+        c[1] += dispatches;
+        c[2] += indirects;
+        COUNT_BATCH.set(Some(c));
+        return;
+    }
+    if draws != 0 {
+        DRAWS.fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+        TOTALS[0].fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+    }
+    if dispatches != 0 {
+        DISPATCHES.fetch_add(dispatches, std::sync::atomic::Ordering::Relaxed);
+        TOTALS[1].fetch_add(dispatches, std::sync::atomic::Ordering::Relaxed);
+    }
+    if indirects != 0 {
+        TOTALS[2].fetch_add(indirects, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    TOTALS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    count_add(1, 0, 0);
 }
 
 /// Since the start, never reset (`crate::popwatch` takes the difference
@@ -2243,8 +2385,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    count_draw();
-    TOTALS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    count_add(1, 0, 1);
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
@@ -2301,8 +2442,7 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    TOTALS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    count_add(0, 1, 0);
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {
@@ -2463,6 +2603,7 @@ fn count_value_write(this: This, address: u64) {
 }
 
 /// The waits lists recorded since their last reset, by list.
+#[cfg(not(windows))]
 static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {

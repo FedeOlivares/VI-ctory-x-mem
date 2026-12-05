@@ -35,12 +35,12 @@ pub(crate) struct TablePlan {
 struct TableGroup {
     slot: u8,
     has_cbv: bool,
-    has_uav: bool,
     max_dword: u32,
     entries: Vec<UsedResource>,
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
+    uavs: Vec<u32>,
 }
 
 impl TablePlan {
@@ -57,10 +57,10 @@ impl TablePlan {
             .map(|&slot| TableGroup {
                 slot,
                 has_cbv: false,
-                has_uav: false,
                 max_dword: 0,
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
+                uavs: Vec::new(),
                 indexed: indexed
                     .iter()
                     .filter(|v| v.table_slot == slot)
@@ -74,7 +74,6 @@ impl TablePlan {
                 .expect("table slot collected from these declarations");
             let group = &mut groups[i];
             group.has_cbv |= u.kind == ResourceType::Cbv;
-            group.has_uav |= u.kind == ResourceType::Uav;
             group.max_dword = group.max_dword.max(u.table_offset_dwords);
             group
                 .by_descriptor
@@ -84,6 +83,12 @@ impl TablePlan {
         for group in &mut groups {
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
+            group.uavs = group
+                .by_descriptor
+                .iter()
+                .filter(|&&(_, entry)| group.entries[entry].kind == ResourceType::Uav)
+                .map(|&(k, _)| k)
+                .collect();
         }
         Self { groups }
     }
@@ -652,6 +657,11 @@ pub(crate) struct State {
     target_handles: Vec<u64>,
     depth_handle: u64,
     targets_set: bool,
+    /// Snapshot of the RTV/DSV records as they were when [`State::set_targets`]
+    /// was called, so [`State::replay`] after a command-list cut does not pick
+    /// up descriptor slots the title overwrote in between.
+    target_views: Vec<crate::descriptor::RtvRecord>,
+    depth_view: Option<crate::descriptor::RtvRecord>,
     /// The render target views and the depth view the host list has, once
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
@@ -1380,6 +1390,7 @@ impl State {
             compute,
             targets,
             target_handles,
+            target_views,
             viewports,
             scissors,
             ambient_tables,
@@ -1613,25 +1624,33 @@ impl State {
     /// again, each time a host view per target and a call of the driver
     /// (25,662 times in a frame of another fork).
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
-        let Some(host) = crate::host::host() else {
-            return;
-        };
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
-        self.settled = (u64::MAX, 0, 0);
-        self.targets.clear();
-        let mut views = Vec::with_capacity(handles.len());
-        let mut keys = Vec::with_capacity(handles.len());
+        self.target_views.clear();
         for &h in handles {
-            let Some(record) = crate::descriptor::rtv_record(h) else {
-                once!(
+            match crate::descriptor::rtv_record(h) {
+                Some(record) => self.target_views.push(record),
+                None => once!(
                     handle = format_args!("{h:#x}"),
                     "render target without a recorded view"
-                );
-                continue;
-            };
+                ),
+            }
+        }
+        self.depth_view = crate::descriptor::dsv_record(depth);
+        self.apply_targets(list);
+    }
+
+    fn apply_targets(&mut self, list: &HostList) {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        self.settled = (u64::MAX, 0, 0);
+        self.targets.clear();
+        let mut views = Vec::with_capacity(self.target_views.len());
+        let mut keys = Vec::with_capacity(self.target_views.len());
+        for &record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
@@ -1661,7 +1680,7 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
-        let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
+        let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
@@ -1757,8 +1776,7 @@ impl State {
         }
         self.host_targets = None;
         if self.targets_set {
-            let handles = std::mem::take(&mut self.target_handles);
-            self.set_targets(list, &handles, self.depth_handle);
+            self.apply_targets(list);
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
@@ -2984,24 +3002,35 @@ impl State {
                 picked.push(k);
             }
         }
-        let once = !group.has_uav && picked.is_empty();
-        if once
-            && let Some(&(epoch, offset, depth)) = self.scanned.get(&key)
-            && epoch == list.epoch()
+        let start_epoch = list.epoch();
+        let is_direct = !copied;
+        let hit = (picked.is_empty() && (group.uavs.is_empty() || is_direct))
+            .then(|| self.scanned.get(&key).copied())
+            .flatten()
+            .filter(|&(epoch, _, _)| epoch == start_epoch);
+        if let Some((_, offset, depth)) = hit
+            && group.uavs.is_empty()
         {
             if depth {
                 TESTED_DEPTH.set((tested.0, true));
             }
             return offset;
         }
-        self.counts[0] += 1;
+        let uav_only = hit.is_some();
+        if !uav_only {
+            self.counts[0] += 1;
+        }
         let mut uncovered: Few<u32, 8> = Few::default();
-        let mut read_depth = false;
-        let named = group
-            .by_descriptor
-            .iter()
-            .map(|&(k, entry)| (k, Some(group.entries[entry].kind)));
-        for (k, kind) in named.chain(picked.iter().map(|&k| (k, None))) {
+        let mut read_depth = hit.is_some_and(|(_, _, depth)| depth);
+        let uavs = uav_only.then_some(group.uavs.iter().map(|&k| (k, Some(ResourceType::Uav))));
+        let full = (!uav_only).then(|| {
+            group
+                .by_descriptor
+                .iter()
+                .map(|&(k, entry)| (k, Some(group.entries[entry].kind)))
+                .chain(picked.iter().map(|&k| (k, None)))
+        });
+        for (k, kind) in uavs.into_iter().flatten().chain(full.into_iter().flatten()) {
             let at = table + u64::from(k) * 32;
             let words = crate::descriptor::read_head(at);
             if words[0] != crate::descriptor::VIEW_TAG {
@@ -3015,18 +3044,18 @@ impl State {
                 crate::um::heat(start, len, crate::um::Reader::View);
             }
             if words[3] & BUFFER != 0 && words[3] & SLOT == 0 {
-                let written = match kind {
-                    Some(kind) => kind == ResourceType::Uav,
-                    None => {
-                        crate::descriptor::view(at).and_then(|view| view_kind(&view))
-                            == Some(ResourceType::Uav)
-                    }
+                let uav_view = match kind {
+                    Some(ResourceType::Uav) => crate::descriptor::view_of(words[1], words[2]),
+                    Some(_) => None,
+                    None => crate::descriptor::view_of(words[1], words[2])
+                        .filter(|view| view_kind(view) == Some(ResourceType::Uav)),
                 };
-                if written {
-                    if let Some(view) = crate::descriptor::view(at) {
-                        table_readable(list, ResourceType::Uav, &view, group.slot, k * 8);
-                    }
-                } else if words[3] & UNCOVERED != 0 && !crate::records::reached(at) {
+                if let Some(view) = uav_view {
+                    table_readable(list, ResourceType::Uav, &view, group.slot, k * 8);
+                } else if kind != Some(ResourceType::Uav)
+                    && words[3] & UNCOVERED != 0
+                    && !crate::records::reached(at)
+                {
                     uncovered.push(k);
                 }
                 continue;
@@ -3035,12 +3064,13 @@ impl State {
             if slot == 0 {
                 continue;
             }
-            let Some(kind) =
-                kind.or_else(|| crate::descriptor::view(at).and_then(|view| view_kind(&view)))
-            else {
+            let mut looked_up = None;
+            let Some(kind) = kind.or_else(|| {
+                looked_up = crate::descriptor::view_of(words[1], words[2]);
+                looked_up.as_ref().and_then(view_kind)
+            }) else {
                 continue;
             };
-            c.touch(slot);
             let record = u64::from(words[2]) << 32 | u64::from(words[1]);
             let fresh = c.host.quick_key(slot) != record;
             let known = self.ready.get(&record).copied();
@@ -3063,6 +3093,7 @@ impl State {
                 read_depth |= depth;
                 continue;
             }
+            c.touch(slot);
             self.counts[1] += 1;
             self.counts[if fresh {
                 2
@@ -3076,7 +3107,7 @@ impl State {
             let view = if fresh {
                 c.host.mirror(slot, c.handle(slot), true)
             } else {
-                crate::descriptor::view(at)
+                looked_up.or_else(|| crate::descriptor::view_of(words[1], words[2]))
             };
             let Some(view) = view else {
                 continue;
@@ -3103,12 +3134,15 @@ impl State {
             self.ready.insert(record, (list.epoch(), tested.0, depth));
         }
         TESTED_DEPTH.set((tested.0, tested.1 || read_depth));
+        if let Some((_, offset, _)) = hit {
+            return offset;
+        }
         let n = group.max_dword / 8 + 1;
         let offset = if !uncovered.is_empty() {
             self.beside(list, table, n, &uncovered).unwrap_or(direct)
         } else if compute
-            && !copied
-            && group.has_uav
+            && is_direct
+            && !group.uavs.is_empty()
             && group.indexed.is_empty()
             && !group.by_descriptor.is_empty()
             && n <= UAV_SNAPSHOT_MOST
@@ -3132,7 +3166,10 @@ impl State {
         } else {
             direct
         };
-        if once {
+        if picked.is_empty()
+            && (group.uavs.is_empty()
+                || (is_direct && uncovered.is_empty() && list.epoch() == start_epoch))
+        {
             self.scanned.insert(key, (list.epoch(), offset, read_depth));
         }
         offset
@@ -4419,27 +4456,34 @@ impl State {
                 crate::resource::host_resource(resource)
             });
             let title_fills = texture.is_some_and(crate::texture::title_written);
-            if !title_fills {
+            let is_alias = title_fills && crate::resource::alias_of(resource).is_some();
+            // A texture that has a staging buffer now is one draws read
+            // through a table: they upload it, and check it at every
+            // submission that samples it.
+            let tabled = !is_alias && crate::texture::is_staged(resource);
+            let plan = plan_bindless_slot(
+                title_fills,
+                is_alias,
+                tabled,
+                late,
+                texture.is_some_and(crate::pool::fresh),
+            );
+            if matches!(plan, BindlessSlotAction::DoneImmediate) {
                 at_once();
                 // a render target, a depth or unordered access texture: the host's own
                 host.texture_slot_done(index, write, None);
                 continue;
             }
-            // A texture that has a staging buffer now is one draws read
-            // through a table: they upload it, and check it at every
-            // submission that samples it.
-            let tabled = crate::texture::is_staged(resource);
             // The host copy holds these very bytes: nothing to upload.
             let first = match (&placed, &view) {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let (same, print) = if tabled {
-                (false, None)
-            } else {
-                phase(&mut measure, 4, || {
+            let (same, print) = match plan {
+                BindlessSlotAction::CheckCpuUpload { .. } if !tabled => phase(&mut measure, 4, || {
                     crate::texture::compare_source(resource, first)
-                })
+                }),
+                _ => (false, None),
             };
             if same {
                 if changed.is_some() {
@@ -4511,7 +4555,8 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            let ahead = if matches!(plan, BindlessSlotAction::CheckCpuUpload { allow_ahead: true })
+            {
                 phase(&mut measure, 5, || {
                     crate::texture::ahead::take(
                         resource,
@@ -7052,6 +7097,58 @@ mod record_hash_tests {
             classify(0x0001_0001_0000_0001, 1, u32::MAX),
             super::Quad::Pixels(0b1101)
         );
+    }
+
+    #[test]
+    fn bindless_alias_routes_through_readable_and_skips_cpu_upload() {
+        use super::{BindlessSlotAction, plan_bindless_slot};
+        assert_eq!(
+            plan_bindless_slot(false, false, false, true, true),
+            BindlessSlotAction::DoneImmediate
+        );
+        assert_eq!(
+            plan_bindless_slot(true, true, false, true, true),
+            BindlessSlotAction::RefreshAliasViaReadable
+        );
+        assert_eq!(
+            plan_bindless_slot(true, false, false, true, true),
+            BindlessSlotAction::CheckCpuUpload { allow_ahead: true }
+        );
+        assert_eq!(
+            plan_bindless_slot(true, false, true, true, true),
+            BindlessSlotAction::CheckCpuUpload { allow_ahead: false }
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BindlessSlotAction {
+    DoneImmediate,
+    RefreshAliasViaReadable,
+    CheckCpuUpload { allow_ahead: bool },
+}
+
+/// Decides how the bindless texture slot refresh handles a slot:
+/// - Non-CPU-filled textures (render targets, depth, UAVs) finish immediately.
+/// - Placed aliases of GPU targets/UAVs must run `readable()` (to schedule
+///   `texture::alias()` and shader-resource transitions) while skipping CPU
+///   `compare_source` and async `ahead` upload shortcuts.
+/// - Ordinary CPU-filled textures use `compare_source` and optional `ahead`.
+fn plan_bindless_slot(
+    title_fills: bool,
+    is_alias: bool,
+    tabled: bool,
+    late: bool,
+    fresh: bool,
+) -> BindlessSlotAction {
+    if !title_fills {
+        return BindlessSlotAction::DoneImmediate;
+    }
+    if is_alias {
+        return BindlessSlotAction::RefreshAliasViaReadable;
+    }
+    BindlessSlotAction::CheckCpuUpload {
+        allow_ahead: late && !tabled && fresh,
     }
 }
 

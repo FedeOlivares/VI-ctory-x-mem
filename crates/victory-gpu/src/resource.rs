@@ -348,6 +348,32 @@ pub(crate) fn stands_in(this: This) -> bool {
 pub(crate) static DEPTH_UNORDERED: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Whether a resource description is depth/stencil-backed (by flag or
+/// depth/typeless-depth format).
+#[cfg(windows)]
+fn is_depth_desc(d: &ResourceDesc) -> bool {
+    const ALLOW_DEPTH_STENCIL: u32 = 0x2;
+    if d.flags & ALLOW_DEPTH_STENCIL != 0 {
+        return true;
+    }
+    matches!(pc_format(d.format), 19..=22 | 40 | 44..=47 | 55)
+}
+
+/// Whether the title resource `this` is a depth texture. Views of one are
+/// compared, not sampled as colour, so they take no neutral stand-in.
+#[cfg(windows)]
+pub(crate) fn is_depth(this: This) -> bool {
+    !this.is_null() && is_depth_desc(&resource(this).desc)
+}
+
+/// Whether a placed texture description `desc` is depth/stencil-backed.
+#[cfg(windows)]
+pub(crate) fn placed_is_depth(desc: &[u32; 14]) -> bool {
+    // SAFETY: 56 bytes in the description's layout (as `placed_size`).
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    is_depth_desc(&d)
+}
+
 /// Whether the title asked for both depth and unordered access for `this`.
 #[cfg(windows)]
 pub(crate) fn depth_and_unordered(this: This) -> bool {
@@ -1245,6 +1271,9 @@ struct Hosted {
     /// The first level a partly mapped placed texture is shown from
     /// ([`show_whole_from`]; 0: from where its views say).
     shown: std::sync::atomic::AtomicU32,
+    /// Marked once a GPU copy targets this texture (`copy_target`): keeps a
+    /// full mip chain and prevents partial-mip clamping.
+    copy_destination: std::sync::atomic::AtomicBool,
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -1336,7 +1365,7 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
         return 0;
     };
     let layout = &t.planes[0].layout;
-    if layout.desc.swizzle.xor() {
+    if !layout.addressable() {
         return 0;
     }
     let block = u64::from(layout.desc.block.max(1));
@@ -1380,7 +1409,7 @@ fn mapped_mip_inner(desc: &ResourceDesc, address: u64, first: u32) -> Option<(u3
     }
     let t = texture_layout(desc).filter(|t| t.planes.len() == 1)?;
     let layout = &t.planes[0].layout;
-    if layout.desc.swizzle.xor() {
+    if !layout.addressable() {
         return None;
     }
     let base = base_level(desc, first);
@@ -1726,6 +1755,15 @@ pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
 
+/// Whether a placed texture description `desc` is title-filled ([`fills`]):
+/// excludes buffers, render targets, depth/stencil targets, and UAV textures.
+#[cfg(windows)]
+pub(crate) fn placed_title_fills(desc: &[u32; 14]) -> bool {
+    // SAFETY: 56 bytes in the description's layout (as `placed_size`).
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    fills(&d)
+}
+
 /// Whether the host supports `D3D12_FEATURE_D3D12_OPTIONS12::RelaxedFormatCastingSupported`
 /// and `ID3D12Device10::CreateCommittedResource3`, allowing `R32_UINT` /
 /// `R32_TYPELESS` UAV textures to be sampled directly as `R9G9B9E5_SHAREDEXP`
@@ -1922,8 +1960,14 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             && r.desc.sample_count <= 1;
         // The levels views show, those of the slots shaders
         // pick by index among them.
+        let is_alias = r.host.placed.load(Relaxed) && alias_of(this).is_some();
+        let title_filled = can_pool_or_evict_as_title_filled(fills(&r.desc), is_alias);
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && alias_of(this).is_none() {
+        if shape_fits
+            && r.host.placed.load(Relaxed)
+            && !is_alias
+            && !r.host.copy_destination.load(std::sync::atomic::Ordering::Acquire)
+        {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -1940,9 +1984,18 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
                 clear,
                 false,
                 false,
+                !is_alias,
                 &r.host.castable,
             ),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear, &r.host.castable),
+            None => host_texture_in(
+                &r.desc.from_level(base),
+                r.host.state,
+                clear,
+                false,
+                true,
+                !is_alias,
+                &r.host.castable,
+            ),
         };
         let Some((texture, castable_r9g9b9e5, casts, override_state)) = texture else {
             if fit.is_none() {
@@ -1975,7 +2028,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             HELD[1].fetch_add(host.bytes, Relaxed);
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
         }
-        host.filled = fills(&r.desc);
+        host.filled = title_filled;
         if host.filled {
             sweep_members().insert(this as usize);
             KINDS[0].fetch_add(1, Relaxed);
@@ -2149,6 +2202,7 @@ pub(crate) fn room_lately() -> bool {
 /// stays under [`effective_room_cap_percent`], so soft admission pauses at
 /// [`effective_room_percent`] do not blank rewritten slots to grey/black.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn stand_in_room_lately() -> bool {
     room_flags_lately() & 2 != 0
 }
@@ -2982,7 +3036,7 @@ fn title_excess_plan(
     }
     let t = texture_layout(desc).filter(|t| t.planes.len() == 1)?;
     let layout = &t.planes[0].layout;
-    if layout.desc.swizzle.xor() {
+    if !layout.addressable() {
         return None;
     }
     let first_eff = first.max(over_cap(desc));
@@ -4065,39 +4119,67 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
-/// A host texture like the title's: same description, in GPU memory,
-/// without the console's layout and flags.
+/// A GPU write needs a whole copy before it records any commands. Once the
+/// GPU owns any mip, growing from title memory would lose written texels.
+/// If a placed view was allocated from the CPU-filled texture pool, marked
+/// title-filled, or created with a partial mip chain (`base > 0`) before its
+/// aliased source target was registered (view-first order), detach the old
+/// copy onto `REPLACED` BEFORE `want_level()`, allocate a full-mip private
+/// copy, and queue descriptor slot rebuilding for `make_waiting()`.
 #[cfg(windows)]
-fn host_texture(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-    casts: &[u32],
-) -> Option<(
-    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    bool,
-    Vec<u32>,
-    Option<u32>,
-)> {
-    host_texture_as(desc, state, clear, false, casts)
+pub(crate) fn copy_target(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    if this.is_null() || resource(this).desc.dimension == BUFFER {
+        return None;
+    }
+    let r = resource(this);
+    r.host.copy_destination.store(true, Release);
+    let mut detached = false;
+    if r.host.placed.load(Relaxed) && alias_of(this).is_some() {
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_detach = made.as_ref().is_some_and(|(host, _)| {
+            copy_target_needs_detach(true, host.piece.is_some(), host.filled, host.base > 0)
+        });
+        if needs_detach {
+            r.host.wanted.store(0, Relaxed);
+            crate::texture::unstage(this);
+            if let Some(old) = made.take() {
+                if old.0.filled {
+                    sweep_members().remove(&(this as usize));
+                }
+                REPLACED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((crate::host::moment(), old));
+                detached = true;
+            }
+        }
+    }
+    want_level(this, 0);
+    let fresh = host_copy(this);
+    if detached {
+        crate::descriptor::queue_texture_replaced(this as usize, r.data() as u64, fresh.is_some());
+    }
+    fresh
 }
 
-/// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
-#[cfg(windows)]
-fn host_texture_as(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-    reserved: bool,
-    casts: &[u32],
-) -> Option<(
-    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    bool,
-    Vec<u32>,
-    Option<u32>,
-)> {
-    host_texture_in(desc, state, clear, reserved, true, casts)
+/// Whether a texture may be treated as CPU-filled (eligible for texture-pool
+/// sub-allocation and idle eviction). Placed views that alias a GPU render
+/// target or UAV are filled by GPU copies, never CPU uploads.
+fn can_pool_or_evict_as_title_filled(fills_desc: bool, is_alias: bool) -> bool {
+    fills_desc && !is_alias
+}
+
+/// Whether an existing host copy must be detached and replaced with a private,
+/// full-mip, non-pooled allocation when a placed alias view becomes a GPU copy
+/// target (view-first creation order, including partial-mip `base > 0` views).
+fn copy_target_needs_detach(
+    is_alias: bool,
+    is_pooled: bool,
+    is_title_filled: bool,
+    has_partial_mips: bool,
+) -> bool {
+    is_alias && (is_pooled || is_title_filled || has_partial_mips)
 }
 
 #[cfg(windows)]
@@ -4107,6 +4189,7 @@ fn host_texture_in(
     clear: *const c_void,
     reserved: bool,
     grow: bool,
+    allow_pool: bool,
     casts: &[u32],
 ) -> Option<(
     windows::Win32::Graphics::Direct3D12::ID3D12Resource,
@@ -4170,11 +4253,12 @@ fn host_texture_in(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if fills(desc)
+    if allow_pool
+        && fills(desc)
         && casts.is_empty()
         && d.sample_count <= 1
         && clear_value.is_none()
-        && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+        && texture_layout(desc).is_some_and(|t| t.planes[0].layout.addressable())
         // SAFETY: the description has the host layout, as below.
         && let Some(t) = unsafe {
             crate::pool::texture_with_growth(
@@ -4464,6 +4548,7 @@ fn hand_out_resource_castable(
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
             shown: std::sync::atomic::AtomicU32::new(0),
+            copy_destination: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -7255,7 +7340,8 @@ float4 lit() : SV_Target { return 1.0; }
             };
             assert!(can_cast_r9g9b9e5(&desc));
             let (texture, castable, _casts, override_state) =
-                host_texture(&desc, 0, std::ptr::null(), &[]).expect("castable R32_UINT texture");
+                host_texture_in(&desc, 0, std::ptr::null(), false, true, true, &[])
+                    .expect("castable R32_UINT texture");
             assert!(castable, "expected CreateCommittedResource3 castable path for flags={flags}");
             assert_eq!(override_state, Some(0));
             let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -7333,5 +7419,21 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(first_whole_of(0, 5, 10 << 10, |_| Some(85 << 10)), 0);
         assert_eq!(first_whole_of(0, 1, 10 << 10, bytes), 0);
         assert_eq!(first_whole_of(0, 5, 10 << 10, |_| None), 0);
+    }
+
+    #[test]
+    fn alias_views_are_not_pooled_or_evicted_as_title_filled() {
+        assert!(can_pool_or_evict_as_title_filled(true, false));
+        assert!(!can_pool_or_evict_as_title_filled(true, true));
+        assert!(!can_pool_or_evict_as_title_filled(false, false));
+        assert!(!can_pool_or_evict_as_title_filled(false, true));
+
+        assert!(copy_target_needs_detach(true, true, true, false));
+        assert!(copy_target_needs_detach(true, true, false, false));
+        assert!(copy_target_needs_detach(true, false, true, false));
+        assert!(copy_target_needs_detach(true, false, false, true));
+        assert!(!copy_target_needs_detach(true, false, false, false));
+        assert!(!copy_target_needs_detach(false, true, true, true));
+        assert!(!copy_target_needs_detach(false, false, true, true));
     }
 }

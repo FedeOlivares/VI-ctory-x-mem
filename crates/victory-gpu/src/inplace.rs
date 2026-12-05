@@ -707,6 +707,24 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     out
 }
 
+/// Whether the 64 KiB page at `page` is shown in more than
+/// [`crate::watch::MANY_VIEWS`] views: [`shown_elsewhere`] leaves those out, so
+/// the other views of it are never made read-only, and a block of it is never
+/// clean.
+pub(crate) fn shown_in_many_views(page: usize) -> bool {
+    let v = views();
+    let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {
+        return false;
+    };
+    let within = page - base;
+    if within >= bytes {
+        return false;
+    }
+    v.pages
+        .get(&(section, offset + within as u64))
+        .is_some_and(|p| p.shown.len() > crate::watch::MANY_VIEWS)
+}
+
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {
