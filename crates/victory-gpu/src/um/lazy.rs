@@ -27,6 +27,10 @@ static WARMING: RwLock<()> = RwLock::new(());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static WANT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static ONWARD: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
+/// Bumped before `ONWARD` invalidations in [`span_added`] and [`released`] so
+/// a concurrent [`want_onward`] that read a stale [`super::reach`] never
+/// permanently poisons `ONWARD`.
+static SPAN_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 const BINDS: usize = 0;
 const UNBINDS: usize = 1;
@@ -285,34 +289,60 @@ fn onward() -> usize {
 }
 
 pub(crate) fn want_onward(at: usize, who: Who) {
+    want_onward_with(at, who, super::reach);
+}
+
+fn want_onward_with(at: usize, who: Who, reach_of: impl FnOnce(u64) -> u64) {
     if at >= SPACE.1 {
         return;
     }
     asked(at, CELL - at % CELL);
     super::demand::want_bounded(at);
     let (word, bit) = ((at >> 16) / 64, 1u64 << ((at >> 16) % 64));
-    if ONWARD[word].load(Ordering::Relaxed) & bit != 0 {
+    if ONWARD[word].load(Ordering::Acquire) & bit != 0 {
         return;
     }
-    let end = (super::reach(at as u64) as usize).min(at.saturating_add(onward()));
+    let epoch = SPAN_EPOCH.load(Ordering::SeqCst);
+    let reached = reach_of(at as u64) as usize;
+    // Cover the whole 64 KiB page's onward reach so a later unaligned address
+    // in the same 64 KiB page (which shares this ONWARD bit) cannot miss the
+    // trailing boundary page.
+    let page_end = (at & !(K64 - 1)).saturating_add(K64);
+    let limit = page_end.saturating_add(onward());
+    let end = reached.min(limit);
     want_as(at, end.saturating_sub(at).max(CELL - at % CELL), who);
-    ONWARD[word].fetch_or(bit, Ordering::Release);
+    // Never memoize when `reach` returned 0 (mirrors empty or span not yet
+    // registered) or if spans changed concurrently.
+    if reached > at && SPAN_EPOCH.load(Ordering::SeqCst) == epoch {
+        ONWARD[word].fetch_or(bit, Ordering::SeqCst);
+        if SPAN_EPOCH.load(Ordering::SeqCst) != epoch {
+            ONWARD[word].fetch_and(!bit, Ordering::SeqCst);
+        }
+    }
 }
 
-/// Clears `ONWARD` memoization bits within `onward()` bytes before a newly
-/// registered span at `at`, so root views whose prior `want_onward` stopped at
-/// the old span boundary will reveal the newly adjacent span on next use.
-pub(crate) fn span_added(at: usize) {
-    let end = at.min(SPACE.1);
-    let start = end.saturating_sub(onward());
+fn clear_onward_range(start: usize, end: usize) {
+    let start = start.min(SPACE.1);
+    let end = end.min(SPACE.1);
     if start >= end {
         return;
     }
     let first = (start >> 16) / 64;
     let last = ((end - 1) >> 16) / 64;
     for word in first..=last.min(ONWARD.len() - 1) {
-        ONWARD[word].store(0, Ordering::Release);
+        ONWARD[word].store(0, Ordering::SeqCst);
     }
+}
+
+/// Clears `ONWARD` memoization bits within `onward()` bytes before and across
+/// a newly registered span `[at, at + len)`, so root views whose prior
+/// `want_onward` stopped at the old span boundary will reveal the newly
+/// adjacent span on next use.
+pub(crate) fn span_added(at: usize, len: usize) {
+    SPAN_EPOCH.fetch_add(1, Ordering::SeqCst);
+    let start = at.min(SPACE.1).saturating_sub(onward());
+    let end = at.saturating_add(len).min(SPACE.1);
+    clear_onward_range(start, end);
 }
 
 fn marked(at: usize) -> bool {
@@ -563,6 +593,10 @@ pub fn reserved(at: usize, len: usize) {
 }
 
 pub(super) fn released(at: usize, len: usize) {
+    if len != 0 && at < SPACE.1 {
+        SPAN_EPOCH.fetch_add(1, Ordering::SeqCst);
+        clear_onward_range(at.saturating_sub(onward()), at.saturating_add(len));
+    }
     if !ACTIVE.load(Ordering::Relaxed) || !aligned(at, len) || !touches(at, len) {
         return;
     }
@@ -1511,4 +1545,96 @@ pub(super) fn line() -> Option<String> {
         n[REFUSED],
         n[WARM]
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clear_test_bits(start: usize, len: usize) {
+        let first = start >> 16;
+        let last = (start + len - 1) >> 16;
+        for page in first..=last {
+            let mask = !(1u64 << (page % 64));
+            WANT[page / 64].fetch_and(mask, Ordering::SeqCst);
+            ONWARD[page / 64].fetch_and(mask, Ordering::SeqCst);
+        }
+    }
+
+    fn wanted(addr: usize) -> bool {
+        let page = addr >> 16;
+        WANT[page / 64].load(Ordering::Acquire) & (1u64 << (page % 64)) != 0
+    }
+
+    fn onward_cached(addr: usize) -> bool {
+        let page = addr >> 16;
+        ONWARD[page / 64].load(Ordering::Acquire) & (1u64 << (page % 64)) != 0
+    }
+
+    #[test]
+    fn want_onward_does_not_memoize_when_reach_is_zero() {
+        let base = SPACE.1 - (384 << 20);
+        let span = onward() + 2 * CELL;
+        clear_test_bits(base, span);
+        want_onward_with(base, Who::Root, |_| 0);
+        assert!(!onward_cached(base));
+        assert!(wanted(base));
+        // Once reach reports the span, the whole onward range is marked and memoized.
+        want_onward_with(base, Who::Root, |_| (base + span) as u64);
+        assert!(onward_cached(base));
+        assert!(wanted(base + onward()));
+        clear_test_bits(base, span);
+    }
+
+    #[test]
+    fn want_onward_covers_trailing_boundary_page_for_same_64k_page() {
+        let base = SPACE.1 - (320 << 20);
+        let span = onward() + 2 * K64;
+        clear_test_bits(base, span);
+        // Unaligned call at base + 0 covers through (base + K64) + onward(),
+        // including the boundary page that base + 0xF000 + onward() lands in.
+        want_onward_with(base, Who::Root, |_| (base + span) as u64);
+        assert!(onward_cached(base));
+        assert!(wanted(base + onward()));
+        assert!(wanted(base + 0xF000 + onward() - 1));
+        clear_test_bits(base, span);
+    }
+
+    #[test]
+    fn want_onward_does_not_poison_on_concurrent_span_added() {
+        let base = SPACE.1 - (256 << 20);
+        let span = onward() + 2 * CELL;
+        clear_test_bits(base, span);
+        // Simulate a span arriving between reading `reach` and memoizing `ONWARD`.
+        want_onward_with(base, Who::Root, |_| {
+            let old_end = (base + CELL) as u64;
+            span_added(base + CELL, CELL);
+            old_end
+        });
+        assert!(!onward_cached(base));
+        // Next call sees the expanded span and reveals it.
+        want_onward_with(base, Who::Root, |_| (base + 2 * CELL) as u64);
+        assert!(onward_cached(base));
+        assert!(wanted(base + CELL));
+        clear_test_bits(base, span);
+    }
+
+    #[test]
+    fn released_and_span_added_invalidate_prior_onward_bits() {
+        let base = SPACE.1 - (192 << 20);
+        let gap = base + CELL;
+        let span = 3 * CELL;
+        clear_test_bits(base, span);
+        want_onward_with(base, Who::Root, |_| (base + 2 * CELL) as u64);
+        assert!(onward_cached(base));
+        // Releasing a later span within `onward()` clears the earlier page's ONWARD bit.
+        released(gap, CELL);
+        assert!(!onward_cached(base));
+        // Re-memoize, then verify `span_added` covering `[base - CELL, gap + CELL)` also clears it.
+        want_onward_with(base, Who::Root, |_| (base + CELL) as u64);
+        assert!(onward_cached(base));
+        span_added(base - CELL, 3 * CELL);
+        assert!(!onward_cached(base));
+        clear_test_bits(base, span);
+    }
 }
