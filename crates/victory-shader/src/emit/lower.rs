@@ -683,7 +683,8 @@ struct Lower<'a> {
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
-    bools: HashMap<(usize, Bool), V>,
+    reordered: crate::structure::Reordered,
+    bools: HashMap<(usize, bool, Bool), V>,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
@@ -2535,10 +2536,21 @@ impl<'a> Lower<'a> {
                         .any(|&a| is_mask(a) || x.st.scc_some.contains_key(&a))
             });
             // Code reading other lanes needs the console's wave size and
-            // lane order; so do lane masks read as numbers, and LDS shared
-            // within one wave, where the console compiler leaves out barriers.
-            // An LDS counter also updates once per console wave, even in a
-            // group containing several waves.
+            // lane order; so do lane masks read as numbers, implicit-derivative
+            // samples (quads 4k..4k+3), and LDS shared within one wave, where
+            // the console compiler leaves out barriers. An LDS counter also
+            // updates once per console wave, even in a group containing several
+            // waves.
+            let implicit_derivatives = |n: &str| {
+                matches!(
+                    n,
+                    "image_sample"
+                        | "image_sample_o"
+                        | "image_sample_cl"
+                        | "image_sample_b"
+                        | "image_sample_b_cl"
+                )
+            };
             console_lanes = insts().any(|i| {
                 let n = i.name();
                 n.starts_with("ds_swizzle")
@@ -2547,6 +2559,7 @@ impl<'a> Lower<'a> {
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32" | "ds_append" | "ds_consume")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
+                    || implicit_derivatives(n)
                     || reads_mask_as_data(x.st, i)
                     || selects_on_mask_data(x.st, i)
             }) || phi_reads_mask
@@ -2731,6 +2744,7 @@ impl<'a> Lower<'a> {
             floats: HashMap::new(),
             block: vec![None; p.blocks.len()],
             cur: 0,
+            reordered: crate::structure::Reordered::new(&x.st.bools),
             bools: HashMap::new(),
             lane_bits: HashMap::new(),
             phi_at,
@@ -2896,6 +2910,25 @@ impl<'a> Lower<'a> {
                     .map(|a| a.offset & !3)
                     .min()
                     .ok_or("a code table")?;
+                // The table is what the compiler appends after the last
+                // instruction. An address whose constant part lies lower
+                // (the `s_getpc_b64` base with the table's offset in its
+                // computed term) took the instructions in as well, inflating
+                // the constant array by thousands of dwords.
+                let code_end = self
+                    .x
+                    .p
+                    .blocks
+                    .iter()
+                    .flat_map(|b| b.insts.iter())
+                    .map(|i| i.machine.offset + 4 * i.machine.words.len())
+                    .max()
+                    .unwrap_or(0) as u32;
+                let first = if (code_end as usize) < self.x.native.code.len() {
+                    first.max(code_end & !3)
+                } else {
+                    first
+                };
                 let code = &self.x.native.code;
                 let words: Vec<u32> = code
                     .get(first as usize..)
@@ -3521,15 +3554,19 @@ impl<'a> Lower<'a> {
             });
         }
         self.shadow_exits = exits;
-        // Loop headers count iterations (`LOOP_LIMIT`).
+        // Loop headers count iterations (`LOOP_LIMIT`), except statically
+        // counted loops (`super::counted`) and bounded shadow-mask loops:
+        // they end by what the code states.
+        let mut counted = None;
         for &b in &order {
-            let header = p.blocks[b]
-                .preds
-                .iter()
-                .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
-            if header
+            let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
+            let header = p.blocks[b].preds.iter().any(|&q| back(q))
                 && !(exits && shadow_mask::bounded_loop(p.blocks[b].offset, self.iteration_limit()))
-            {
+                && counted
+                    .get_or_insert_with(|| super::counted::Counted::new(p))
+                    .passes(b, back)
+                    .is_none();
+            if header {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
@@ -5068,7 +5105,7 @@ impl<'a> Lower<'a> {
         };
         let mask = self.x.st.guards[b][i];
         if mask.is_some_and(|mask| {
-            mask != Bool::TRUE && mask != Bool::FALSE && !self.bools.contains_key(&(self.cur, mask))
+            mask != Bool::TRUE && mask != Bool::FALSE && !self.has_bool(self.cur, mask)
         }) {
             return 0;
         }
@@ -6513,14 +6550,42 @@ impl<'a> Lower<'a> {
 
     // ---- lane booleans ----
 
+    fn has_bool(&self, at: usize, b: Bool) -> bool {
+        self.reordered
+            .already(b)
+            .map_or(self.bools.contains_key(&(at, false, b)), |r| {
+                self.bools.contains_key(&(at, true, r))
+            })
+    }
+
+    /// The code of lane boolean `b` in DXIL block `at`, made from its form in
+    /// [`crate::structure::Reordered`] (where a nested guard is its parent's
+    /// and one atom more), or as the structurisation has it once that table is
+    /// full.
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
+        let st = self.x.st;
+        match self.reordered.import(&st.bools, b) {
+            Some(r) => self.lowered_bool(r, true, at),
+            None => self.lowered_bool(b, false, at),
+        }
+    }
+
+    /// The code of `b`, a node of [`Self::reordered`] (`reordered`) or of the
+    /// structurisation's table, node by node: a node's code is made once per
+    /// block.
+    fn lowered_bool(&mut self, b: Bool, reordered: bool, at: usize) -> Result<V, Why> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
         }
-        if let Some(&v) = self.bools.get(&(at, b)) {
+        if let Some(&v) = self.bools.get(&(at, reordered, b)) {
             return Ok(v);
         }
-        let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
+        let node = if reordered {
+            self.reordered.node(b)
+        } else {
+            self.x.st.bools.node(b)
+        };
+        let (atom, lo, hi) = node.expect("not a constant");
         // A dead descriptor dword is taken as no lanes (`atom`) only where it
         // can only add lanes: where the mask is the dword, the dword ANDed with
         // or ORed into the rest, or the compiler's merge `(s & ~exec) | (d &
@@ -6528,10 +6593,15 @@ impl<'a> Lower<'a> {
         // on every path "no lanes" is the console's result (`p4-shortcuts.md`
         // #2). Where it can take lanes away (XORed with a live mask, negated),
         // no lanes is a wrong value, not an unknown one: refused (card #26).
+        let takes_lanes = if reordered {
+            self.reordered.meet(&[(lo, true), (hi, false)])
+        } else {
+            self.x.st.bools.meet(&[(lo, true), (hi, false)])
+        };
         if let Atom::Opaque(dlo, dhi) = atom
             && self.dead_mask_leaf(dlo, dhi)
             && !assume_dead_joins()
-            && self.x.st.bools.meet(&[(lo, true), (hi, false)])
+            && takes_lanes
         {
             return Err("a dead descriptor dword that can take lanes from a lane mask");
         }
@@ -6544,21 +6614,77 @@ impl<'a> Lower<'a> {
                 m.bin(at, Bin::Xor, a, t)
             }
             (Bool::FALSE, h) => {
-                let h = self.boolean(h, at)?;
+                let h = self.lowered_bool(h, reordered, at)?;
                 self.s.m.bin(at, Bin::And, a, h)
             }
             (l, Bool::TRUE) => {
-                let l = self.boolean(l, at)?;
+                let l = self.lowered_bool(l, reordered, at)?;
                 self.s.m.bin(at, Bin::Or, a, l)
             }
             (l, h) => {
-                let l = self.boolean(l, at)?;
-                let h = self.boolean(h, at)?;
+                let l = self.lowered_bool(l, reordered, at)?;
+                let h = self.lowered_bool(h, reordered, at)?;
                 self.s.m.select(at, a, h, l)
             }
         };
-        self.bools.insert((at, b), v);
+        self.bools.insert((at, reordered, b), v);
         Ok(v)
+    }
+
+    /// Values of lanes 0, 1 and 2 of this lane's quad (the console's 2x2 quad:
+    /// lanes 4k..4k+3) for coordinate VGPR value `v` (lowered here as `x`).
+    /// Read here if every lane runs this block, else where `v` was defined if
+    /// every lane runs that block (a lane outside EXEC here still holds `v`
+    /// from there unless what it ran since wrote that register).
+    /// shortcut: where neither holds, read here, with inactive lanes as the
+    /// host gives them.
+    fn quad_lanes(&mut self, v: Value, x: V) -> [V; 3] {
+        self.s.flags |= flags::WAVE_OPS;
+        let runs = |b: usize| {
+            self.all_lanes_map
+                .as_ref()
+                .is_some_and(|e| e.get(b).copied().unwrap_or(false))
+        };
+        let mut at = if runs(self.cur_ir) {
+            self.cur
+        } else {
+            match self.def_block.get(&v) {
+                // (a program input: there on entry)
+                None => self.s.entry,
+                Some(&d) if runs(d) => self.tail[d].unwrap_or(self.cur),
+                Some(_) => self.cur,
+            }
+        };
+        let i32t = self.s.t.i32;
+        // read earlier: the value as made there (`x` may be made here of it)
+        let x = if at == self.cur {
+            x
+        } else {
+            match self.vals.get(&v) {
+                Some(&Val::I32(y)) => y,
+                Some(&Val::Bit(b)) => self.s.m.cast(at, Cast::ZExt, b, i32t),
+                _ => {
+                    at = self.cur;
+                    x
+                }
+            }
+        };
+        let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let not3 = self.s.m.i32(!3);
+        let first = self.s.m.bin(at, Bin::And, lane, not3);
+        let mut r = [x; 3];
+        for (k, slot) in r.iter_mut().enumerate() {
+            let src = if k == 0 {
+                first
+            } else {
+                let kk = self.s.m.i32(k as u32);
+                self.s.m.bin(at, Bin::Or, first, kk)
+            };
+            *slot = self
+                .s
+                .op(at, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[x, src]);
+        }
+        r
     }
 
     /// Whether the lane-mask pair `(lo, hi)` is a dead descriptor dword
@@ -10040,9 +10166,19 @@ impl<'a> Lower<'a> {
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
+                let shift = u32::from(name.as_bytes()[6] - b'0');
+                let k = self.s.m.i32(shift);
                 let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                let r = self.s.m.bin(c, Bin::Add, t, b);
+                // SCC is the 32-bit unsigned carry-out of `(a << shift) + b`:
+                // either non-zero bits were shifted out of `a`, or `t + b` wrapped.
+                let hi_shift = self.s.m.i32(32 - shift);
+                let hi = self.s.m.bin(c, Bin::LShr, a, hi_shift);
+                let z = self.s.m.i32(0);
+                let shift_ov = self.s.m.cmp(c, pred::NE, hi, z);
+                let add_ov = self.s.m.cmp(c, pred::IULT, r, t);
+                let carry = self.s.m.bin(c, Bin::Or, shift_ov, add_ov);
+                (r, Some(carry))
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -10053,7 +10189,8 @@ impl<'a> Lower<'a> {
                     _ => pred::SGT,
                 };
                 let t = self.s.m.cmp(c, p, a, b);
-                (self.s.m.select(c, t, a, b), None)
+                // SCC is 1 iff src0 won the comparison (`src0 < src1` or `src0 > src1`).
+                (self.s.m.select(c, t, a, b), Some(t))
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;
@@ -17180,7 +17317,6 @@ impl<'a> Lower<'a> {
                 0
             };
             let coord_base = first + 2 * deriv_regs;
-            let mut cs = vec![fu; 4];
             // With a16, sampling coordinates, gradients, LOD and clamp are f16.
             let to_float = |l: &mut Self, x: V| {
                 if *a16 {
@@ -17196,28 +17332,48 @@ impl<'a> Lower<'a> {
             // A level query takes no array slice (the code may pass anything
             // there, e.g. an unwritten register; DXIL wants it undefined).
             let read = if op == 81 { spatial } else { coords };
-            for (k, slot) in cs.iter_mut().enumerate().take(read) {
-                let x = addr_packed(self, coord_base, k)?;
-                *slot = to_float(self, x);
-            }
-            if kind == 5 {
-                let dir = self.cube_direction(cs[0], cs[1], cs[2]);
-                cs[..3].copy_from_slice(&dir);
-            }
-            if *unorm {
-                // Texel coordinates: divided by the size of level 0.
-                let i32t = self.s.t.i32;
-                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-                let z = self.s.m.i32(0);
-                let d = self
-                    .s
-                    .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
-                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
-                    let n = self.s.m.extract(c, d, k as u32);
-                    let n = self.s.m.cast(c, Cast::UiToFp, n, self.s.t.f32);
-                    *slot = self.s.m.bin(c, Bin::SDiv, *slot, n);
+            // The coordinates the host's sampler takes, of the coordinate
+            // VGPRs' values `raw` (from `coord_base`): the f16 halves under
+            // a16, a cube's direction, texel coordinates divided by level 0's
+            // size.
+            let make_coords = |l: &mut Self, raw: &[V]| -> Vec<V> {
+                let mut cs = vec![fu; 4];
+                for (k, slot) in cs.iter_mut().enumerate().take(read) {
+                    let mut x = raw[if *a16 { k / 2 } else { k }];
+                    if *a16 {
+                        let c = l.cur;
+                        let (sh, mask) =
+                            (l.s.m.i32(16 * (k as u32 % 2)), l.s.m.i32(0xFFFF));
+                        let t = l.s.m.bin(c, Bin::LShr, x, sh);
+                        x = l.s.m.bin(c, Bin::And, t, mask);
+                    }
+                    *slot = to_float(l, x);
                 }
-            }
+                if kind == 5 {
+                    let dir = l.cube_direction(cs[0], cs[1], cs[2]);
+                    cs[..3].copy_from_slice(&dir);
+                }
+                if *unorm {
+                    // Texel coordinates: divided by the size of level 0.
+                    let i32t = l.s.t.i32;
+                    let dims = l.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                    let z = l.s.m.i32(0);
+                    let d = l
+                        .s
+                        .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
+                    for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
+                        let n = l.s.m.extract(c, d, k as u32);
+                        let n = l.s.m.cast(c, Cast::UiToFp, n, l.s.t.f32);
+                        *slot = l.s.m.bin(c, Bin::SDiv, *slot, n);
+                    }
+                }
+                cs
+            };
+            let coord_regs = if *a16 { read.div_ceil(2) } else { read };
+            let raw = (0..coord_regs)
+                .map(|j| addr_u32(self, coord_base + j))
+                .collect::<Result<Vec<_>, _>>()?;
+            let cs = make_coords(self, &raw);
             if op == 81 {
                 // The clamped then the unclamped level of detail. An array's
                 // slice is not part of the coordinates here: the host's
@@ -17353,16 +17509,61 @@ impl<'a> Lower<'a> {
                 l.cur = merge;
                 last_r
             };
+            // With a16 the bias is an f16 in the low half of its word (the
+            // word is whole, the value is not).
+            let read_bias = |l: &mut Self| -> Result<V, Why> {
+                let bias = addr_u32(l, usize::from(offset_word))?;
+                Ok(if *a16 {
+                    let low = l.s.m.i32(0xFFFF);
+                    let bias = l.s.m.bin(c, Bin::And, bias, low);
+                    to_float(l, bias)
+                } else {
+                    l.as_float(bias)
+                })
+            };
             match op {
-                // Outside a pixel shader there are no screen derivatives:
-                // the validator refuses `sample` there ("features
-                // incompatible with the shader stage": 730 compute programs,
-                // among them the G-buffer resolves and the sky), and what a
-                // driver does with it is its own affair.
-                // shortcut: such a sample reads level 0 (a bias: that
-                // level). The console takes derivatives from neighbouring
-                // lanes there; compute them from the lanes if a resolve
-                // shows the wrong mip.
+                // A compute program: the console runs it in whole-quad mode and
+                // its sampler takes derivatives from each quad (lanes 4k..4k+3:
+                // top-left, top-right, bottom-left, bottom-right). Compute
+                // shaders have no screen derivatives in DXIL, so synthesize
+                // explicit gradients from quad neighbors via `sampleGrad`. A
+                // bias scales both gradients by 2^bias (keeping anisotropy).
+                60 | 61 if self.s.threads.is_some() && self.s.mesh.is_none() => {
+                    self.cross_lane(false)?;
+                    let bias = if op == 61 {
+                        Some(read_bias(self)?)
+                    } else {
+                        None
+                    };
+                    let mut lanes: [Vec<V>; 3] = Default::default();
+                    for (j, &x) in raw.iter().enumerate() {
+                        let r = *regs.get(coord_base + j).ok_or("an image address")?;
+                        let v = inst.read(Reg::V(r)).ok_or("an image address")?;
+                        let q = self.quad_lanes(v, x);
+                        for (l, x) in lanes.iter_mut().zip(q) {
+                            l.push(x);
+                        }
+                    }
+                    let [c0, c1, c2] = lanes.map(|raw| make_coords(self, &raw));
+                    let scale = bias.map(|b| self.unary(21, b)); // 2^bias (Exp is base 2)
+                    let mut g = vec![fu; 6];
+                    for k in 0..if kind == 5 { 3 } else { spatial } {
+                        let mut dx = self.s.m.bin(c, Bin::Sub, c1[k], c0[k]);
+                        let mut dy = self.s.m.bin(c, Bin::Sub, c2[k], c0[k]);
+                        if let Some(s) = scale {
+                            dx = self.s.m.bin(c, Bin::Mul, dx, s);
+                            dy = self.s.m.bin(c, Bin::Mul, dy, s);
+                        }
+                        g[k] = dx;
+                        g[3 + k] = dy;
+                    }
+                    args.extend(&os);
+                    args.extend(g);
+                    args.push(clamp);
+                    call_sample(self, "sampleGrad.f32", 63, &args, &mut gathered)
+                }
+                // A vertex or mesh program has no derivatives.
+                // shortcut: such a sample reads level 0 (a bias: that level).
                 60 if !self.s.pixel => {
                     args.extend(&os);
                     args.push(self.s.m.f32(0));
@@ -17374,16 +17575,7 @@ impl<'a> Lower<'a> {
                     call_sample(self, "sample.f32", 60, &args, &mut gathered)
                 }
                 61 => {
-                    // With a16 the bias is an f16 in the low half of its
-                    // word (the word is whole, the value is not).
-                    let bias = addr_u32(self, usize::from(offset_word))?;
-                    let bias = if *a16 {
-                        let low = self.s.m.i32(0xFFFF);
-                        let bias = self.s.m.bin(c, Bin::And, bias, low);
-                        to_float(self, bias)
-                    } else {
-                        self.as_float(bias)
-                    };
+                    let bias = read_bias(self)?;
                     args.extend(&os);
                     if self.s.pixel {
                         args.extend([bias, clamp]);

@@ -92,6 +92,8 @@ pub mod host;
 mod int64_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
+pub mod by_hash;
+mod counted;
 mod lower;
 mod node_probe;
 mod own_bits;
@@ -1345,14 +1347,18 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(usual, 63, "the passes of the builds before the wide loads");
+        assert_eq!(
+            usual,
+            63 | super::bitcode::opt::FIXED,
+            "the default passes include FIXED and omit WIDE and DOM_LOADS"
+        );
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("127")), 127);
         assert_eq!(
-            parse_shader_opt(Some("191")),
+            parse_shader_opt(Some("447")),
             usual | super::bitcode::opt::DOM_LOADS
         );
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);

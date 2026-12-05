@@ -27,4 +27,10 @@
 //! load alignment with preserved 32-byte alignment across `records_copied`, and
 //! dominator-LCA (outside natural loops) placement for fixed-table descriptor
 //! handles instead of unconditional entry-block hoisting.
-pub const FORK_TRANSLATOR_REVISION: u32 = 2;
+//! 3: SALU SCC fixes (s_lshl{1..4}_add_u32 carry-out, s_min/max src0-won),
+//! compute image_sample/image_sample_b quad-lane sampleGrad derivatives,
+//! tbuffer_load_format halves exclusion, code_dword code_end clamp,
+//! statically counted loop limit removal, BDD variable reordering, FIXED
+//! write-free buffer load + SLOT_STRIDES CSE, and per-program by_hash rules
+//! (PS_VoxelizeVisiblity, water volumetrics LDS init, VS_WaterResolveTiled).
+pub const FORK_TRANSLATOR_REVISION: u32 = 3;
