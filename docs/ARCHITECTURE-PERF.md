@@ -3830,18 +3830,64 @@ What Phase 3 settled (and where expectations differed):
   1. **Walk / Drive `norm@9500` landed `+0.38 / +0.34 ms` above Stage 2B** (`26.64 / 29.61 ms` vs. `26.26 / 29.27 ms`), while `gpu_wait_ms` (`11.24 → 11.31 ms`), `preparing_ms` (`4.93 → 4.98 ms`), `copy_ms` (`1.22 → 1.28 ms`), and `radv` `copies taken away` (`0.3 ms/10s`) all held within `0.07 ms`, `>= 60 ms` frames improved (`0.26 % → 0.23 %`), and both walk (`-1.07 ms`) and drive (`-1.32 ms`) remained well ahead of Baseline (`27.71 / 30.93 ms`). The small `~0.35 ms` delta is within run-to-run route/streaming variance plus any minor TLB cost from `5w`'s `278 MiB` using 64 KiB PTEs rather than 2 MiB PTEs `[inference]`.
   2. **Background `victory-sweep` dropped `-5.1 ms` avg (`36.82 → 31.75 ms`) and `-7.7 ms` max (`70.3 → 62.6 ms`), rather than down to `3–8 ms`:** removing 6× `texture_layout()` and per-texture `HOST_WRITTEN` locks trimmed `~14 %`, while the remaining ~31 ms comes from scanning all `~50k` `sweep_members()` (`made.try_lock()`, `backing_gone_raw`, `first_viewed_positive()` lookup) on the background thread `[inference]`. It did not impair frame pacing (`written_to_shown` improved `13.41 → 9.22 ms` with `0` windows `> 50 ms`, `>= 60 ms` fell `0.26 % → 0.23 %`).
 
+## Cross-fork audit & ports (`xmem-improvements`)
 
+Five commits off `main` (`1aeb9ed`) porting verified correctness, visual, frame-generation, GPU recording, and shader/vkd3d improvements extracted from a full crate-by-crate audit of `improvement-fork` (`larp`, a fork of `Marvisak/VIctory`), while keeping all RDNA 3 unified-memory (`um.rs`, `RADV.bvh64`), Wave64, `port_cbv`, indirect clamping, and demand-VRAM advantages intact.
 
+### What changed
 
+1. **`f55a0e2` — `fix(hle,loader): audio pump, pad latency, cpu placement, loader safety`:**
+   - **Audio (`crates/victory-hle/src/modules/audio.rs`):** event-driven WASAPI pump (`AUDCLNT_STREAMFLAGS_EVENTCALLBACK` + `SetEventHandle`), explicit 512-frame (`~10.7 ms`) buffer sizing, fixed WASAPI buffer-size query, and clean pump wake/drain.
+   - **Input (`crates/victory-hle/src/modules/gameinput.rs`, `gameinput/hid.rs`, `gameinput/xinput.rs`, `README.md`):** reduced gamepad/HID poll latency, safe `SDL_HIDAPI_DISABLE_UDEV` guard, and `VICTORY_KEYS=1` diagnostic logging.
+   - **CPU placement (`crates/victory-hle/src/modules/kernel/cores.rs`, `kernel.rs`, `README.md`, `run.conf.default`):** `VICTORY_CORES=fast|title|free` (default `fast` ignores hardcoded Xbox affinity masks and keeps title threads on the highest-L3 / fastest core class on hybrid/dual-CCD CPUs while leaving background workers free).
+   - **Loader (`crates/victory-loader/src/`):** hardened PE/TEB/exception/stack handling and loader safety checks.
+2. **`31eec0c` — `feat(hooks,framegen): title races, FG camera/HDR, FSR RCAS, slotfree`:**
+   - **Title hooks (`crates/victory-game/src/hooks.rs`, `README.md`, `run.conf.default`):** title data-race fixes, optional `VICTORY_MIP_DROP` mip-band hook (`0` default), and slot-free cleanup.
+   - **Frame generation & FSR (`crates/victory-gpu/src/present/framegen.rs`, `present/fsr.rs`, `README.md`, `run.conf.default`):** improved FG camera/HDR parameter plumbing and added `VICTORY_FSR_SHARPNESS` (`0.0`–`1.0`, off at `0.0`) RCAS sharpening.
+3. **`ffc372b` — `perf(gpu): root-arg dedup, phone-photo readback, descriptor/sync/pool fixes`:**
+   - **Root-arg dedup & sample-mask skip (`draw.rs`, `pipeline/host.rs`):** `Sent` root-arg deduplication across `Set*Root*` calls, precomputed `USER_VIEW_BIAS` bitset on `Stage`, and slot 142 (`0x470`) quad sample-mask skip for zero-pixel side-effect-free draws.
+   - **Command lists & barriers (`list.rs`, `list/thin.rs`):** fixed `allocate_upload` 32-bit ABI args, pooled `SPARE_STATES` on `Detached`, stack `[0u64; 8]` in `targets()`, and split `sync_cache` (`0x418`, UAV barrier or no-op when `!builder_runs()`) from `sync_wait` (`0x420`, enhanced `ALL/COMMON` global barrier via `list.list.precise()`).
+   - **Texture readback (`texback.rs`):** raised staging pool cap to 4 MiB (pools 960×536 RGBA8 phone photos), passed empty write range on `Unmap`, and added zero-tiling direct linear copy fast path.
+   - **Resources, descriptors, pools, queues, capture (`resource.rs`, `descriptor/host.rs`, `pool.rs`, `pipeline/prepared.rs`, `queue/behind.rs`, `capture.rs`):** `CreateCommittedResource3` castable format forwarding & `HostTexture::casts`, `in_texture` mip/slice bounds checks before SRV/UAV creation, cached `typed_store`/`stores` checks in `fits()`, `elements_inside` clamping, 32-bit-channel `typeless_as_float`, `HostHeap::keep_shown` avoiding COM `AddRef`/`Release`, removed dead unreachable twin branches, `Pool::take_unlocked` releasing `TEXTURES`/`STAGING` locks across D3D12 heap/resource creation, `QUEUED` in-memory cache of pending `save_later` blobs, `100 µs` queue poll `wait_timeout`, and `half`/`small_float` NaN handling.
+4. **`8457d3c` — `feat(gpu): real host GPU occlusion queries via segment splitting`:**
+   - **Host occlusion queries (`query.rs`, `queue.rs`, `object.rs`, `host.rs`, `list.rs`, `list/thin.rs`, `draw.rs`):** replaced synthetic constant-visible occlusion stubs with segment-splitting `D3D12_QUERY_HEAP_TYPE_OCCLUSION` (512-slot chunks + persistently mapped readback buffers, `OPEN_MOST = 64`, `Arc<Answers>`, `OLD = 1 << 20` fallback on dropped draws / open-at-close / unbegun / overflow, automatic hand-over across `list::cut`, and `query::outside` around internal depth-twin passes).
+5. **`49fa1c3` — `fix(vkd3d,shader)!: TypedBuffer coherence, SALU SCC, compute sampleGrad`:**
+   - **vkd3d-proton (`patches/vkd3d.patch`, `patches/vkd3d.dxil-spirv.patch`):** omit `NonWritable` on `TypedBuffer` UAVs when `require_uav_thread_group_coherence` is set in `dxil_converter.cpp`, and bump `vkd3d_compute_shader_interface_key` (`0x54425546u`) in `device.c` (rebuilt via `./setup.sh vkd3d`).
+   - **Shader translator (`crates/victory-shader/`, `crates/victory-gpu/src/shader_cache.rs`, `README.md`):**
+     - SALU `SCC` fixes: carry-out for `s_lshl{1..4}_add_u32` and `src0`-won for `s_min/max_{i,u}32`.
+     - Compute implicit derivatives: synthesize quad-neighbor `sampleGrad.f32` (scaling gradients by `2^bias` for `image_sample_b*`) with `console_lanes` quad ordering instead of hardcoding mip 0.
+     - Exclude `tbuffer_load_format_*` from 16-bit halves-only reads (`halves.rs`); clamp `code_dword` constant table start to `code_end`; omit `LOOP_LIMIT` iteration counters on statically counted scalar loops (`counted.rs`); reorder lane-boolean BDD variables for nested guards (`Reordered` in `structure.rs`, preserving `dead_mask_leaf` monotonicity); add `FIXED = 256` to `opt.rs` `DEFAULT` (`319`) for dominator-tree CSE on write-free buffer loads and immutable host tables (`SLOT_STRIDES`, `SLOT_MEMORY`), preserving the RDNA 4 `getDimensions` guard and `DOM_LOADS`.
+     - Per-program `by_hash.rs` code rules (excluded from `VICTORY_SHADER_SOURCE_HASH` and mixed into `shader_cache.rs` via `rule_key`): `PS_VoxelizeVisiblity` (`405bfb31f54125ae`), 4× water transmission volumetrics LDS init (`5dc3b25986622949`, `6f225b641c5b0708`, `6871d6e4b3ac9a10`, `a10179ab7eda0dc3`), and `VS_WaterResolveTiled_Variant` (`24abbd85477b8da6`).
+     - Bumped `FORK_TRANSLATOR_REVISION` from `2` to `3` (leaving upstream `TRANSLATOR_VERSION = 20` untouched).
 
+### Explicitly skipped from `improvement-fork`
 
+- **vkd3d-proton Wave32 forcing (`vkd3d-proton-wave32.patch` hunks 1 & 3):** skipped to preserve native Wave64 on RX 7900 XT (RDNA 3) and `VICTORY_RDNA_FLOAT`.
+- **Non-UM memory/paging/DXR workarounds:** skipped `larp`'s shadow/heapfeed/pager/d3d12ma/DXR BVH stacks because this fork runs unified memory (`um.rs`, `um/demand.rs`) + hardware `RADV.bvh64`.
+- **256-byte `constant_uploads` & removing indirect clamping:** skipped; we keep `port_cbv.rs` and indirect count clamping (live logs previously caught bogus mesh counts `0xffff8080`).
+- **Fixed-table `by_hash` rules already fixed upstream/here** (and any RDNA 4 / Windows-only driver workarounds).
 
+### Offline verification (`49fa1c3`, `victory.source = 282b536eec1d6bf5`)
 
+- `PKG=victory ./build.sh check` and `PKG=victory ./build.sh build`: **0 errors, 0 warnings** (`./setup.sh vkd3d` rebuilt cleanly).
+- `victory-core` (Wine): **35 passed, 0 failed**.
+- `victory-game` (Wine): **4 passed, 0 failed**.
+- `victory-loader` (Wine): **87 passed, 0 failed**.
+- `victory-shader` (Wine, live RX 7900 XT): **418 passed, 0 failed, 4 ignored**.
+- `victory-hle` (Wine): **174 passed, 5 failed** (exact 5 known: 3× `gameinput::tests`, `net::tests::only_loopback_is_reachable`, `xgamesave::tests::a_kept_blob_past_the_link_limit_is_copied`).
+- `victory-gpu` (Wine, skipping `descriptor::tests::views_die_with_their_resource`): **388 passed, 5 failed** (strict subset of the 6 known: 2× `indirect::tests::host_list_*`, 3× `watch`, including live RX 7900 XT nested occlusion query test `query::tests::host_nested_and_unclosed_occlusion_queries_land_cleanly`).
+- RX 7900 XT card test `um::tests::pages_move_between_ram_and_card_with_their_bytes --ignored`: **1 passed, 0 failed** (`24.15 s`).
 
+### Expected effects before the measured run (beside `play-20261205-042502`)
 
+Because Commit 5 (`49fa1c3`) bumps `FORK_TRANSLATOR_REVISION` (`2 → 3`) and `vkd3d`'s `shader_interface_key`, the measured run requires `./run.sh shaders` followed by `./run.sh warm` before `./run.sh play`.
 
+| Metric | Baseline (`play-20261205-042502`) | Expected on `xmem-improvements` `[inference]` |
+|---|---|---|
+| **Walk / Drive `norm@9500`** | `26.64 / 29.61 ms` | Flat to `-0.5 to -1.5 ms` faster from real occlusion culling (fewer occluded flares/draws), `FIXED` + `counted` + `Reordered` shader codegen, and `Sent` root-arg dedup `[inference]` |
+| **`preparing_ms` / `gpu_wait_ms`** | `4.98 / 11.31 ms` | `preparing_ms` flat to `-0.3 ms` (root-arg dedup, `SPARE_STATES`, unlocked `Pool::take_unlocked`, `sync_cache` split); `gpu_wait_ms` flat to slightly lower `[inference]` |
+| **Visuals & stability** | Clean | Fixes water transmission volumetrics/resolve artifacts, `PS_VoxelizeVisiblity` shader refusal, compute texture mip selection (`sampleGrad`), TypedBuffer UAV coherency, lens-flare/occlusion visibility, phone-photo readback hitches, and WASAPI audio pump smoothness `[inference]` |
+| **DXGI `vram` / free VRAM** | `10,844` (`10,978` pk) / `6,754 MiB` | Hold within `±200 MiB` (small query heap + readback pool `< 1 MiB`) `[inference]` |
+| **`>= 60 ms` / `written_to_shown` / errors** | `0.23 % (10)` / `9.22 ms` (`0 > 50 ms`) / `0` | Hold or improve (`Pool::take_unlocked` reduces texture/staging lock stalls); `0` errors/refused/gaps `> 1.4 s` `[inference]` |
 
-
-
-
-
+*Pending measured run.*

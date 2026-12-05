@@ -439,12 +439,14 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_EARLY_DEPTH=0` | On by default: emit `ForceEarlyDepthStencil` on every pixel shader that asks for early depth without exporting depth/stencil/coverage (`0`: cell-window prepass only). Changes the shader cache key |
 | `VICTORY_CACHE_PRUNE=1` | Off by default: have `victory shaders` remove translations unused for 14+ days and `victory warm` remove older pipeline-cache key folders (keeping the newest) |
 | `VICTORY_BENCH=rt`, `VICTORY_BENCH=nort` | A benchmark run with fixed settings (4K, FSR quality, ray tracing on or off) that closes itself after `VICTORY_BENCH_MINUTES` (5); results in `local/benchmark/`. The `F1` menu's benchmark rows start the same run |
+| `VICTORY_KEYS=1` | Log game-side keyboard events as the title reads them |
 | `VICTORY_KEYS_FILE=<file>` | Diagnostics build: holds the keys the file names, to drive a running game from a shell |
 | `VICTORY_DSP_CONVOLVE=0` | On by default: disable mono audio DSP convolutions (falls back to short pass-through / silence) to isolate DSP CPU load |
 | `VICTORY_DSP_DUMP=1` | Saves each distinct impulse response the game hands the audio DSP (phone and radio voices, reverbs) to `local/dsp/`, for `tools/dsp-ir.py` to work out their layout |
 
-To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=63`
-for the default passes and `VICTORY_SHADER_OPT=191` to add the experimental
+To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=319`
+for the default passes (which include write-free buffer / host-table `FIXED`
+reuse) and `VICTORY_SHADER_OPT=447` to add the experimental `DOM_LOADS`
 pass. The shader cache keys include this setting. Compare the same capture
 with warm pipelines and check both the resulting image and GPU frame time.
 
