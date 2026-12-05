@@ -46,7 +46,7 @@ pub(crate) struct Canon {
 unsafe impl Send for Canon {}
 unsafe impl Sync for Canon {}
 
-static STATS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
+static STATS: [AtomicU64; 25] = [const { AtomicU64::new(0) }; 25];
 static STEP: AtomicU32 = AtomicU32::new(1);
 static REST: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -74,6 +74,8 @@ pub(crate) const UNPLANNED: usize = 17;
 pub(crate) const APART: usize = 20;
 const UNMADE: usize = 21;
 const UNPLACED: usize = 22;
+pub(crate) const UAV_SNAP: usize = 23;
+pub(crate) const UAV_SNAP_BYTES: usize = 24;
 
 pub(crate) fn count(what: usize, n: u64) {
     STATS[what].fetch_add(n, Relaxed);
@@ -175,7 +177,7 @@ fn key_of(i: u32, generation: u32) -> u64 {
 }
 
 fn read(handle: u64) -> [u32; 4] {
-    unsafe { (handle as *const [u32; 4]).read_volatile() }
+    crate::descriptor::read_head(handle)
 }
 
 struct Table {
@@ -915,7 +917,7 @@ pub(crate) fn round(required: bool) {
 ///
 /// # Safety
 /// Both ranges are `bytes` long, a multiple of 32, and do not overlap.
-unsafe fn copy_slots(from: usize, to: usize, bytes: usize) {
+pub(crate) unsafe fn copy_slots(from: usize, to: usize, bytes: usize) {
     use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
     for at in (0..bytes).step_by(32) {
         // SAFETY: the caller's; AVX is part of the build's target.
@@ -1124,7 +1126,7 @@ pub(crate) fn line(frames: f64) {
         c.free.lock().unwrap_or_else(|e| e.into_inner()).len(),
     );
     tracing::info!(
-        "records per frame: {:.0} title slots told, {:.0} changed what they name, {:.1} named a view slot given away; {:.1} view slots made, {:.1} put to rest, {:.1} freed ({held} taken so far, {free} free again), {:.1} stood in for by what their slot showed; {:.0} tables looked at by draws, {:.0} of their views brought up to date ({:.0} not made yet, {:.0} written by the shader, {:.0} after the list changed, {:.0} first in the list); outside the card's reach: {:.0} copied for a draw ({:.1} KB), {:.0} left; {:.2} buffer views by number made on a copy apart from title memory; {:.0} tables' bases given outside the tables looked at; {:.1} views by number not made for want of their memory",
+        "records per frame: {:.0} title slots told, {:.0} changed what they name, {:.1} named a view slot given away; {:.1} view slots made, {:.1} put to rest, {:.1} freed ({held} taken so far, {free} free again), {:.1} stood in for by what their slot showed; {:.0} tables looked at by draws, {:.0} of their views brought up to date ({:.0} not made yet, {:.0} written by the shader, {:.0} after the list changed, {:.0} first in the list); outside the card's reach: {:.0} copied for a draw ({:.1} KB), {:.0} left; {:.0} UAV tables snapped ({:.1} KB); {:.2} buffer views by number made on a copy apart from title memory; {:.0} tables' bases given outside the tables looked at; {:.1} views by number not made for want of their memory",
         s[TOLD],
         s[MOVED],
         s[STALE],
@@ -1141,6 +1143,8 @@ pub(crate) fn line(frames: f64) {
         s[COPIED],
         s[COPIED_BYTES] / 1024.0,
         s[LEFT],
+        s[UAV_SNAP],
+        s[UAV_SNAP_BYTES] / 1024.0,
         s[APART],
         s[UNPLANNED],
         s[UNMADE]

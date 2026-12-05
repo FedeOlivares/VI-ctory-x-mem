@@ -1294,13 +1294,29 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+/// Reads the first 16 bytes (`[VIEW_TAG, i, generation, word]`) of the
+/// descriptor slot at `handle` as a single atomic 16-byte aligned load on
+/// x86-64 (all heap descriptor slots are 16- or 32-byte aligned), preventing
+/// torn `(index, generation)` reads against concurrent slot writes.
+pub(crate) fn read_head(handle: u64) -> [u32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if handle.is_multiple_of(16) {
+        // SAFETY: descriptor slots are at least 16 bytes (32 for views),
+        // aligned to 16; volatile `__m128i` lowers to one 16-byte load.
+        return unsafe {
+            std::mem::transmute((handle as *const std::arch::x86_64::__m128i).read_volatile())
+        };
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    unsafe { (handle as *const [u32; 4]).read_unaligned() }
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let [tag, i, generation, _] = read_head(handle);
     if tag != VIEW_TAG {
         return None;
     }
@@ -1405,11 +1421,34 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
         unsafe {
-            // What is there already is never written.
+            // What is there already is never written. When copying view or
+            // sampler slots, store each 32- or 16-byte slot whole so concurrent
+            // readers never see a torn `(index, generation)` pair.
             let (to, from, n) = (dst as *mut u8, src as *const u8, len as usize);
             if std::slice::from_raw_parts(to.cast_const(), n) != std::slice::from_raw_parts(from, n)
             {
-                std::ptr::copy(from, to, n);
+                let backward = dst > src && dst < src + len;
+                match step {
+                    32 => {
+                        use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+                        for k in 0..u64::from(count) {
+                            let idx = if backward { u64::from(count) - 1 - k } else { k };
+                            let off = (idx * 32) as usize;
+                            let slot = _mm256_loadu_si256(from.add(off).cast::<__m256i>());
+                            _mm256_storeu_si256(to.add(off).cast::<__m256i>(), slot);
+                        }
+                    }
+                    16 => {
+                        use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128};
+                        for k in 0..u64::from(count) {
+                            let idx = if backward { u64::from(count) - 1 - k } else { k };
+                            let off = (idx * 16) as usize;
+                            let slot = _mm_loadu_si128(from.add(off).cast::<__m128i>());
+                            _mm_storeu_si128(to.add(off).cast::<__m128i>(), slot);
+                        }
+                    }
+                    _ => std::ptr::copy(from, to, n),
+                }
             }
         };
         // SAFETY: as above.

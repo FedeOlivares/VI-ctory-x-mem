@@ -79,6 +79,11 @@ pub(crate) struct Staging {
     dirty: std::sync::atomic::AtomicBool,
     dirty_levels: std::sync::atomic::AtomicU32,
     uploaded: std::sync::atomic::AtomicBool,
+    /// True only once at least one valid detile has written into this staging
+    /// buffer: guards both `ahead` and `PreludeUpload` against publishing
+    /// uninitialized or recycled staging memory when `refresh_timed` defers
+    /// (all-zero partial memory or concurrent DirectStorage write).
+    pub(crate) staged: std::sync::atomic::AtomicBool,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
@@ -1422,6 +1427,9 @@ impl PreludeUpload {
             spared_upload(self, parts, parts);
             return None;
         }
+        if !self.staging.staged.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
@@ -1585,7 +1593,13 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
 }
 
 impl Staging {
-    fn refresh_levels(&self, last: &mut Last, written: &[(usize, u64)], previous: u64) -> Levels {
+    fn refresh_levels(
+        &self,
+        last: &mut Last,
+        written: &[(usize, u64)],
+        previous: u64,
+        coming_before: u64,
+    ) -> Levels {
         use std::sync::atomic::Ordering::Relaxed;
         if self.layout.slices != 1
             || self.layout.desc.dimension != victory_formats::texture::Dimension::Tex2d
@@ -1625,6 +1639,8 @@ impl Staging {
         let mut dirty = 0u32;
         let mut bytes = 0;
         let mut cached = None;
+        let mut raced = false;
+        let end_addr = start.saturating_add(self.read);
         with_read(self.read, |tiled| {
             for (i, (&(lo, hi, version, sealed), level)) in
                 parts.iter().zip(&mut last.levels).enumerate()
@@ -1653,6 +1669,12 @@ impl Staging {
                         hi - lo,
                         false,
                     );
+                    if crate::watch::coming_waits()
+                        && crate::watch::coming_since(start, end_addr, coming_before)
+                    {
+                        raced = true;
+                        return;
+                    }
                     bytes += hi - lo;
                     cached = Some((lo, hi));
                 }
@@ -1673,6 +1695,13 @@ impl Staging {
                 level.checked = frame;
             }
         });
+        if raced {
+            crate::watch::note_coming_deferred();
+            last.asked = 0;
+            last.levels.clear();
+            crate::descriptor::host::remapped(start, self.read);
+            return Levels::Done(0);
+        }
         last.hash = if self.footprints.len() == 1 && parts[0].0 == 0 && parts[0].1 == self.read {
             last.levels[0].hash
         } else {
@@ -1686,6 +1715,8 @@ impl Staging {
             }
             self.dirty_levels
                 .fetch_or(dirty, std::sync::atomic::Ordering::Release);
+            self.staged
+                .store(true, std::sync::atomic::Ordering::Release);
             self.dirty.store(true, std::sync::atomic::Ordering::Release);
         }
         VERSION_COUNTS[3].fetch_add(bytes as u64, Relaxed);
@@ -1761,12 +1792,31 @@ impl Staging {
     fn refresh_timed(&self) -> usize {
         let size = self.read;
         let start = self.memory as usize;
+        let end = start.saturating_add(size);
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
         if alone && last.hash.is_some() {
             return 0;
         }
+        if crate::watch::coming_waits() && crate::watch::coming(start, end) {
+            crate::watch::note_coming_deferred();
+            last.asked = 0;
+            crate::descriptor::host::remapped(start, size);
+            return 0;
+        }
+        let coming_before = crate::watch::coming_seq();
+        let raced_coming = |last: &mut Last| -> bool {
+            if crate::watch::coming_waits() && crate::watch::coming_since(start, end, coming_before)
+            {
+                crate::watch::note_coming_deferred();
+                last.asked = 0;
+                crate::descriptor::host::remapped(start, size);
+                true
+            } else {
+                false
+            }
+        };
         if !alone
             && let Some((now, written)) =
                 waited(1, || crate::watch::writes(start, start + size, false))
@@ -1780,10 +1830,19 @@ impl Staging {
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
-            with_read(size, |read| {
+            let detiled = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                if raced_coming(last) {
+                    return false;
+                }
                 self.detile(read);
+                self.staged
+                    .store(true, std::sync::atomic::Ordering::Release);
+                true
             });
+            if !detiled {
+                return 0;
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
             return size;
@@ -1804,7 +1863,8 @@ impl Staging {
             && let Some((now, written)) =
                 waited(1, || crate::watch::writes(start, start + size, true))
         {
-            match self.refresh_levels(last, &written, last.asked) {
+            match self.refresh_levels(last, &written, last.asked, coming_before) {
+                Levels::Done(0) if last.asked == 0 => return 0,
                 Levels::Done(bytes) => {
                     last.asked = now;
                     return bytes;
@@ -1855,6 +1915,10 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                if raced_coming(last) {
+                    last.partial = None;
+                    return false;
+                }
                 let hash = digest(read);
                 if last.hash == Some(hash) {
                     return false;
@@ -1865,6 +1929,8 @@ impl Staging {
                     return false;
                 }
                 self.detile(read);
+                self.staged
+                    .store(true, std::sync::atomic::Ordering::Release);
                 true
             });
             #[cfg(feature = "diagnostics")]
@@ -1880,6 +1946,9 @@ impl Staging {
         let scattered = window.is_none() && crate::um::lazy::there(start, size).is_some();
         if scattered || crate::um::touches_card(start, size) {
             return with_title(self.memory, size, |tiled| {
+                if raced_coming(last) {
+                    return 0;
+                }
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1890,6 +1959,8 @@ impl Staging {
                 last.print = print_of(tiled, Some(hash)).0;
                 found_blind();
                 self.detile(tiled);
+                self.staged
+                    .store(true, std::sync::atomic::Ordering::Release);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
@@ -1907,15 +1978,25 @@ impl Staging {
             )
         };
         let hash = digest(tiled);
+        if raced_coming(last) {
+            return 0;
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
             return size;
         }
+        self.detile(tiled);
+        if raced_coming(last) {
+            self.dirty
+                .store(false, std::sync::atomic::Ordering::Release);
+            return 0;
+        }
         last.hash = Some(hash);
         last.print = print_of(tiled, Some(hash)).0;
+        self.staged
+            .store(true, std::sync::atomic::Ordering::Release);
         found_blind();
-        self.detile(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -2470,6 +2551,7 @@ fn staging(
         dirty: std::sync::atomic::AtomicBool::new(true),
         dirty_levels: std::sync::atomic::AtomicU32::new(u32::MAX),
         uploaded: std::sync::atomic::AtomicBool::new(false),
+        staged: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
     });

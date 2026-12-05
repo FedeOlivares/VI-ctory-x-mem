@@ -122,6 +122,10 @@ struct List {
     host: Option<crate::host::HostList>,
     #[cfg(windows)]
     borrow_recording: bool,
+    /// True when this recording called `sync_wait` (`0x420`): re-submitted
+    /// setup lists without a `Reset` keep emitting a global UAV barrier.
+    #[cfg(windows)]
+    syncs: bool,
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -308,6 +312,16 @@ fn fresh_list(kind: u32) -> Option<crate::host::HostList> {
 }
 
 #[cfg(windows)]
+fn record_sync_barrier(host: &crate::host::HostList) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    // SAFETY: the same layout; no resource named.
+    let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+    // SAFETY: an open list.
+    unsafe { host.list.barriers(&[barrier]) };
+    host.waited_mem(crate::waits::SHADERS);
+}
+
+#[cfg(windows)]
 fn detach_host(list: &mut List) -> Option<crate::host::HostList> {
     if list.borrow_recording
         && let Some(recorded) = list.host.take()
@@ -315,6 +329,9 @@ fn detach_host(list: &mut List) -> Option<crate::host::HostList> {
         return Some(recorded);
     }
     let empty = fresh_list(list.kind)?;
+    if list.syncs {
+        record_sync_barrier(&empty);
+    }
     empty.close();
     if list.borrow_recording {
         Some(empty)
@@ -711,6 +728,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         #[cfg(windows)]
         borrow_recording: false,
         #[cfg(windows)]
+        syncs: false,
+        #[cfg(windows)]
         state: {
             let mut state = spare_state();
             state.set_pipeline(pipeline);
@@ -781,6 +800,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        list.syncs = false;
         if list.borrow_recording && list.host.is_none() {
             list.host = fresh_list(list.kind);
             if list.host.is_none() {
@@ -1837,7 +1857,13 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, address: u64
 /// while `sync_cache` (`0x418`) remains a no-op when the BVH builder is off.
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
-    sync_uav(this, flags, control, address, size);
+    {
+        if !this.is_null() {
+            // SAFETY: one of our lists, recorded by one thread at a time.
+            unsafe { (*this.cast_mut().cast::<List>()).syncs = true };
+        }
+        sync_uav(this, flags, control, address, size);
+    }
     #[cfg(not(windows))]
     let _ = (this, flags, control, address, size);
 }
@@ -1866,17 +1892,11 @@ fn note_sync(flags: u32, control: u32, address: u64, size: u64) {
 fn sync_uav(this: This, flags: u32, control: u32, address: u64, size: u64) {
     with_state(this, |_, state| state.synced(crate::waits::SHADERS));
     if let Some(list) = host_list(this) {
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         #[cfg(feature = "diagnostics")]
         note_sync(flags, control, address, size);
         #[cfg(not(feature = "diagnostics"))]
         let _ = (flags, control, address, size);
-        // SAFETY: the same layout; no resource named.
-        let barrier =
-            unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.barriers(&[barrier]) };
-        list.waited_mem(crate::waits::SHADERS);
+        record_sync_barrier(list);
     }
 }
 

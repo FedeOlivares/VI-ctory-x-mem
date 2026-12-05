@@ -146,6 +146,34 @@ thread_local! {
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
+    /// Resources bound as UAVs during the current draw/dispatch bind: prevents
+    /// a direct-aliased cast SRV of the same texture (e.g.
+    /// `CS_ScreenProbes_PrefilterRadianceMips`) from transitioning it out of
+    /// `UNORDERED_ACCESS` into `SHADER_RESOURCE` mid-dispatch.
+    static CAST_USE: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Maximum table width (in 32-byte slots) snapshotted into `records::aside`
+/// for tables containing UAVs (`VICTORY_SNAPSHOT_UAV_TABLES`).
+const UAV_SNAPSHOT_MOST: u32 = 256;
+
+/// Snapshots non-indexed descriptor tables that contain UAVs into
+/// `records::aside` at translation time (`VICTORY_SNAPSHOT_UAV_TABLES`, on by
+/// default; `0` off), so subsequent `records::round()` updates of `HEAP_COPY`
+/// for the next frame cannot overwrite UAV culling tables still in flight on
+/// the GPU (trees, terrain pieces and shadows vanishing for a frame).
+fn snapshot_uav_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SNAPSHOT_UAV_TABLES").is_none_or(|v| v != "0");
+        if on {
+            tracing::info!(
+                max_slots = UAV_SNAPSHOT_MOST,
+                "UAV descriptor tables snapshotted into aside ring (VICTORY_SNAPSHOT_UAV_TABLES)"
+            );
+        }
+        on
+    })
 }
 
 /// The milliseconds of every frame the pass that uploads textures picked by
@@ -2198,6 +2226,7 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        CAST_USE.with_borrow_mut(Vec::clear);
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -2793,7 +2822,10 @@ impl State {
             }
             if crate::um::cpu_ask(table, u64::from(group.max_dword) * 4 + 32, "record table") {
                 if let Some(copy) = self.beside(list, table, group.max_dword / 8 + 1, &[]) {
-                    made.push((group.slot, self.scan(list, c, group, table, copy, compute)));
+                    made.push((
+                        group.slot,
+                        self.scan(list, c, group, table, copy, true, compute),
+                    ));
                     continue;
                 }
                 crate::host::fail(format_args!(
@@ -2810,7 +2842,10 @@ impl State {
                         .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
                 }) && let Some(copy) = self.beside(list, table, n, &[])
                 {
-                    made.push((group.slot, self.scan(list, c, group, table, copy, compute)));
+                    made.push((
+                        group.slot,
+                        self.scan(list, c, group, table, copy, true, compute),
+                    ));
                     continue;
                 }
                 once!(
@@ -2828,12 +2863,13 @@ impl State {
             }
             made.push((
                 group.slot,
-                self.scan(list, c, group, table, direct as u32, compute),
+                self.scan(list, c, group, table, direct as u32, false, compute),
             ));
         }
         made
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan(
         &mut self,
         list: &HostList,
@@ -2841,6 +2877,7 @@ impl State {
         group: &TableGroup,
         table: u64,
         direct: u32,
+        copied: bool,
         compute: bool,
     ) -> u32 {
         use crate::records::{BUFFER, SLOT, UNCOVERED};
@@ -2883,7 +2920,7 @@ impl State {
             .map(|&(k, entry)| (k, Some(group.entries[entry].kind)));
         for (k, kind) in named.chain(picked.iter().map(|&k| (k, None))) {
             let at = table + u64::from(k) * 32;
-            let words = unsafe { (at as *const [u32; 4]).read_volatile() };
+            let words = crate::descriptor::read_head(at);
             if words[0] != crate::descriptor::VIEW_TAG {
                 continue;
             }
@@ -2983,11 +3020,29 @@ impl State {
             self.ready.insert(record, (list.epoch(), tested.0, depth));
         }
         TESTED_DEPTH.set((tested.0, tested.1 || read_depth));
-        let offset = if uncovered.is_empty() {
-            direct
+        let n = group.max_dword / 8 + 1;
+        let offset = if !uncovered.is_empty() {
+            self.beside(list, table, n, &uncovered).unwrap_or(direct)
+        } else if !copied
+            && group.has_uav
+            && group.indexed.is_empty()
+            && n <= UAV_SNAPSHOT_MOST
+            && snapshot_uav_tables()
+            && self.heap_of(table).is_some_and(|h| {
+                h.index(table)
+                    .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
+            })
+        {
+            match self.beside(list, table, n, &[]) {
+                Some(snapped) => {
+                    crate::records::count(crate::records::UAV_SNAP, 1);
+                    crate::records::count(crate::records::UAV_SNAP_BYTES, u64::from(n) * 32);
+                    snapped
+                }
+                None => direct,
+            }
         } else {
-            self.beside(list, table, group.max_dword / 8 + 1, &uncovered)
-                .unwrap_or(direct)
+            direct
         };
         if once {
             self.scanned.insert(key, (list.epoch(), offset, read_depth));
@@ -2998,7 +3053,8 @@ impl State {
     fn beside(&mut self, list: &HostList, table: u64, n: u32, uncovered: &[u32]) -> Option<u32> {
         let bytes = n as usize * 32;
         let to = crate::records::aside(bytes)?;
-        unsafe { std::ptr::copy_nonoverlapping(table as *const u8, to as *mut u8, bytes) };
+        // SAFETY: `bytes` is a multiple of 32 and `aside` never overlaps `table`.
+        unsafe { crate::records::copy_slots(table as usize, to, bytes) };
         for &k in uncovered {
             let record = (to + k as usize * 32) as *mut [u32; 4];
             let moved = crate::records::place(table + u64::from(k) * 32).and_then(|(from, len)| {
@@ -4061,6 +4117,7 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
+            let mut placed_clamp: Option<(u64, u32)> = None;
             if let Some(View::Placed(false, resource, desc)) =
                 heap.handle(index).and_then(crate::descriptor::view)
             {
@@ -4119,6 +4176,25 @@ impl State {
                         }
                     }
                     partly = Some(mapped);
+                    if crate::resource::partly_clamp() {
+                        // Clamp SRVs to the first fully mapped mip level so
+                        // unmapped sharper mips do not sample as black.
+                        let whole = crate::resource::first_whole_level(&resource, effective, mapped);
+                        placed_clamp = Some((address, whole));
+                        if let Some(known) = crate::resource::placed_known(address, &resource)
+                            && crate::resource::show_whole_from(known.this(), whole)
+                        {
+                            crate::descriptor::host::levels_changed(address);
+                        }
+                    }
+                } else {
+                    placed_clamp = Some((address, 0));
+                    if let Some(known) = crate::resource::placed_known(address, &resource)
+                        && crate::resource::show_whole_from(known.this(), 0)
+                    {
+                        // Whole again: remake slots so views show all levels.
+                        crate::descriptor::host::levels_changed(address);
+                    }
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -4227,6 +4303,12 @@ impl State {
                     continue;
                 }
             };
+            if placed.is_some()
+                && let Some((address, target)) = placed_clamp
+                && crate::resource::show_whole_from(resource, target)
+            {
+                crate::descriptor::host::levels_changed(address);
+            }
             let texture = phase(&mut measure, 10, || {
                 crate::resource::host_resource(resource)
             });
@@ -5016,6 +5098,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return (written, read);
         };
+        CAST_USE.with_borrow_mut(Vec::clear);
         for stage in &p.stages {
             for u in &stage.translated().used {
                 if u.root != RootType::Table {
@@ -5092,6 +5175,7 @@ impl State {
         let views = (self.heaps[0] != 0)
             .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
             .flatten();
+        CAST_USE.with_borrow_mut(Vec::clear);
         for stage in &p.stages {
             let t = stage.translated();
             let _ = write!(text, " | {}:", stage.shader.hash);
@@ -5545,6 +5629,7 @@ impl State {
             return vec!["no host pipeline".into()];
         };
         let mut out = Vec::new();
+        CAST_USE.with_borrow_mut(Vec::clear);
         for stage in &p.stages {
             let t = stage.translated();
             for u in &t.used {
@@ -6526,7 +6611,15 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, tracked, state);
+            // A direct-aliased cast SRV read by the same command that writes
+            // its source texture as a UAV (e.g.
+            // `CS_ScreenProbes_PrefilterRadianceMips`) must not transition the
+            // texture out of `UNORDERED_ACCESS`.
+            let cast_written_here = direct.is_some()
+                && CAST_USE.with_borrow(|used| used.contains(&(tracked as usize)));
+            if !cast_written_here {
+                crate::list::ensure_state(list, tracked, state);
+            }
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)
@@ -6549,6 +6642,11 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
             list.texture_written(*resource as This);
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
+                CAST_USE.with_borrow_mut(|used| {
+                    if !used.contains(resource) {
+                        used.push(*resource);
+                    }
+                });
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
             }
         }

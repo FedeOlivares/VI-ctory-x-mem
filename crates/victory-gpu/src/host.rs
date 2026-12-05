@@ -5856,9 +5856,10 @@ impl HostList {
         for (upload, (first_upload, _)) in uploads {
             let copy = &upload.copy;
             let key = std::sync::Arc::as_ptr(copy) as usize;
-            // A texture cut from a block may lie where another did: what the card
-            // holds of that one is done with before the first upload into this one.
-            if *first_upload {
+            // A texture cut from a pool block may lie where another did: what
+            // the card holds of that one is done with before the first upload
+            // into this one. Non-pooled committed resources never alias.
+            if *first_upload && crate::pool::piece_of(&copy.texture).is_some() {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,

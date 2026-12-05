@@ -445,6 +445,12 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_DSP_ASYNC=0` | On by default: convolutions complete on a DSP thread of ours, beside the title's mixing thread, as on the console's coprocessor. 0 runs them on the title's thread when submitted. See docs/AUDIO-STUTTER.md |
 | `VICTORY_APU_THREADS=<n>` | Threads decoding Opus (`xapu`), default a quarter of the cores, 2-4; a stream's commands in order, streams at once. 0 decodes on the title's thread when queued. See docs/AUDIO-STUTTER.md |
 | `VICTORY_DSP_DUMP=1` | Saves each distinct impulse response the game hands the audio DSP (phone and radio voices, reverbs) to `local/dsp/`, for `tools/dsp-ir.py` to work out their layout |
+| `VICTORY_OCCLUSION_FAR=0` | On by default: binds a `128x72` `R32_FLOAT` far-depth (`1e6`) stand-in instead of null/neutral when the CPU occlusion depth image is pending or unmade, preventing single-frame scene occlusion culling drops |
+| `VICTORY_PLACED_BY_VIEW=0` | On by default: derives buffer extent from the view's element range when a placed buffer resource description has width 0 (used by prop and tree batch culling UAVs) |
+| `VICTORY_SNAPSHOT_UAV_TABLES=0` | On by default: snapshots non-indexed descriptor tables containing UAVs into `records::aside` at translation time so next-frame `HEAP_COPY` updates cannot overwrite culling tables still in flight |
+| `VICTORY_COMING_WAITS=0` | On by default: defers texture staging/uploads when DirectStorage is actively writing into overlapping 64 KiB pages, re-queuing the texture once the write finishes |
+| `VICTORY_TABLED_FIRST_DUE=0` | On by default: preserves a queued tabled texture slot's earliest due frame when rewritten every frame so it does not starve |
+| `VICTORY_PARTLY_CLAMP=0` | On by default: clamps SRV `MostDetailedMip` on partly mapped placed textures to the first fully mapped level until all mip pages arrive |
 
 To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=319`
 for the default passes (which include write-free buffer / host-table `FIXED`

@@ -1715,13 +1715,16 @@ fn into_destination(
         }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
-        // bytes are there.
+        // bytes are there. Also mark the range coming so texture uploads wait
+        // rather than detiling half-written data.
+        let coming = victory_gpu::title_memory_coming(&[(request.destination as usize, len)]);
         let writing = victory_gpu::kernel_writing(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out);
         drop(writing);
+        drop(coming);
         let n = match filled {
             Ok(n) if n <= len => n,
             Ok(_) => return Err(E_INVALIDARG),
@@ -1766,6 +1769,7 @@ fn into_bound(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    let coming = victory_gpu::title_memory_coming(&[(at, len)]);
     let window = victory_gpu::um::lazy::linear(at, len)
         .filter(|&window| !victory_gpu::um::window_on_card(window, len));
     let filled = match window {
@@ -1787,6 +1791,7 @@ fn into_bound(
             })
         }
     };
+    drop(coming);
     let n = match filled {
         Ok(n) if n <= len => n,
         Ok(_) => return Err(E_INVALIDARG),
@@ -1806,12 +1811,16 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    let shown = super::xmem::shown_at(pages, offset, len);
+    let coming = victory_gpu::title_memory_coming(&shown);
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) =
         super::xmem::page_window(pages, offset, len).filter(|window| !window.on_card())
     {
-        match fill(window.bytes()) {
+        let res = fill(window.bytes());
+        drop(coming);
+        match res {
             Ok(n) if n <= len => super::xmem::pages_written(pages, offset, n),
             Ok(_) => return Err(E_INVALIDARG),
             Err(e) => {
@@ -1841,6 +1850,7 @@ fn into_pages(
         tries += 1;
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
+    drop(coming);
     if written {
         super::xmem::pages_written(pages, offset, n);
         if tries > 0 {

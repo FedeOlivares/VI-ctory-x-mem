@@ -2923,6 +2923,118 @@ pub fn stream_completed(at: usize, len: usize) {
     crate::inplace::texture_write(at, len, "storage");
 }
 
+static COMING_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static COMING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COMING_SPANS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static COMING_RECENT: Mutex<([(usize, usize, u64); 64], usize)> =
+    Mutex::new(([(0, 0, 0); 64], 0));
+static COMING_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Guard held while DirectStorage is actively writing bytes into title memory
+/// ranges ([`title_memory_coming`]). Texture uploads check [`coming`] /
+/// [`coming_since`] so they never hash, detile, and publish half-written data.
+pub struct Coming(Vec<(usize, usize)>);
+
+impl Drop for Coming {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut spans = COMING_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+        for range in &self.0 {
+            if let Some(pos) = spans.iter().position(|r| r == range) {
+                spans.swap_remove(pos);
+            }
+        }
+        COMING_ACTIVE.fetch_sub(self.0.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Marks `ranges` `(at, len)` as actively being written by DirectStorage until
+/// the returned guard is dropped.
+pub fn title_memory_coming(ranges: &[(usize, usize)]) -> Coming {
+    use std::sync::atomic::Ordering;
+    let pages: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.1 > 0)
+        .map(|&(at, len)| (at / PAGE, at.saturating_add(len).div_ceil(PAGE)))
+        .collect();
+    if !pages.is_empty() {
+        {
+            let mut spans = COMING_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+            spans.extend_from_slice(&pages);
+            COMING_ACTIVE.fetch_add(pages.len(), Ordering::Release);
+        }
+        let mut recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = COMING_SEQ.load(Ordering::Relaxed) + 1;
+        for &(first, last) in &pages {
+            let slot = recent.1;
+            recent.0[slot] = (first, last, seq);
+            recent.1 = (slot + 1) & 63;
+        }
+        COMING_SEQ.store(seq, Ordering::Release);
+    }
+    Coming(pages)
+}
+
+/// Whether DirectStorage is actively writing into any 64 KiB page of `[start, end)`.
+pub(crate) fn coming(start: usize, end: usize) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if start >= end || COMING_ACTIVE.load(Acquire) == 0 {
+        return false;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let spans = COMING_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    spans.iter().any(|&(f, l)| f < last && l > first)
+}
+
+/// Snapshot of the DirectStorage write sequence taken before reading texture memory.
+pub(crate) fn coming_seq() -> u64 {
+    COMING_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether DirectStorage is currently writing `[start, end)` or started a write
+/// overlapping `[start, end)` after `before` ([`coming_seq`]).
+pub(crate) fn coming_since(start: usize, end: usize, before: u64) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if start >= end {
+        return false;
+    }
+    if coming(start, end) {
+        return true;
+    }
+    let now = COMING_SEQ.load(Acquire);
+    if now == before {
+        return false;
+    }
+    if now.saturating_sub(before) > 64 {
+        return true;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    recent
+        .0
+        .iter()
+        .any(|&(f, l, seq)| seq > before && f < last && l > first)
+}
+
+/// Whether texture uploads defer when DirectStorage is concurrently writing
+/// into their title memory (`VICTORY_COMING_WAITS`; on by default, `0` off).
+pub(crate) fn coming_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMING_WAITS").is_none_or(|v| v != "0"))
+}
+
+pub(crate) fn note_coming_deferred() {
+    let n = COMING_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            deferred = n,
+            "texture uploads deferred during concurrent DirectStorage writes (VICTORY_COMING_WAITS)"
+        );
+    }
+}
+
 /// The runtime mapped a view of the physical bytes `[offset, offset + len)`
 /// of `section` (`crate::inplace::title_memory_view`): the view is
 /// writable, so the same bytes guarded at another view must be checked
@@ -5403,5 +5515,34 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn coming_since_catches_in_flight_and_completed_overlapping_writes() {
+        let base = 0x7_0000_0000usize;
+        let other = 0x7_1000_0000usize;
+        let before = coming_seq();
+        assert!(!coming(base, base + PAGE));
+        assert!(!coming_since(base, base + PAGE, before));
+
+        let guard = title_memory_coming(&[(base, PAGE)]);
+        assert!(coming(base, base + PAGE));
+        assert!(coming_since(base, base + PAGE, before));
+        assert!(!coming(other, other + PAGE));
+        assert!(!coming_since(other, other + PAGE, before));
+        drop(guard);
+
+        assert!(!coming(base, base + PAGE));
+        assert!(
+            coming_since(base, base + PAGE, before),
+            "must catch write that finished during read"
+        );
+        assert!(
+            !coming_since(other, other + PAGE, before),
+            "unrelated range must not false-trigger"
+        );
+
+        let after = coming_seq();
+        assert!(!coming_since(base, base + PAGE, after));
     }
 }
