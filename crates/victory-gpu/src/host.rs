@@ -1473,6 +1473,8 @@ pub(crate) struct HostList {
     /// Stages that executed in this list since the last wait covering them
     /// (initialized to `ALL_WORK` at list start for cross-list safety).
     ran: std::sync::atomic::AtomicU8,
+    /// Host occlusion query segments recorded on this list.
+    queries: crate::query::OnList,
     /// Stages that may have written since the last memory barrier covering
     /// them (not cleared by execution-only WAR barriers).
     dirty: std::sync::atomic::AtomicU8,
@@ -4180,6 +4182,7 @@ impl Host {
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 ran: std::sync::atomic::AtomicU8::new(crate::waits::ALL_WORK),
+                queries: crate::query::OnList::default(),
                 dirty: std::sync::atomic::AtomicU8::new(crate::waits::ALL_WORK),
                 had_copies: std::sync::atomic::AtomicBool::new(false),
                 title_kind: std::sync::atomic::AtomicU8::new(0),
@@ -5216,8 +5219,13 @@ impl Host {
 }
 
 impl HostList {
+    pub(crate) fn queries(&self) -> &crate::query::OnList {
+        &self.queries
+    }
+
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        crate::query::close(self);
         // Planes noted late by a use no draw or dispatch followed: their
         // pass is `twins_to_depth`'s.
         self.plane_late
@@ -5285,6 +5293,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        crate::query::reset(self);
         self.arena_uses.store(false, Ordering::Release);
         self.ran.store(crate::waits::ALL_WORK, Ordering::Relaxed);
         self.dirty.store(crate::waits::ALL_WORK, Ordering::Relaxed);
@@ -5659,7 +5668,9 @@ impl HostList {
         let Some(plane) = &twin.plane else { return };
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
-        record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        crate::query::outside(self, || {
+            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        });
         self.ran(crate::waits::DRAWS);
         self.settle(plane, UNORDERED_ACCESS);
     }

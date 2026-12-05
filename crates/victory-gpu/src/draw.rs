@@ -5343,6 +5343,7 @@ impl State {
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
         if self.masked_out() {
+            crate::query::drawn(list, true);
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -5387,6 +5388,7 @@ impl State {
                 }
                 Err(_) => false,
             };
+        crate::query::drawn(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5572,6 +5574,7 @@ impl State {
     ) {
         self.window = None;
         if self.masked_out() {
+            crate::query::drawn(list, true);
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -5613,6 +5616,7 @@ impl State {
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        crate::query::drawn(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5690,6 +5694,7 @@ impl State {
     ) {
         self.window = None;
         if self.masked_out() {
+            crate::query::drawn(list, true);
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -5724,6 +5729,7 @@ impl State {
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        crate::query::drawn(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5913,6 +5919,21 @@ impl State {
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
     pub(crate) fn execute_indirect(
+        &mut self,
+        list: &HostList,
+        (kind, stride, max): (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        const DISPATCH: u32 = 2;
+        let ran = self.execute_indirect_inner(list, (kind, stride, max), arguments, count);
+        if kind != DISPATCH {
+            crate::query::drawn(list, ran);
+        }
+        ran
+    }
+
+    fn execute_indirect_inner(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
