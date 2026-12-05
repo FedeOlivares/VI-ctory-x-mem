@@ -19,6 +19,7 @@ from victory_launcher.ui.markup import (
     make_expander_row,
     make_switch_row,
 )
+from victory_launcher.ui.responsive import ResponsivePage
 
 
 def _step_badge(status: StepStatus) -> tuple[str, str]:
@@ -52,7 +53,7 @@ class PreparePage(Gtk.Box):
         self._task_running = False
         self._step_buttons: list[Gtk.Button] = []
 
-        page = Adw.PreferencesPage()
+        page = ResponsivePage()
         self.append(page)
 
         # --- One-Click Prepare All Missing ---

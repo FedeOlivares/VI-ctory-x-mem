@@ -4,11 +4,11 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
 
-  <name>VIctory Launcher</name>
+  <name>Xmemlauncher</name>
   <summary>Launch, configure, and maintain VIctory-xmem</summary>
   <description>
     <p>
-      VIctory Launcher is a native GNOME and Libadwaita desktop companion for your local VIctory-xmem
+      Xmemlauncher is a native GNOME and Libadwaita desktop launcher for your local VIctory-xmem
       repository. It starts and stops the game cleanly, runs setup, build, shader translation, and
       pipeline warming workflows with live logs, and edits run.conf in plain language without ever
       overwriting your existing configuration.
@@ -48,7 +48,7 @@
   <releases>
     <release version="@VERSION@" date="2026-12-05">
       <description>
-        <p>Initial release of VIctory Launcher as a native Libadwaita Flatpak.</p>
+        <p>Initial release of Xmemlauncher as a native Libadwaita Flatpak with responsive layout and plain-English settings.</p>
       </description>
     </release>
   </releases>

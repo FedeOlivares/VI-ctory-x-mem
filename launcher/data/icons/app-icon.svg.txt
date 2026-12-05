@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- GNOME HIG 128x128 icon for VIctory Launcher using the GNOME palette (no filters or masks). -->
+<!-- GNOME HIG 128x128 icon for Xmemlauncher using the GNOME palette (no filters or masks). -->
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
   <!-- Bottom chin (Dark 4) -->
   <rect x="12" y="20" width="104" height="96" rx="20" fill="#241f31"/>
@@ -10,7 +10,7 @@
   <!-- Top accent bar (Red 3 + Orange 3) -->
   <rect x="30" y="28" width="42" height="6" rx="3" fill="#e01b24"/>
   <rect x="76" y="28" width="22" height="6" rx="3" fill="#ff7800"/>
-  <!-- Bold geometric V emblem (Light 1 with Blue 3 right stroke) -->
-  <path d="M35 44h15l14 36 14-36h15L71 92H57z" fill="#f6f5f4"/>
-  <path d="M78 44h15L71 92h-7z" fill="#ff7800"/>
+  <!-- Bold geometric X emblem for Xmemlauncher -->
+  <path d="M36 44h16l12 18 12-18h16L73 68l20 24H77L64 74 51 92H35l20-24z" fill="#f6f5f4"/>
+  <path d="M76 44h16L73 68l20 24H77L64 74z" fill="#ff7800"/>
 </svg>

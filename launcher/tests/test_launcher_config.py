@@ -31,6 +31,22 @@ class LauncherConfigTests(unittest.TestCase):
             self.assertTrue(reloaded.use_distrobox_for_build)
             self.assertEqual(reloaded.extra.get("future_field"), [1, 2, 3])
 
+    def test_migrates_from_legacy_victory_launcher_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            legacy_file = fake_home / ".config" / "victory-launcher" / "launcher.json"
+            legacy_file.parent.mkdir(parents=True)
+            legacy_file.write_text(
+                json.dumps({"repo_path": "/var/home/tim/Git/VIctory-xmem", "distrobox_name": "development"}),
+                encoding="utf-8",
+            )
+            cfg = LauncherConfig.load(home=fake_home)
+            self.assertEqual(cfg.repo_path, "/var/home/tim/Git/VIctory-xmem")
+            self.assertEqual(cfg.distrobox_name, "development")
+            saved_path = cfg.save(home=fake_home)
+            self.assertEqual(saved_path, fake_home / ".config" / "xmemlauncher" / "launcher.json")
+            self.assertTrue(saved_path.is_file())
+
     def test_validate_repo_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

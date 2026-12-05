@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Build and install VIctory Launcher (native GNOME/Libadwaita Flatpak) for the current user.
+# Build and install Xmemlauncher (native GNOME/Libadwaita Flatpak) for the current user.
 #
 # Safe for both fresh clones and existing checkouts after `git pull`:
 #   - NEVER overwrites, edits, or creates `run.conf`.
-#   - Records this repository path in `~/.config/victory-launcher/launcher.json`
-#     while preserving any existing launcher settings (distrobox choice, declined prompts).
-#   - Keeps all build artifacts under `${XDG_CACHE_HOME:-$HOME/.cache}/victory-launcher-flatpak/`
+#   - Automatically removes any previous `io.github.tim_van_oudheusden.VictoryLauncher`
+#     user Flatpak so there are no duplicate app-menu entries.
+#   - Records this repository path in `~/.config/xmemlauncher/launcher.json`
+#     (migrating any prior `~/.config/victory-launcher/launcher.json` settings).
+#   - Keeps all build artifacts under `${XDG_CACHE_HOME:-$HOME/.cache}/xmemlauncher-flatpak/`
 #     (avoids deep path lengths that trip flatpak-validate-icon).
 #
 # Usage:
@@ -16,7 +18,8 @@
 #   ./install-launcher.sh --uninstall       Remove the installed user Flatpak
 set -euo pipefail
 
-readonly APP_ID="io.github.tim_van_oudheusden.VictoryLauncher"
+readonly APP_ID="io.github.tim_van_oudheusden.Xmemlauncher"
+readonly LEGACY_APP_ID="io.github.tim_van_oudheusden.VictoryLauncher"
 readonly RUNTIME_REF="org.gnome.Platform/x86_64/51"
 readonly SDK_REF="org.gnome.Sdk/x86_64/51"
 readonly FLATHUB_REPO="https://dl.flathub.org/repo/flathub.flatpakrepo"
@@ -24,11 +27,12 @@ readonly FLATHUB_REPO="https://dl.flathub.org/repo/flathub.flatpakrepo"
 REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 RECORD_REPO="$REPO_ROOT"
 readonly MANIFEST="$REPO_ROOT/launcher/flatpak/${APP_ID}.json"
-readonly CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/victory-launcher-flatpak"
+readonly CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/xmemlauncher-flatpak"
 readonly BUILD_DIR="$CACHE_ROOT/build"
 readonly STATE_DIR="$CACHE_ROOT/state"
-readonly LAUNCHER_CONFIG_DIR="${HOME}/.config/victory-launcher"
+readonly LAUNCHER_CONFIG_DIR="${HOME}/.config/xmemlauncher"
 readonly LAUNCHER_CONFIG_FILE="${LAUNCHER_CONFIG_DIR}/launcher.json"
+readonly LEGACY_CONFIG_FILE="${HOME}/.config/victory-launcher/launcher.json"
 
 MODE="install"
 while (($# > 0)); do
@@ -45,7 +49,7 @@ while (($# > 0)); do
       RECORD_REPO="$(cd "$1" && pwd)"
       ;;
     -h|--help)
-      sed -n '2,16s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+      sed -n '2,18s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
       exit 0
       ;;
     *)
@@ -77,6 +81,10 @@ fi
 if [[ "$MODE" == "uninstall" ]]; then
   echo "Uninstalling $APP_ID (user installation)…"
   flatpak uninstall --user -y "$APP_ID" || true
+  if flatpak info --user "$LEGACY_APP_ID" >/dev/null 2>&1; then
+    echo "Removing previous $LEGACY_APP_ID installation…"
+    flatpak uninstall --user -y "$LEGACY_APP_ID" || true
+  fi
   echo "Done. Your repository and run.conf were not touched."
   exit 0
 fi
@@ -108,16 +116,17 @@ if ! have_ref "$RUNTIME_REF" || ! have_ref "$SDK_REF"; then
 fi
 
 if [[ "$MODE" == "check" ]]; then
-  echo "Repository:      $REPO_ROOT"
+  echo "App:             Xmemlauncher ($APP_ID)"
+  echo "Repository:      $RECORD_REPO"
   echo "Manifest:        $MANIFEST"
   echo "Builder:         ${BUILDER_CMD[*]}"
   echo "Runtime 51:      $(have_ref "$RUNTIME_REF" && echo "installed" || echo "missing (will install from Flathub)")"
   echo "SDK 51:          $(have_ref "$SDK_REF" && echo "installed" || echo "missing (will install from Flathub)")"
-  echo "Existing run.conf: $([[ -f "$REPO_ROOT/run.conf" ]] && echo "present (will be preserved untouched)" || echo "not created yet")"
+  echo "Existing run.conf: $([[ -f "$RECORD_REPO/run.conf" ]] && echo "present (will be preserved untouched)" || echo "not created yet")"
   exit 0
 fi
 
-if [[ -f "$REPO_ROOT/run.conf" ]]; then
+if [[ -f "$RECORD_REPO/run.conf" ]]; then
   echo "Preserving existing run.conf untouched."
 fi
 
@@ -136,7 +145,7 @@ if (( NEED_DEPS )); then
 fi
 
 if [[ "$MODE" == "build-only" ]]; then
-  echo "Building VIctory Launcher Flatpak (staging only, not installing)…"
+  echo "Building Xmemlauncher Flatpak (staging only, not installing)…"
   "${BUILDER_CMD[@]}" "${BUILDER_ARGS[@]}" "$BUILD_DIR" "$MANIFEST"
   echo "Build succeeded cleanly in $BUILD_DIR."
   exit 0
@@ -145,22 +154,30 @@ fi
 echo "Building and installing $APP_ID for user…"
 "${BUILDER_CMD[@]}" --user --install -y "${BUILDER_ARGS[@]}" "$BUILD_DIR" "$MANIFEST"
 
-# Record this repository checkout in ~/.config/victory-launcher/launcher.json,
-# merging cleanly so any existing launcher settings stay intact.
+# Clean up any previous VictoryLauncher Flatpak ID so the app menu has only Xmemlauncher.
+if flatpak info --user "$LEGACY_APP_ID" >/dev/null 2>&1; then
+  echo "Removing previous $LEGACY_APP_ID user Flatpak…"
+  flatpak uninstall --user -y "$LEGACY_APP_ID" || true
+fi
+
+# Record this repository checkout in ~/.config/xmemlauncher/launcher.json,
+# migrating any prior settings from ~/.config/victory-launcher/launcher.json cleanly.
 mkdir -p "$LAUNCHER_CONFIG_DIR"
-python3 - "$LAUNCHER_CONFIG_FILE" "$RECORD_REPO" <<'PY'
+python3 - "$LAUNCHER_CONFIG_FILE" "$LEGACY_CONFIG_FILE" "$RECORD_REPO" <<'PY'
 import json
 import os
 import sys
 from pathlib import Path
 
 cfg_path = Path(sys.argv[1])
-repo_root = sys.argv[2]
+legacy_path = Path(sys.argv[2])
+repo_root = sys.argv[3]
 
 data = {}
-if cfg_path.is_file():
+source = cfg_path if cfg_path.is_file() else (legacy_path if legacy_path.is_file() else None)
+if source is not None:
     try:
-        loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+        loaded = json.loads(source.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             data = loaded
     except (OSError, json.JSONDecodeError):
@@ -182,7 +199,7 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -d "$EXPORT_SHARE/icon
 fi
 
 echo
-echo "VIctory Launcher installed successfully!"
+echo "Xmemlauncher installed successfully!"
 echo "  Repository recorded: $RECORD_REPO"
-echo "  Run from app menu:   VIctory Launcher"
+echo "  Run from app menu:   Xmemlauncher"
 echo "  Or from terminal:    flatpak run --user $APP_ID"

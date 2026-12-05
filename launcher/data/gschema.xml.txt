@@ -2,11 +2,11 @@
 <schemalist>
   <schema id="@APP_ID@.State" path="@PREFIX_PATH@/State/">
     <key name="width" type="i">
-      <default>1080</default>
+      <default>1160</default>
       <summary>Main window width</summary>
     </key>
     <key name="height" type="i">
-      <default>760</default>
+      <default>780</default>
       <summary>Main window height</summary>
     </key>
     <key name="is-maximized" type="b">

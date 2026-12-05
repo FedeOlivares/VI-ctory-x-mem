@@ -2,9 +2,9 @@ using Gtk 4.0;
 using Adw 1;
 
 template $VictoryLauncherWindow: Adw.ApplicationWindow {
-  title: "VIctory Launcher";
-  default-width: 1080;
-  default-height: 760;
+  title: "Xmemlauncher";
+  default-width: 1160;
+  default-height: 780;
   width-request: 380;
   height-request: 360;
 
@@ -19,12 +19,12 @@ template $VictoryLauncherWindow: Adw.ApplicationWindow {
 
   content: Adw.ToastOverlay toast_overlay {
     Adw.NavigationSplitView split_view {
-      min-sidebar-width: 220;
-      max-sidebar-width: 280;
-      sidebar-width-fraction: 0.24;
+      min-sidebar-width: 210;
+      max-sidebar-width: 260;
+      sidebar-width-fraction: 0.21;
 
       sidebar: Adw.NavigationPage {
-        title: "VIctory";
+        title: "Xmemlauncher";
 
         Adw.ToolbarView {
           [top]
@@ -181,6 +181,6 @@ menu primary_menu {
 
   section {
     item ("_Keyboard Shortcuts", "app.shortcuts")
-    item ("_About VIctory Launcher", "app.about")
+    item ("_About Xmemlauncher", "app.about")
   }
 }

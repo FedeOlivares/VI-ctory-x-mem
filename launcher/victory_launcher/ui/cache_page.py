@@ -14,6 +14,7 @@ from gi.repository import Adw, Gtk
 from victory_launcher.core.cache_status import CacheReport, format_bytes
 from victory_launcher.core.readiness import BinaryStatus
 from victory_launcher.ui.markup import esc, make_action_row
+from victory_launcher.ui.responsive import ResponsivePage
 
 
 class CachePage(Gtk.Box):
@@ -33,7 +34,7 @@ class CachePage(Gtk.Box):
         self._game_running = False
         self._report: CacheReport | None = None
 
-        page = Adw.PreferencesPage()
+        page = ResponsivePage()
         self.append(page)
 
         # --- Status Overview ---

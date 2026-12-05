@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and install VIctory Launcher into a Flatpak or local prefix.
+"""Build and install Xmemlauncher into a Flatpak or local prefix.
 
 Compiles Blueprint templates to GtkBuilder XML, bundles GResources, compiles
 and validates GSettings schemas, installs SVG icons, desktop entry, AppStream
@@ -16,8 +16,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-APP_ID = "io.github.tim_van_oudheusden.VictoryLauncher"
-PREFIX_PATH = "/io/github/tim_van_oudheusden/VictoryLauncher"
+APP_ID = "io.github.tim_van_oudheusden.Xmemlauncher"
+PREFIX_PATH = "/io/github/tim_van_oudheusden/Xmemlauncher"
 VERSION = "0.1.0"
 
 
@@ -43,7 +43,7 @@ def build_and_install(source_root: Path, prefix: Path, *, validate: bool = True)
 
     bindir = prefix / "bin"
     datadir = prefix / "share"
-    pkgdatadir = datadir / "victory-launcher"
+    pkgdatadir = datadir / "xmemlauncher"
     apps_dir = datadir / "applications"
     metainfo_dir = datadir / "metainfo"
     schemas_dir = datadir / "glib-2.0" / "schemas"
@@ -61,7 +61,7 @@ def build_and_install(source_root: Path, prefix: Path, *, validate: bool = True)
     ):
         directory.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="victory-launcher-build-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="xmemlauncher-build-") as tmp:
         stage = Path(tmp)
         ui_src_stage = stage / "blp"
         ui_out_stage = stage / "ui"
@@ -102,13 +102,13 @@ def build_and_install(source_root: Path, prefix: Path, *, validate: bool = True)
         _render(data_dir / "gschema.xml.txt", schema_staged)
         shutil.copy2(schema_staged, schemas_dir / f"{APP_ID}.gschema.xml")
 
-        gresource_xml = stage / "victory-launcher.gresource.xml"
+        gresource_xml = stage / "xmemlauncher.gresource.xml"
         _render(data_dir / "gresource.xml.txt", gresource_xml)
         _run(
             [
                 "glib-compile-resources",
                 f"--sourcedir={stage}",
-                f"--target={pkgdatadir / 'victory-launcher.gresource'}",
+                f"--target={pkgdatadir / 'xmemlauncher.gresource'}",
                 str(gresource_xml),
             ]
         )
@@ -149,7 +149,7 @@ def build_and_install(source_root: Path, prefix: Path, *, validate: bool = True)
     )
 
     # 7. Install executable launcher entrypoint
-    launcher_bin = bindir / "victory-launcher"
+    launcher_bin = bindir / "xmemlauncher"
     launcher_bin.write_text(
         f"""#!/usr/bin/env python3
 import os
@@ -167,11 +167,11 @@ sys.exit(main())
         encoding="utf-8",
     )
     os.chmod(launcher_bin, 0o755)
-    print(f"Installed VIctory Launcher into {prefix}", flush=True)
+    print(f"Installed Xmemlauncher into {prefix}", flush=True)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build and install VIctory Launcher")
+    parser = argparse.ArgumentParser(description="Build and install Xmemlauncher")
     parser.add_argument("--prefix", type=Path, default=Path("/app"))
     parser.add_argument("--no-validate", action="store_true")
     args = parser.parse_args()

@@ -1,4 +1,4 @@
-"""Human-readable, searchable, non-destructive `run.conf` settings editor."""
+"""Human-readable, searchable, proportional-width `run.conf` settings editor."""
 
 from __future__ import annotations
 
@@ -8,8 +8,9 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
+gi.require_version("Pango", "1.0")
 
-from gi.repository import Adw, Gtk
+from gi.repository import Adw, Gio, GObject, Gtk, Pango
 
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.settings_catalog import (
@@ -19,6 +20,86 @@ from victory_launcher.core.settings_catalog import (
     group_display_settings,
 )
 from victory_launcher.ui.markup import esc, make_action_row, make_combo_row, make_entry_row
+from victory_launcher.ui.responsive import ProportionalBin, ResponsivePage
+
+
+class _ChoiceOption(GObject.Object):
+    """One selectable item in a setting dropdown (concise closed label + full popover detail)."""
+
+    def __init__(self, raw_value: str | None, short_label: str, full_label: str) -> None:
+        super().__init__()
+        self.raw_value = raw_value
+        self.short_label = short_label
+        self.full_label = full_label
+        if " — " in full_label:
+            _, detail = full_label.split(" — ", 1)
+            self.detail = detail.strip()
+        elif full_label != short_label:
+            self.detail = full_label
+        else:
+            self.detail = ""
+
+
+def _build_selected_factory() -> Gtk.SignalListItemFactory:
+    """Render the closed right-side selected value without cutting it off."""
+    factory = Gtk.SignalListItemFactory()
+
+    def _setup(_f: Gtk.SignalListItemFactory, list_item: Gtk.ListItem) -> None:
+        lbl = Gtk.Label(
+            xalign=1.0,
+            halign=Gtk.Align.END,
+            valign=Gtk.Align.CENTER,
+            single_line_mode=True,
+            ellipsize=Pango.EllipsizeMode.NONE,
+        )
+        lbl.add_css_class("combo-selected-value")
+        list_item.set_child(lbl)
+
+    def _bind(_f: Gtk.SignalListItemFactory, list_item: Gtk.ListItem) -> None:
+        opt = list_item.get_item()
+        lbl = list_item.get_child()
+        if isinstance(opt, _ChoiceOption) and isinstance(lbl, Gtk.Label):
+            lbl.set_label(opt.short_label)
+            lbl.set_tooltip_text(opt.full_label)
+
+    factory.connect("setup", _setup)
+    factory.connect("bind", _bind)
+    return factory
+
+
+def _build_popover_factory() -> Gtk.SignalListItemFactory:
+    """Render full plain-English options cleanly inside the open dropdown popover."""
+    factory = Gtk.SignalListItemFactory()
+
+    def _setup(_f: Gtk.SignalListItemFactory, list_item: Gtk.ListItem) -> None:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.add_css_class("combo-popover-item")
+        primary = Gtk.Label(xalign=0.0, wrap=True, max_width_chars=48)
+        detail = Gtk.Label(xalign=0.0, wrap=True, max_width_chars=48)
+        detail.add_css_class("combo-popover-detail")
+        box.append(primary)
+        box.append(detail)
+        list_item.set_child(box)
+
+    def _bind(_f: Gtk.SignalListItemFactory, list_item: Gtk.ListItem) -> None:
+        opt = list_item.get_item()
+        box = list_item.get_child()
+        if isinstance(opt, _ChoiceOption) and isinstance(box, Gtk.Box):
+            primary = box.get_first_child()
+            detail = primary.get_next_sibling() if primary is not None else None
+            if isinstance(primary, Gtk.Label):
+                primary.set_label(opt.short_label)
+            if isinstance(detail, Gtk.Label):
+                if opt.detail:
+                    detail.set_label(opt.detail)
+                    detail.set_visible(True)
+                else:
+                    detail.set_label("")
+                    detail.set_visible(False)
+
+    factory.connect("setup", _setup)
+    factory.connect("bind", _bind)
+    return factory
 
 
 class SettingsPage(Gtk.Box):
@@ -39,18 +120,20 @@ class SettingsPage(Gtk.Box):
         self._pending: dict[str, str | None] = {}
         self._rebuilding = False
         self._row_index: list[tuple[Adw.PreferencesGroup, Gtk.Widget, str]] = []
+        self._selected_factory = _build_selected_factory()
+        self._popover_factory = _build_popover_factory()
 
-        # --- Search & Notices Header ---
+        # --- Proportional Search Bar aligned with the settings boxes ---
+        search_bar_bin = ProportionalBin()
         search_box = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
             spacing=8,
-            margin_top=10,
+            margin_top=12,
             margin_bottom=6,
-            margin_start=16,
-            margin_end=16,
+            hexpand=True,
         )
         self._search_entry = Gtk.SearchEntry(
-            placeholder_text="Search settings in plain English or by VICTORY_* name…",
+            placeholder_text="Search settings in plain English or by variable name…",
             hexpand=True,
         )
         self._search_entry.connect("search-changed", self._on_search_changed)
@@ -58,7 +141,8 @@ class SettingsPage(Gtk.Box):
         reload_btn.connect("clicked", lambda _b: self._on_reload())
         search_box.append(self._search_entry)
         search_box.append(reload_btn)
-        self.append(search_box)
+        search_bar_bin.set_child(search_box)
+        self.append(search_bar_bin)
 
         self._attention_banner = Adw.Banner(revealed=False)
         self.append(self._attention_banner)
@@ -71,9 +155,9 @@ class SettingsPage(Gtk.Box):
         self._fg_banner.connect("button-clicked", self._on_apply_framegen_trio)
         self.append(self._fg_banner)
 
-        # --- Scrollable Preferences Content ---
+        # --- Proportional Scrollable Preferences Content ---
         self._scroll_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
-        self._prefs_page: Adw.PreferencesPage | None = None
+        self._prefs_page: ResponsivePage | None = None
         self.append(self._scroll_container)
 
         # --- Sticky Unsaved Changes Bar ---
@@ -100,6 +184,10 @@ class SettingsPage(Gtk.Box):
     @property
     def has_unsaved_changes(self) -> bool:
         return bool(self._pending)
+
+    @property
+    def content_page(self) -> ResponsivePage | None:
+        return self._prefs_page
 
     def focus_search(self) -> None:
         self._search_entry.grab_focus()
@@ -192,7 +280,7 @@ class SettingsPage(Gtk.Box):
                 self._scroll_container.remove(self._prefs_page)
             self._row_index.clear()
 
-            page = Adw.PreferencesPage()
+            page = ResponsivePage()
             self._prefs_page = page
             self._scroll_container.append(page)
 
@@ -250,7 +338,7 @@ class SettingsPage(Gtk.Box):
         subtitle_parts = [item.summary]
         if source.startswith("preset:") and explicit_val is None:
             preset_name = source.split(":", 1)[1]
-            subtitle_parts.append(f"Inherited from '{preset_name}' preset: {item.label_for(effective_val)}")
+            subtitle_parts.append(f"Inherited from '{preset_name}' preset: {item.short_label_for(effective_val)}")
         if item.rewarms_pipelines:
             subtitle_parts.append("Note: changing this alters the shader/pipeline cache key.")
         subtitle_text = " ".join(subtitle_parts)
@@ -275,17 +363,23 @@ class SettingsPage(Gtk.Box):
             entry_row.add_suffix(key_lbl)
             return entry_row
 
-        # Choice ComboRow: index 0 is always "Default (unset)"
+        # Choice ComboRow backed by Gio.ListStore of _ChoiceOption so closed right-side shows
+        # crisp un-truncated value while open popover displays the full plain-English tradeoff.
+        store = Gio.ListStore.new(_ChoiceOption)
         raw_values: list[str | None] = [None, *item.choices]
-        labels: list[str] = [item.default_label, *(item.label_for(c) for c in item.choices)]
+        store.append(_ChoiceOption(None, item.short_label_for(None), item.label_for(None)))
+        for choice in item.choices:
+            store.append(_ChoiceOption(choice, item.short_label_for(choice), item.label_for(choice)))
 
         # Preserve any custom value already present in the user's run.conf (e.g. 10 or 33)
         if explicit_val is not None and explicit_val not in item.choices:
             raw_values.append(explicit_val)
-            custom_label = item.label_for(explicit_val)
-            if custom_label == explicit_val:
-                custom_label = f"Custom ({explicit_val})"
-            labels.append(custom_label)
+            full_custom = item.label_for(explicit_val)
+            short_custom = item.short_label_for(explicit_val)
+            if full_custom == explicit_val:
+                full_custom = f"Custom ({explicit_val})"
+                short_custom = f"Custom ({explicit_val})"
+            store.append(_ChoiceOption(explicit_val, short_custom, full_custom))
 
         selected_idx = 0
         if explicit_val is not None:
@@ -294,29 +388,31 @@ class SettingsPage(Gtk.Box):
             except ValueError:
                 selected_idx = 0
 
-        combo = make_combo_row(
-            item.title,
-            subtitle_text,
-            model=Gtk.StringList.new(labels),
-        )
+        combo = make_combo_row(item.title, subtitle_text)
+        combo.set_model(store)
+        combo.set_factory(self._selected_factory)
+        combo.set_list_factory(self._popover_factory)
         combo.set_selected(selected_idx)
         combo.set_tooltip_text(tooltip)
 
-        # Subtle impact / rewarm badge as suffix before dropdown
         if item.rewarms_pipelines:
             chip = Gtk.Label(label="Re-warms", valign=Gtk.Align.CENTER)
             chip.add_css_class("impact-chip")
             chip.add_css_class("impact-chip-warn")
             combo.add_suffix(chip)
 
-        def _on_selected(row: Adw.ComboRow, _pspec: object, key: str = item.key, vals: list[str | None] = raw_values) -> None:
+        def _on_selected(
+            row: Adw.ComboRow,
+            _pspec: object,
+            key: str = item.key,
+            vals: list[str | None] = raw_values,
+        ) -> None:
             if self._rebuilding:
                 return
             idx = row.get_selected()
             if 0 <= idx < len(vals):
                 self._record_edit(key, vals[idx])
                 if key == "VICTORY_PRESET":
-                    # Refresh inherited subtitles when preset changes.
                     self._rebuild_ui()
 
         combo.connect("notify::selected", _on_selected)

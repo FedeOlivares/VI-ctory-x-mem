@@ -117,9 +117,9 @@ left, closes, prepares them and opens again. Leave it alone until then.
 
 Saves, caches and logs all stay in the `local/` folder inside this one.
 
-## Desktop launcher
+## Desktop launcher (Xmemlauncher)
 
-If you prefer a desktop UI over terminal commands, install the native GNOME/Libadwaita Flatpak launcher:
+If you prefer a desktop UI over terminal commands, install **Xmemlauncher** (native GNOME/Libadwaita Flatpak):
 
 ```sh
 ./install-launcher.sh

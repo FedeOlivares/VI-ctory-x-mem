@@ -43,10 +43,11 @@ class PackagingAndPolicyTests(unittest.TestCase):
 
     def test_flatpak_manifest_is_valid_json_with_required_host_permissions(self) -> None:
         manifest_path = (
-            LAUNCHER_ROOT / "flatpak" / "io.github.tim_van_oudheusden.VictoryLauncher.json"
+            LAUNCHER_ROOT / "flatpak" / "io.github.tim_van_oudheusden.Xmemlauncher.json"
         )
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        self.assertEqual(data["id"], "io.github.tim_van_oudheusden.VictoryLauncher")
+        self.assertEqual(data["id"], "io.github.tim_van_oudheusden.Xmemlauncher")
+        self.assertEqual(data["command"], "xmemlauncher")
         self.assertEqual(data["runtime"], "org.gnome.Platform")
         self.assertEqual(data["runtime-version"], "51")
         self.assertEqual(data["sdk"], "org.gnome.Sdk")
@@ -54,6 +55,13 @@ class PackagingAndPolicyTests(unittest.TestCase):
         self.assertIn("--talk-name=org.freedesktop.Flatpak", finish_args)
         self.assertIn("--filesystem=host", finish_args)
         self.assertIn("--share=network", finish_args)
+
+        desktop_txt = (LAUNCHER_ROOT / "data" / "desktop.txt").read_text(encoding="utf-8")
+        self.assertIn("Name=Xmemlauncher\n", desktop_txt)
+        self.assertIn("Exec=xmemlauncher\n", desktop_txt)
+
+        metainfo_txt = (LAUNCHER_ROOT / "data" / "metainfo.xml.txt").read_text(encoding="utf-8")
+        self.assertIn("<name>Xmemlauncher</name>", metainfo_txt)
 
     def test_launcher_files_comply_with_repo_asset_policy(self) -> None:
         files = [REPO_ROOT / "install-launcher.sh"]

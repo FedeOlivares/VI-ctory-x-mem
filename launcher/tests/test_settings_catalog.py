@@ -29,6 +29,21 @@ class SettingsCatalogTests(unittest.TestCase):
                 f"Expected human-readable title rather than raw env var for {item.key}",
             )
             self.assertGreater(len(item.summary), 15, f"Summary too short for {item.key}")
+            short_def = item.short_label_for(None)
+            self.assertTrue(short_def, f"Empty short default label for {item.key}")
+            self.assertLessEqual(
+                len(short_def),
+                32,
+                f"Short default label too long for {item.key}: {short_def!r}",
+            )
+            for choice in item.choices:
+                short_val = item.short_label_for(choice)
+                self.assertTrue(short_val, f"Empty short choice label for {item.key}={choice}")
+                self.assertLessEqual(
+                    len(short_val),
+                    32,
+                    f"Short choice label too long for {item.key}={choice}: {short_val!r}",
+                )
 
         grouped = group_display_settings(display)
         self.assertEqual(sum(len(items) for _, items in grouped), len(display))

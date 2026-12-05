@@ -1,9 +1,9 @@
 {
-  "id": "io.github.tim_van_oudheusden.VictoryLauncher",
+  "id": "io.github.tim_van_oudheusden.Xmemlauncher",
   "runtime": "org.gnome.Platform",
   "runtime-version": "51",
   "sdk": "org.gnome.Sdk",
-  "command": "victory-launcher",
+  "command": "xmemlauncher",
   "finish-args": [
     "--share=ipc",
     "--socket=fallback-x11",
@@ -15,7 +15,7 @@
   ],
   "modules": [
     {
-      "name": "victory-launcher",
+      "name": "xmemlauncher",
       "buildsystem": "simple",
       "build-commands": [
         "python3 build_flatpak.py --prefix /app"

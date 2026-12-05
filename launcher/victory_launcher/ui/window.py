@@ -238,7 +238,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
     def _show_section(self, section: str) -> None:
         self.content_stack.set_visible_child_name(section)
-        self.content_page.set_title(self._section_titles.get(section, "VIctory Launcher"))
+        self.content_page.set_title(self._section_titles.get(section, "Xmemlauncher"))
         if self._state is not None:
             self._state.set_string("last-section", section)
 

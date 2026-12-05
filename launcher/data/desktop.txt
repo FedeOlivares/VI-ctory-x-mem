@@ -1,11 +1,11 @@
 [Desktop Entry]
-Name=VIctory Launcher
+Name=Xmemlauncher
 Comment=Launch, configure, and maintain VIctory-xmem
-Exec=victory-launcher
+Exec=xmemlauncher
 Icon=@APP_ID@
 Terminal=false
 Type=Application
 Categories=Game;
-Keywords=victory;xmem;gta;radv;amd;launcher;game;
+Keywords=xmem;victory;gta;radv;amd;launcher;game;
 StartupNotify=true
 DBusActivatable=false

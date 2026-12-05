@@ -1,4 +1,4 @@
-"""Adw.Application bootstrap for VIctory Launcher (following Dailies conventions)."""
+"""Adw.Application bootstrap for Xmemlauncher (following Dailies conventions)."""
 
 from __future__ import annotations
 

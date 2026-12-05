@@ -76,7 +76,7 @@ class DisplaySetting:
     kind: str
 
     def label_for(self, value: str | None) -> str:
-        """Return a human-friendly label for a setting's raw value (or None for Default)."""
+        """Return the full descriptive human-friendly label (used in dropdown popovers)."""
         if value is None or value == "":
             return self.default_label
         if value in self.choice_labels:
@@ -87,6 +87,38 @@ class DisplaySetting:
             if value == "1":
                 return "On (1)"
         return value
+
+    def short_label_for(self, value: str | None) -> str:
+        """Return a concise, complete label for the closed right-side ComboRow display.
+
+        Strips verbose em-dash explanations (which remain visible in the open dropdown
+        popover and row subtitle) so selected values are never truncated on the right.
+        """
+        full = self.label_for(value)
+        if value is None or value == "":
+            if full.startswith("Default (") and full.endswith(")"):
+                inner = full[len("Default (") : -1]
+                # Strip after em-dash or semicolon/colon elaborations inside Default(...)
+                for sep in (" — ", "; ", ": "):
+                    if sep in inner:
+                        inner = inner.split(sep, 1)[0].strip()
+                if len(inner) > 20:
+                    if inner.lower().startswith("game"):
+                        inner = "Game default"
+                    elif inner.lower().startswith("auto"):
+                        inner = "Auto"
+                    elif inner.lower().startswith("match "):
+                        inner = "Match screen"
+                return f"Default ({inner})"
+            return full.split(" — ", 1)[0].strip()
+
+        head = full.split(" — ", 1)[0].strip()
+        # Keep short labels crisp even if a parenthetical note is long.
+        if len(head) > 26 and " (" in head and head.endswith(")"):
+            base, paren = head.split(" (", 1)
+            if len(base) >= 4:
+                return base.strip()
+        return head
 
 
 _CURATED: dict[str, SettingMeta] = {
@@ -433,7 +465,7 @@ _CURATED: dict[str, SettingMeta] = {
         title="Shorten Shadow Distance",
         group="Graphics & Detail",
         summary="Pulls in distant shadow fadeout ranges to reduce GPU shadow workload.",
-        default_label="Default (Full shadow distance)",
+        default_label="Default (Full — normal shadow reach)",
         choice_labels={"low": "Short — Reduced shadow reach (faster)"},
     ),
     "VICTORY_GRASS_SHADOWS": SettingMeta(
@@ -619,9 +651,9 @@ _CURATED: dict[str, SettingMeta] = {
         ),
         default_label="Default (fast — Smart CCD/P-core placement)",
         choice_labels={
-            "fast": "Smart / Fastest CCD (fast — recommended)",
-            "free": "Let Linux schedule freely (free)",
-            "title": "Strict 1:1 Xbox core mapping on 14+ core CPUs (title)",
+            "fast": "Smart / Fastest CCD (fast) — Recommended for X3D & hybrid CPUs",
+            "free": "Free (free) — Let Linux schedule threads freely",
+            "title": "1:1 Xbox Cores (title) — Strict mapping on 14+ core CPUs",
         },
         impacts=("CPU frame time",),
     ),
@@ -668,7 +700,7 @@ _CURATED: dict[str, SettingMeta] = {
             "Shrinks the Xbox Series X streaming pool (normally 6236 MiB) to save RAM on 16 GB PCs. "
             "3977 MiB matches Series S, though Series X may reload textures more often."
         ),
-        default_label="Default (6236 MiB on Series X)",
+        default_label="Default (6236 MiB — Series X streaming heap)",
         choice_labels={
             "3977": "3977 MiB (Series S size — saves ~2.2 GiB RAM)",
             "4500": "4500 MiB — Reduced",
@@ -871,8 +903,8 @@ _CURATED: dict[str, SettingMeta] = {
         summary="Skips one-time logo/intro movies ('1'), or also skips looping menu background videos ('all').",
         default_label="Default (Off — Play all movies)",
         choice_labels={
-            "1": "One-time movies only (1)",
-            "all": "All movies including menu backgrounds (all)",
+            "1": "One-Time Movies (1) — Skip startup logos & intro",
+            "all": "All Movies (all) — Also skip looping menu backgrounds",
         },
     ),
     "VICTORY_PANEL": SettingMeta(

@@ -17,6 +17,7 @@ from victory_launcher.core.recommendations import RecommendationPlan
 from victory_launcher.core.settings_catalog import DisplaySetting, lookup_setting
 from victory_launcher.core.updates import UpdateState, UpdateStatus
 from victory_launcher.ui.markup import esc, make_action_row
+from victory_launcher.ui.responsive import ResponsivePage
 
 
 def choose_folder(
@@ -93,15 +94,15 @@ def show_hardware_recommendations_dialog(
     """Show side-by-side hardware recommendations with explicit Apply or Decline choices."""
     dialog = Adw.Dialog(
         title="Recommended Settings for Your Hardware",
-        content_width=680,
-        content_height=580,
+        content_width=760,
+        content_height=600,
     )
 
     toolbar = Adw.ToolbarView()
     header = Adw.HeaderBar()
     toolbar.add_top_bar(header)
 
-    page = Adw.PreferencesPage()
+    page = ResponsivePage()
     hw = plan.profile
     intro_group = Adw.PreferencesGroup(
         title=esc(plan.tier_label),

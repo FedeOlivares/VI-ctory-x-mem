@@ -15,6 +15,7 @@ from victory_launcher.core.hardware import RebarStatus
 from victory_launcher.core.recommendations import RecommendationPlan
 from victory_launcher.core.settings_catalog import DisplaySetting, lookup_setting
 from victory_launcher.ui.markup import esc, make_action_row
+from victory_launcher.ui.responsive import ResponsivePage
 
 
 class HardwarePage(Gtk.Box):
@@ -35,7 +36,7 @@ class HardwarePage(Gtk.Box):
         self._advisory_rows: list[Gtk.Widget] = []
         self._rec_rows: list[Gtk.Widget] = []
 
-        page = Adw.PreferencesPage()
+        page = ResponsivePage()
         self.append(page)
 
         # --- Detected Hardware ---

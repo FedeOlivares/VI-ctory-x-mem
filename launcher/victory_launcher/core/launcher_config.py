@@ -1,8 +1,8 @@
-"""Persistent launcher-only configuration stored in ~/.config/victory-launcher/launcher.json.
+"""Persistent launcher-only configuration stored in ~/.config/xmemlauncher/launcher.json.
 
-This file belongs strictly to the launcher (repository path, optional distrobox
-build container, declined hardware recommendation signature). It never stores
-game settings and never modifies `run.conf`.
+Transparently migrates from legacy `~/.config/victory-launcher/launcher.json` if
+present so upgrading from earlier builds preserves the recorded repository path,
+distrobox choice, and declined hardware prompt without ever touching `run.conf`.
 """
 
 from __future__ import annotations
@@ -13,20 +13,26 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+def legacy_config_path(home: Path | None = None) -> Path:
+    """Return the previous config path used before the rename to Xmemlauncher."""
+    base_home = home if home is not None else Path.home()
+    return base_home / ".config" / "victory-launcher" / "launcher.json"
+
+
 def default_config_path(home: Path | None = None) -> Path:
     """Return the host-shared launcher config path.
 
     Inside Flatpak with `--filesystem=host`, `$XDG_CONFIG_HOME` points inside
     `~/.var/app/<APP_ID>/config`, whereas `install-launcher.sh` runs on the host
-    and writes to `~/.config/victory-launcher/launcher.json`. Always prefer
-    `$HOME/.config/victory-launcher/launcher.json` unless overridden by
+    and writes to `~/.config/xmemlauncher/launcher.json`. Always prefer
+    `$HOME/.config/xmemlauncher/launcher.json` unless overridden by
     `LAUNCHER_CONFIG_FILE` (for tests).
     """
     override = os.environ.get("LAUNCHER_CONFIG_FILE")
     if override:
         return Path(override)
     base_home = home if home is not None else Path.home()
-    return base_home / ".config" / "victory-launcher" / "launcher.json"
+    return base_home / ".config" / "xmemlauncher" / "launcher.json"
 
 
 @dataclass
@@ -40,13 +46,18 @@ class LauncherConfig:
     extra: dict[str, object] = field(default_factory=dict)
 
     @classmethod
-    def load(cls, path: Path | None = None) -> LauncherConfig:
-        """Load launcher config from disk, returning defaults if missing or invalid."""
-        cfg_path = path if path is not None else default_config_path()
-        if not cfg_path.is_file():
+    def load(cls, path: Path | None = None, *, home: Path | None = None) -> LauncherConfig:
+        """Load launcher config from disk, falling back to legacy path if needed."""
+        cfg_path = path if path is not None else default_config_path(home=home)
+        read_path = cfg_path
+        if not read_path.is_file() and path is None and not os.environ.get("LAUNCHER_CONFIG_FILE"):
+            legacy = legacy_config_path(home=home)
+            if legacy.is_file():
+                read_path = legacy
+        if not read_path.is_file():
             return cls()
         try:
-            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw = json.loads(read_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return cls()
         if not isinstance(raw, dict):
@@ -66,9 +77,9 @@ class LauncherConfig:
             extra=extra,
         )
 
-    def save(self, path: Path | None = None) -> Path:
+    def save(self, path: Path | None = None, *, home: Path | None = None) -> Path:
         """Atomically save launcher config, preserving unknown keys."""
-        cfg_path = path if path is not None else default_config_path()
+        cfg_path = path if path is not None else default_config_path(home=home)
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, object] = dict(self.extra)
         payload["repo_path"] = self.repo_path

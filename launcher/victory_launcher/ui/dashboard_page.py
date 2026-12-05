@@ -16,6 +16,7 @@ from victory_launcher.core.readiness import ReadinessReport, StepStatus
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.updates import UpdateState, UpdateStatus
 from victory_launcher.ui.markup import esc, make_action_row
+from victory_launcher.ui.responsive import ResponsivePage
 
 
 def _pill_class(status: StepStatus) -> tuple[str, str]:
@@ -52,7 +53,7 @@ class DashboardPage(Gtk.Box):
         self._active_task_label = ""
         self._readiness: ReadinessReport | None = None
 
-        self._page = Adw.PreferencesPage()
+        self._page = ResponsivePage()
         self.append(self._page)
 
         # --- Hero Launch Card ---

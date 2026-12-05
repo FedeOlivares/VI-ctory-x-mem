@@ -1,4 +1,4 @@
-/* Libadwaita-aligned styles for VIctory Launcher.
+/* Libadwaita-aligned styles for Xmemlauncher.
  * Uses only Adwaita CSS variables so light, dark, and high-contrast themes work automatically.
  */
 
@@ -72,4 +72,18 @@
   font-family: monospace;
   font-size: 0.82em;
   opacity: 0.72;
+}
+
+.combo-selected-value {
+  font-weight: 500;
+  padding-left: 6px;
+}
+
+.combo-popover-item {
+  padding: 4px 2px;
+}
+
+.combo-popover-detail {
+  font-size: 0.88em;
+  opacity: 0.78;
 }
