@@ -1,28 +1,41 @@
 #!/usr/bin/env bash
-# Build and install Xmemlauncher (native GNOME/Libadwaita Flatpak) for the current user.
+# Install or update Xmemlauncher (native GNOME/Libadwaita Flatpak) for the current user.
+#
+# By default, downloads the prebuilt `.flatpak` bundle from GitHub Releases and verifies
+# its SHA-256 checksum — only `flatpak` is required (no `flatpak-builder` and no GNOME SDK).
+# Falls back to building from source automatically if offline and `flatpak-builder` is present.
 #
 # Safe for both fresh clones and existing checkouts after `git pull`:
 #   - NEVER overwrites, edits, or creates `run.conf`.
 #   - Automatically removes any previous `io.github.tim_van_oudheusden.VictoryLauncher`
-#     user Flatpak so there are no duplicate app-menu entries.
+#     or legacy `master`-branch install so there are no duplicate app-menu entries.
 #   - Records this repository path in `~/.config/xmemlauncher/launcher.json`
 #     (migrating any prior `~/.config/victory-launcher/launcher.json` settings).
-#   - Keeps all build artifacts under `${XDG_CACHE_HOME:-$HOME/.cache}/xmemlauncher-flatpak/`
-#     (avoids deep path lengths that trip flatpak-validate-icon).
+#   - Keeps staging/download artifacts under `${XDG_CACHE_HOME:-$HOME/.cache}/xmemlauncher-flatpak/`.
 #
 # Usage:
-#   ./install-launcher.sh                   Build and install the Flatpak + desktop entry
-#   ./install-launcher.sh --repo <path>     Record a specific VIctory-xmem checkout path
-#   ./install-launcher.sh --check           Verify prerequisites without installing
-#   ./install-launcher.sh --build-only      Build into a local staging directory (no user install)
-#   ./install-launcher.sh --uninstall       Remove the installed user Flatpak
+#   ./install-launcher.sh                      Download release bundle and install (no flatpak-builder needed)
+#   ./install-launcher.sh --bundle <file>      Install from a local `.flatpak` bundle file
+#   ./install-launcher.sh --from-source        Build locally from `launcher/` using `flatpak-builder`
+#   ./install-launcher.sh --make-bundle [path] Build a distributable `.flatpak` bundle + `.sha256`
+#   ./install-launcher.sh --repo <path>        Record a specific VIctory-xmem checkout path
+#   ./install-launcher.sh --check              Verify prerequisites without modifying anything
+#   ./install-launcher.sh --build-only         Test-build from source without installing
+#   ./install-launcher.sh --uninstall          Remove the installed user Flatpak
 set -euo pipefail
 
 readonly APP_ID="io.github.tim_van_oudheusden.Xmemlauncher"
 readonly LEGACY_APP_ID="io.github.tim_van_oudheusden.VictoryLauncher"
+readonly APP_BRANCH="stable"
 readonly RUNTIME_REF="org.gnome.Platform/x86_64/51"
 readonly SDK_REF="org.gnome.Sdk/x86_64/51"
 readonly FLATHUB_REPO="https://dl.flathub.org/repo/flathub.flatpakrepo"
+
+readonly RELEASE_REPO="${XMEMLAUNCHER_RELEASE_REPO:-Tim-van-Oudheusden/VIctory-xmem-RDNA3}"
+readonly RELEASE_TAG="${XMEMLAUNCHER_RELEASE_TAG:-xmemlauncher-latest}"
+readonly HOST_ARCH="$(uname -m)"
+readonly BUNDLE_NAME="xmemlauncher-${HOST_ARCH}.flatpak"
+readonly RELEASE_BASE_URL="https://github.com/${RELEASE_REPO}/releases/download/${RELEASE_TAG}"
 
 REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 RECORD_REPO="$REPO_ROOT"
@@ -30,16 +43,38 @@ readonly MANIFEST="$REPO_ROOT/launcher/flatpak/${APP_ID}.json"
 readonly CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/xmemlauncher-flatpak"
 readonly BUILD_DIR="$CACHE_ROOT/build"
 readonly STATE_DIR="$CACHE_ROOT/state"
+readonly EXPORT_REPO="$CACHE_ROOT/repo"
+readonly DOWNLOAD_DIR="$CACHE_ROOT/downloads"
 readonly LAUNCHER_CONFIG_DIR="${HOME}/.config/xmemlauncher"
 readonly LAUNCHER_CONFIG_FILE="${LAUNCHER_CONFIG_DIR}/launcher.json"
 readonly LEGACY_CONFIG_FILE="${HOME}/.config/victory-launcher/launcher.json"
 
-MODE="install"
+MODE="release"
+LOCAL_BUNDLE=""
+BUNDLE_OUT=""
+
 while (($# > 0)); do
   case "$1" in
     --check) MODE="check" ;;
+    --from-source) MODE="source" ;;
     --build-only) MODE="build-only" ;;
     --uninstall) MODE="uninstall" ;;
+    --bundle)
+      shift
+      if (($# == 0)); then
+        echo "--bundle requires a path to a .flatpak file" >&2
+        exit 2
+      fi
+      MODE="bundle"
+      LOCAL_BUNDLE="$1"
+      ;;
+    --make-bundle)
+      MODE="make-bundle"
+      if (($# > 1)) && [[ "$2" != --* ]]; then
+        shift
+        BUNDLE_OUT="$1"
+      fi
+      ;;
     --repo)
       shift
       if (($# == 0)); then
@@ -49,7 +84,7 @@ while (($# > 0)); do
       RECORD_REPO="$(cd "$1" && pwd)"
       ;;
     -h|--help)
-      sed -n '2,18s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+      sed -n '2,25s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
       exit 0
       ;;
     *)
@@ -73,35 +108,8 @@ fi
 if ! command -v flatpak >/dev/null 2>&1; then
   echo "Missing dependency: flatpak" >&2
   echo "  Fedora/Bazzite:  flatpak is pre-installed (or: sudo dnf install flatpak)" >&2
-  echo "  Ubuntu/Debian:   sudo apt install flatpak flatpak-builder" >&2
-  echo "  Arch/CachyOS:    sudo pacman -S flatpak flatpak-builder" >&2
-  exit 1
-fi
-
-if [[ "$MODE" == "uninstall" ]]; then
-  echo "Uninstalling $APP_ID (user installation)…"
-  flatpak uninstall --user -y "$APP_ID" || true
-  if flatpak info --user "$LEGACY_APP_ID" >/dev/null 2>&1; then
-    echo "Removing previous $LEGACY_APP_ID installation…"
-    flatpak uninstall --user -y "$LEGACY_APP_ID" || true
-  fi
-  echo "Done. Your repository and run.conf were not touched."
-  exit 0
-fi
-
-# Locate flatpak-builder (native package or org.flatpak.Builder Flatpak).
-BUILDER_CMD=()
-if command -v flatpak-builder >/dev/null 2>&1; then
-  BUILDER_CMD=(flatpak-builder)
-elif flatpak info org.flatpak.Builder >/dev/null 2>&1; then
-  BUILDER_CMD=(flatpak run org.flatpak.Builder)
-else
-  echo "Missing dependency: flatpak-builder" >&2
-  echo "Install it via your package manager or Flathub:" >&2
-  echo "  Flatpak (any distro): flatpak install --user flathub org.flatpak.Builder" >&2
-  echo "  Fedora:               sudo dnf install flatpak-builder" >&2
-  echo "  Ubuntu/Debian:        sudo apt install flatpak-builder" >&2
-  echo "  Arch/CachyOS:         sudo pacman -S flatpak-builder" >&2
+  echo "  Ubuntu/Debian:   sudo apt install flatpak" >&2
+  echo "  Arch/CachyOS:    sudo pacman -S flatpak" >&2
   exit 1
 fi
 
@@ -110,60 +118,137 @@ have_ref() {
   flatpak info --user "$ref" >/dev/null 2>&1 || flatpak info --system "$ref" >/dev/null 2>&1
 }
 
-NEED_DEPS=0
-if ! have_ref "$RUNTIME_REF" || ! have_ref "$SDK_REF"; then
-  NEED_DEPS=1
-fi
+find_builder() {
+  BUILDER_CMD=()
+  if command -v flatpak-builder >/dev/null 2>&1; then
+    BUILDER_CMD=(flatpak-builder)
+    return 0
+  elif flatpak info org.flatpak.Builder >/dev/null 2>&1; then
+    BUILDER_CMD=(flatpak run org.flatpak.Builder)
+    return 0
+  fi
+  return 1
+}
 
-if [[ "$MODE" == "check" ]]; then
-  echo "App:             Xmemlauncher ($APP_ID)"
-  echo "Repository:      $RECORD_REPO"
-  echo "Manifest:        $MANIFEST"
-  echo "Builder:         ${BUILDER_CMD[*]}"
-  echo "Runtime 51:      $(have_ref "$RUNTIME_REF" && echo "installed" || echo "missing (will install from Flathub)")"
-  echo "SDK 51:          $(have_ref "$SDK_REF" && echo "installed" || echo "missing (will install from Flathub)")"
-  echo "Existing run.conf: $([[ -f "$RECORD_REPO/run.conf" ]] && echo "present (will be preserved untouched)" || echo "not created yet")"
-  exit 0
-fi
+require_builder() {
+  if ! find_builder; then
+    echo "Missing dependency: flatpak-builder (only needed for --from-source / --make-bundle)" >&2
+    echo "Install it via your package manager or Flathub:" >&2
+    echo "  Flatpak (any distro): flatpak install --user flathub org.flatpak.Builder" >&2
+    echo "  Fedora:               sudo dnf install flatpak-builder" >&2
+    echo "  Ubuntu/Debian:        sudo apt install flatpak-builder" >&2
+    echo "  Arch/CachyOS:         sudo pacman -S flatpak-builder" >&2
+    exit 1
+  fi
+}
 
-if [[ -f "$RECORD_REPO/run.conf" ]]; then
-  echo "Preserving existing run.conf untouched."
-fi
+download_file() {
+  local url="$1"
+  local dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 2 --connect-timeout 15 -o "$dest" "$url"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 15 -O "$dest" "$url"
+  else
+    echo "Neither curl nor wget is installed; cannot download release bundle." >&2
+    return 1
+  fi
+}
 
-mkdir -p "$CACHE_ROOT"
+download_release_bundle() {
+  mkdir -p "$DOWNLOAD_DIR"
+  local bundle_path="$DOWNLOAD_DIR/$BUNDLE_NAME"
+  local sha_path="$DOWNLOAD_DIR/${BUNDLE_NAME}.sha256"
+  local tmp_bundle="${bundle_path}.tmp"
+  local tmp_sha="${sha_path}.tmp"
 
-BUILDER_ARGS=(
-  --force-clean
-  --disable-rofiles-fuse
-  --state-dir="$STATE_DIR"
-)
+  rm -f "$tmp_bundle" "$tmp_sha"
+  echo "Downloading prebuilt Xmemlauncher bundle ($RELEASE_TAG)…"
+  if ! download_file "${RELEASE_BASE_URL}/${BUNDLE_NAME}" "$tmp_bundle"; then
+    rm -f "$tmp_bundle"
+    return 1
+  fi
+  if ! download_file "${RELEASE_BASE_URL}/${BUNDLE_NAME}.sha256" "$tmp_sha"; then
+    rm -f "$tmp_bundle" "$tmp_sha"
+    echo "Warning: checksum file missing for release bundle; refusing unverified download." >&2
+    return 1
+  fi
 
-if (( NEED_DEPS )); then
-  echo "Ensuring Flathub remote and GNOME 51 runtime/SDK are installed…"
+  mv -f "$tmp_bundle" "$bundle_path"
+  mv -f "$tmp_sha" "$sha_path"
+
+  if command -v sha256sum >/dev/null 2>&1; then
+    if ! (cd "$DOWNLOAD_DIR" && sha256sum -c "${BUNDLE_NAME}.sha256" >/dev/null); then
+      echo "Checksum verification failed for downloaded bundle!" >&2
+      rm -f "$bundle_path" "$sha_path"
+      return 1
+    fi
+    echo "SHA-256 checksum verified."
+  fi
+
+  DOWNLOADED_BUNDLE="$bundle_path"
+  return 0
+}
+
+cleanup_legacy_installs() {
+  if flatpak info --user "$LEGACY_APP_ID" >/dev/null 2>&1; then
+    echo "Removing previous $LEGACY_APP_ID user Flatpak…"
+    flatpak uninstall --user -y "$LEGACY_APP_ID" || true
+  fi
+  # Clean up any prior source build on the `master` branch so only `stable` remains.
+  if flatpak info --user "${APP_ID}//master" >/dev/null 2>&1; then
+    echo "Removing previous ${APP_ID}//master user Flatpak…"
+    flatpak uninstall --user -y "${APP_ID}//master" || true
+  fi
+}
+
+install_from_bundle() {
+  local bundle_path="$1"
+  if [[ ! -f "$bundle_path" ]]; then
+    echo "Bundle file not found: $bundle_path" >&2
+    exit 1
+  fi
+
+  echo "Ensuring Flathub user remote is configured (for GNOME 51 runtime)…"
   flatpak remote-add --user --if-not-exists flathub "$FLATHUB_REPO"
-  BUILDER_ARGS+=(--install-deps-from=flathub)
-fi
 
-if [[ "$MODE" == "build-only" ]]; then
-  echo "Building Xmemlauncher Flatpak (staging only, not installing)…"
-  "${BUILDER_CMD[@]}" "${BUILDER_ARGS[@]}" "$BUILD_DIR" "$MANIFEST"
-  echo "Build succeeded cleanly in $BUILD_DIR."
-  exit 0
-fi
+  # Remove any existing stable install first so updating a single-file bundle always succeeds cleanly.
+  if flatpak info --user "${APP_ID}//${APP_BRANCH}" >/dev/null 2>&1; then
+    echo "Replacing existing ${APP_ID}//${APP_BRANCH} install…"
+    flatpak uninstall --user -y "${APP_ID}//${APP_BRANCH}" >/dev/null
+  fi
+  cleanup_legacy_installs
 
-echo "Building and installing $APP_ID for user…"
-"${BUILDER_CMD[@]}" --user --install -y "${BUILDER_ARGS[@]}" "$BUILD_DIR" "$MANIFEST"
+  echo "Installing $APP_ID from bundle…"
+  flatpak install --user -y "$bundle_path"
+}
 
-# Clean up any previous VictoryLauncher Flatpak ID so the app menu has only Xmemlauncher.
-if flatpak info --user "$LEGACY_APP_ID" >/dev/null 2>&1; then
-  echo "Removing previous $LEGACY_APP_ID user Flatpak…"
-  flatpak uninstall --user -y "$LEGACY_APP_ID" || true
-fi
+build_from_source_install() {
+  require_builder
+  mkdir -p "$CACHE_ROOT"
 
-# Record this repository checkout in ~/.config/xmemlauncher/launcher.json,
-# migrating any prior settings from ~/.config/victory-launcher/launcher.json cleanly.
-mkdir -p "$LAUNCHER_CONFIG_DIR"
-python3 - "$LAUNCHER_CONFIG_FILE" "$LEGACY_CONFIG_FILE" "$RECORD_REPO" <<'PY'
+  local builder_args=(
+    --force-clean
+    --disable-rofiles-fuse
+    --default-branch="$APP_BRANCH"
+    --state-dir="$STATE_DIR"
+  )
+  if ! have_ref "$RUNTIME_REF" || ! have_ref "$SDK_REF"; then
+    echo "Ensuring Flathub remote and GNOME 51 runtime/SDK are installed…"
+    flatpak remote-add --user --if-not-exists flathub "$FLATHUB_REPO"
+    builder_args+=(--install-deps-from=flathub)
+  fi
+
+  cleanup_legacy_installs
+  echo "Building and installing $APP_ID from source for user…"
+  "${BUILDER_CMD[@]}" --user --install -y "${builder_args[@]}" "$BUILD_DIR" "$MANIFEST"
+}
+
+finalize_install() {
+  # Record this repository checkout in ~/.config/xmemlauncher/launcher.json,
+  # migrating any prior settings from ~/.config/victory-launcher/launcher.json cleanly.
+  mkdir -p "$LAUNCHER_CONFIG_DIR"
+  python3 - "$LAUNCHER_CONFIG_FILE" "$LEGACY_CONFIG_FILE" "$RECORD_REPO" <<'PY'
 import json
 import os
 import sys
@@ -189,17 +274,139 @@ tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-
 os.replace(tmp, cfg_path)
 PY
 
-# Refresh desktop database & icon cache if tools are installed.
-EXPORT_SHARE="${XDG_DATA_HOME:-$HOME/.local/share}/flatpak/exports/share"
-if command -v update-desktop-database >/dev/null 2>&1 && [[ -d "$EXPORT_SHARE/applications" ]]; then
-  update-desktop-database "$EXPORT_SHARE/applications" >/dev/null 2>&1 || true
-fi
-if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -d "$EXPORT_SHARE/icons/hicolor" ]]; then
-  gtk-update-icon-cache -q -t -f "$EXPORT_SHARE/icons/hicolor" >/dev/null 2>&1 || true
+  # Refresh desktop database & icon cache if tools are installed.
+  local export_share="${XDG_DATA_HOME:-$HOME/.local/share}/flatpak/exports/share"
+  if command -v update-desktop-database >/dev/null 2>&1 && [[ -d "$export_share/applications" ]]; then
+    update-desktop-database "$export_share/applications" >/dev/null 2>&1 || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -d "$export_share/icons/hicolor" ]]; then
+    gtk-update-icon-cache -q -t -f "$export_share/icons/hicolor" >/dev/null 2>&1 || true
+  fi
+
+  echo
+  echo "Xmemlauncher installed successfully!"
+  echo "  Repository recorded: $RECORD_REPO"
+  echo "  Run from app menu:   Xmemlauncher"
+  echo "  Or from terminal:    flatpak run --user $APP_ID"
+}
+
+if [[ "$MODE" == "uninstall" ]]; then
+  echo "Uninstalling $APP_ID (user installation)…"
+  flatpak uninstall --user -y "$APP_ID" || true
+  cleanup_legacy_installs
+  echo "Done. Your repository and run.conf were not touched."
+  exit 0
 fi
 
-echo
-echo "Xmemlauncher installed successfully!"
-echo "  Repository recorded: $RECORD_REPO"
-echo "  Run from app menu:   Xmemlauncher"
-echo "  Or from terminal:    flatpak run --user $APP_ID"
+if [[ "$MODE" == "check" ]]; then
+  builder_label="not installed (not needed for release bundle install)"
+  if find_builder; then
+    builder_label="${BUILDER_CMD[*]}"
+  fi
+  echo "App:               Xmemlauncher ($APP_ID)"
+  echo "Repository:        $RECORD_REPO"
+  echo "Release bundle:    ${RELEASE_BASE_URL}/${BUNDLE_NAME}"
+  echo "Flatpak:           $(flatpak --version)"
+  echo "Runtime 51:        $(have_ref "$RUNTIME_REF" && echo "installed" || echo "missing (will install from Flathub)")"
+  echo "flatpak-builder:   $builder_label"
+  echo "SDK 51:            $(have_ref "$SDK_REF" && echo "installed" || echo "not installed (only needed for --from-source)")"
+  echo "Existing run.conf: $([[ -f "$RECORD_REPO/run.conf" ]] && echo "present (will be preserved untouched)" || echo "not created yet")"
+  exit 0
+fi
+
+if [[ "$MODE" == "build-only" ]]; then
+  require_builder
+  mkdir -p "$CACHE_ROOT"
+  BUILDER_ARGS=(
+    --force-clean
+    --disable-rofiles-fuse
+    --default-branch="$APP_BRANCH"
+    --state-dir="$STATE_DIR"
+  )
+  if ! have_ref "$RUNTIME_REF" || ! have_ref "$SDK_REF"; then
+    echo "Ensuring Flathub remote and GNOME 51 runtime/SDK are installed…"
+    flatpak remote-add --user --if-not-exists flathub "$FLATHUB_REPO"
+    BUILDER_ARGS+=(--install-deps-from=flathub)
+  fi
+  echo "Building Xmemlauncher Flatpak (staging only, not installing)…"
+  "${BUILDER_CMD[@]}" "${BUILDER_ARGS[@]}" "$BUILD_DIR" "$MANIFEST"
+  echo "Build succeeded cleanly in $BUILD_DIR."
+  exit 0
+fi
+
+if [[ "$MODE" == "make-bundle" ]]; then
+  require_builder
+  mkdir -p "$CACHE_ROOT"
+  if [[ -z "$BUNDLE_OUT" ]]; then
+    BUNDLE_OUT="$CACHE_ROOT/$BUNDLE_NAME"
+  fi
+  mkdir -p "$(dirname "$BUNDLE_OUT")"
+  rm -rf "$EXPORT_REPO"
+
+  BUILDER_ARGS=(
+    --force-clean
+    --disable-rofiles-fuse
+    --default-branch="$APP_BRANCH"
+    --repo="$EXPORT_REPO"
+    --state-dir="$STATE_DIR"
+  )
+  if ! have_ref "$RUNTIME_REF" || ! have_ref "$SDK_REF"; then
+    echo "Ensuring Flathub remote and GNOME 51 runtime/SDK are installed…"
+    flatpak remote-add --user --if-not-exists flathub "$FLATHUB_REPO"
+    BUILDER_ARGS+=(--install-deps-from=flathub)
+  fi
+
+  echo "Building OSTree export for $APP_ID ($APP_BRANCH)…"
+  "${BUILDER_CMD[@]}" "${BUILDER_ARGS[@]}" "$BUILD_DIR" "$MANIFEST"
+
+  echo "Creating single-file Flatpak bundle at $BUNDLE_OUT…"
+  flatpak build-bundle \
+    --runtime-repo="$FLATHUB_REPO" \
+    "$EXPORT_REPO" \
+    "$BUNDLE_OUT" \
+    "$APP_ID" \
+    "$APP_BRANCH"
+
+  if command -v sha256sum >/dev/null 2>&1; then
+    (
+      cd "$(dirname "$BUNDLE_OUT")"
+      sha256sum "$(basename "$BUNDLE_OUT")" > "$(basename "$BUNDLE_OUT").sha256"
+    )
+    echo "Wrote checksum: ${BUNDLE_OUT}.sha256"
+  fi
+
+  ls -lh "$BUNDLE_OUT"
+  exit 0
+fi
+
+if [[ -f "$RECORD_REPO/run.conf" ]]; then
+  echo "Preserving existing run.conf untouched."
+fi
+
+case "$MODE" in
+  bundle)
+    install_from_bundle "$LOCAL_BUNDLE"
+    ;;
+  source)
+    build_from_source_install
+    ;;
+  release)
+    DOWNLOADED_BUNDLE=""
+    if download_release_bundle; then
+      install_from_bundle "$DOWNLOADED_BUNDLE"
+    else
+      echo
+      echo "Could not download prebuilt release bundle from ${RELEASE_BASE_URL}/${BUNDLE_NAME}." >&2
+      if find_builder; then
+        echo "Falling back to building locally from source with ${BUILDER_CMD[*]}…" >&2
+        build_from_source_install
+      else
+        echo "Check your internet connection, pass a local file with --bundle <file>," >&2
+        echo "or install flatpak-builder and run ./install-launcher.sh --from-source." >&2
+        exit 1
+      fi
+    fi
+    ;;
+esac
+
+finalize_install

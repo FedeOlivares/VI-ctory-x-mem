@@ -12,15 +12,20 @@ From your VIctory-xmem repository root (works both on a fresh clone and after `g
 ./install-launcher.sh
 ```
 
-- Installs `io.github.tim_van_oudheusden.Xmemlauncher` into your user Flatpak installation along with its desktop entry and SVG icon (and cleans up any prior `VictoryLauncher` Flatpak install automatically).
+- Downloads the prebuilt `xmemlauncher-x86_64.flatpak` bundle (~87 KB) from the [`xmemlauncher-latest` GitHub Release](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/releases/tag/xmemlauncher-latest), verifies its SHA-256 checksum, and installs `io.github.tim_van_oudheusden.Xmemlauncher` (`stable`) for your user.
+- **Only `flatpak` is required** (no `flatpak-builder` and no GNOME SDK — Flatpak automatically fetches the `org.gnome.Platform//51` runtime from Flathub if needed). If offline and `flatpak-builder` is installed, the script falls back to building from source automatically.
+- Cleans up any prior `VictoryLauncher` or legacy `master`-branch Flatpak install automatically so there are no duplicate app-menu entries.
 - Records your repository folder in `~/.config/xmemlauncher/launcher.json` (preserving/migrating any prior launcher preferences).
 - **Never overwrites, creates, or alters an existing `run.conf`.**
 
 Useful flags:
 
+- `./install-launcher.sh --bundle /path/to/xmemlauncher-x86_64.flatpak` — install from a local `.flatpak` bundle file (offline, no `flatpak-builder`).
+- `./install-launcher.sh --from-source` — build and install locally from `launcher/` via `flatpak-builder` (for local launcher development).
+- `./install-launcher.sh --make-bundle [path]` — build a distributable `.flatpak` bundle and `.sha256` checksum.
 - `./install-launcher.sh --repo /path/to/VIctory-xmem` — record a specific repository checkout path.
-- `./install-launcher.sh --check` — verify `flatpak`, `flatpak-builder`, and GNOME 51 runtime/SDK availability without modifying anything.
-- `./install-launcher.sh --build-only` — test-build into `${XDG_CACHE_HOME:-$HOME/.cache}/xmemlauncher-flatpak/` without installing.
+- `./install-launcher.sh --check` — verify `flatpak`, runtime, and release bundle URL without modifying anything.
+- `./install-launcher.sh --build-only` — test-build from source into `${XDG_CACHE_HOME:-$HOME/.cache}/xmemlauncher-flatpak/` without installing.
 - `./install-launcher.sh --uninstall` — remove the user Flatpak (leaving your repo and `run.conf` untouched).
 
 Launch from your desktop application menu as **Xmemlauncher**, or from a terminal:

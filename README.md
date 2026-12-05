@@ -125,13 +125,13 @@ If you prefer a desktop UI over terminal commands, install **Xmemlauncher** (nat
 ./install-launcher.sh
 ```
 
-Works for both fresh clones and existing checkouts after `git pull`. It builds and installs the user Flatpak, records your checkout path in `~/.config/xmemlauncher/launcher.json`, and **never overwrites or alters an existing `run.conf`**, saves, or caches. Launch it as **Xmemlauncher** from your desktop app menu, or run:
+Works for both fresh clones and existing checkouts after `git pull`. It downloads the prebuilt `.flatpak` bundle (~87 KB) from the [`xmemlauncher-latest` release](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/releases/tag/xmemlauncher-latest), verifies its SHA-256 checksum, installs the user Flatpak, records your checkout path in `~/.config/xmemlauncher/launcher.json`, and **never overwrites or alters an existing `run.conf`**, saves, or caches. Launch it as **Xmemlauncher** from your desktop app menu, or run:
 
 ```sh
 flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher
 ```
 
-Prerequisites: `flatpak` and `flatpak-builder` (or `flatpak install --user flathub org.flatpak.Builder`); `./install-launcher.sh` installs the GNOME 51 runtime/SDK from Flathub if needed. Useful flags: `--check`, `--repo <path>`, and `--uninstall`.
+Prerequisites: **`flatpak` only** (no `flatpak-builder` and no GNOME SDK — Flatpak fetches the `org.gnome.Platform//51` runtime from Flathub automatically if needed; falls back to building from source if offline and `flatpak-builder` is present). Useful flags: `--bundle <file>`, `--from-source`, `--check`, `--repo <path>`, and `--uninstall`.
 
 What Xmemlauncher does (delegating to `./run.sh`, `./build.sh`, and `./setup.sh` in your checkout without bundling drivers):
 
