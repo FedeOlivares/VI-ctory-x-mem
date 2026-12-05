@@ -119,13 +119,30 @@ Saves, caches and logs all stay in the `local/` folder inside this one.
 
 ## Desktop launcher (Xmemlauncher)
 
-If you prefer a desktop UI over terminal commands, install **Xmemlauncher** (native GNOME/Libadwaita Flatpak):
+If you prefer a desktop UI over terminal commands, install **Xmemlauncher** (native GNOME / Libadwaita Flatpak, `io.github.tim_van_oudheusden.Xmemlauncher`):
 
 ```sh
 ./install-launcher.sh
 ```
 
-It runs `./run.sh`, `./setup.sh`, and `./build.sh` inside your checkout without bundling drivers or touching an existing `run.conf`, adds a plain-English `run.conf` editor, checks shader and pipeline caches with safe pruning, offers opt-in hardware recommendations, and checks hourly for repository updates. See [launcher/README.md](launcher/README.md) for details.
+Works for both fresh clones and existing checkouts after `git pull`. It builds and installs the user Flatpak, records your checkout path in `~/.config/xmemlauncher/launcher.json`, and **never overwrites or alters an existing `run.conf`**, saves, or caches. Launch it as **Xmemlauncher** from your desktop app menu, or run:
+
+```sh
+flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher
+```
+
+Prerequisites: `flatpak` and `flatpak-builder` (or `flatpak install --user flathub org.flatpak.Builder`); `./install-launcher.sh` installs the GNOME 51 runtime/SDK from Flathub if needed. Useful flags: `--check`, `--repo <path>`, and `--uninstall`.
+
+What Xmemlauncher does (delegating to `./run.sh`, `./build.sh`, and `./setup.sh` in your checkout without bundling drivers):
+
+- **Play, Stop & Live Logs:** start the game (`./run.sh play`, with an optional stale-build fallback), stop it cleanly via `systemctl --user`, detect runs started outside the launcher, and follow live output or `local/run/last.log`.
+- **Prepare & Build:** check every prerequisite (`GAME`, drivers, FSR 4, build freshness, shaders, pipelines) and run `./setup.sh`, `./setup.sh fsr4`, `./build.sh build`, `./run.sh shaders`, and `./run.sh warm` on the host or inside a chosen `distrobox` container (for Bazzite, Silverblue, and SteamOS).
+- **Plain-English Settings Editor:** browse and edit `run.conf` with clear explanations and tradeoffs, preserving all comments, ordering, and custom lines verbatim and writing only when you click **Save to run.conf**.
+- **Shader & Pipeline Cache Manager:** inspect translated shaders and `native-*` pipeline cache folders, and safely prune older unused caches (always protecting the active cache and refusing deletion while the game or warming is running).
+- **Opt-In Hardware Recommendations:** detects your GPU, VRAM, Resizable BAR, CPU (including X3D / 5800X3D), RAM, and display resolution and suggests tailored settings with explicit **Apply Selected** or **Decline & Keep Current** choices (declining is remembered so it never forces changes).
+- **Update Checker:** checks at startup and once every hour (`git ls-remote`, read-only) whether newer commits exist on your tracked branch, with an optional clean fast-forward pull (`git pull --ff-only`).
+
+See [launcher/README.md](launcher/README.md) for full details and Flatpak permissions.
 
 ## Updating
 
@@ -135,13 +152,40 @@ git pull
 ```
 
 If you use FSR, also run `./setup.sh fsr4` once: frame generation needs a
-file it fetches. Your `run.conf`, saves and caches stay as they are, and
-neither the shaders nor the pipelines are made again.
+file it fetches. Your `run.conf`, saves and caches stay as they are. When an
+update changes shader translation or the pipeline cache key (including the
+2026-12-06 update), re-run `./run.sh shaders` and `./run.sh warm` once (or run
+them from Xmemlauncher's **Prepare & Build** page) and optionally prune older
+pipeline cache folders on Xmemlauncher's **Shader & Pipeline Cache** page.
+
+Existing users who want the desktop launcher after `git pull` can run
+`./install-launcher.sh` right from the repository root — it reads your existing
+`run.conf` as-is and sets up **Xmemlauncher** in your app menu.
 
 If you forget the build, `./run.sh` does not start the old game: it stops with
 `the game is built from an older version` and what to run, in the terminal
 and as a desktop notification (KDE, GNOME, Hyprland), so that you also see it
 when you start the game from Steam or a launcher.
+
+What changes with the update of 2026-12-06 without you changing a setting:
+
+- **Xmemlauncher** desktop Flatpak launcher (`./install-launcher.sh`), with
+  plain-English `run.conf` editing, build/warm status, safe pipeline cache
+  pruning, opt-in hardware recommendations, and hourly update checks.
+- **Anti-flicker & visual stability:** quad-masked pixel shaders
+  (`VICTORY_QUAD_MASK`), shader LDS bounds (`VICTORY_LDS_BOUNDS`), HDR export
+  clamping (`VICTORY_HDR_CLAMP`), far-depth occlusion stand-ins
+  (`VICTORY_OCCLUSION_FAR`), ReBAR UAV table snapshots
+  (`VICTORY_SNAPSHOT_UAV_TABLES`), and colour-only neutral texture stand-ins.
+- **Ray tracing improvements:** decoupled Pool 15 BVH writes from texture
+  stalls and universal hardware BVH64 traversal fixes across RDNA 2/3/4
+  (re-run `./run.sh shaders` and `./run.sh warm` once).
+- **Lower VRAM use & smoother streaming:** demand-promoted VRAM pools
+  (`VICTORY_DEMAND_VRAM`), sparse texture-pool compaction
+  (`VICTORY_POOL_MOVE`), zero-copy alias casting (`VICTORY_DIRECT_ALIAS`), and
+  automatic low-RAM staging reclaim (`VICTORY_STAGING_LINGER_MB`).
+- **Audio stutter fix:** off-thread Opus decoding (`VICTORY_APU_THREADS`) and
+  async DSP convolutions (`VICTORY_DSP_ASYNC`).
 
 What changes with the update of 2026-12-03 without you changing a setting:
 
@@ -464,6 +508,10 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_COMING_WAITS=0` | On by default: defers texture staging/uploads when DirectStorage is actively writing into overlapping 64 KiB pages, re-queuing the texture once the write finishes |
 | `VICTORY_TABLED_FIRST_DUE=0` | On by default: preserves a queued tabled texture slot's earliest due frame when rewritten every frame so it does not starve |
 | `VICTORY_PARTLY_CLAMP=0` | On by default: clamps SRV `MostDetailedMip` on partly mapped placed textures to the first fully mapped level until all mip pages arrive |
+| `VICTORY_KEEP_GPU_WRITTEN=0` | On by default: preserves individual GPU-written mip levels across deferred uploads from title memory |
+| `VICTORY_UNIFORM_GUEST_LOADS=1` | Off by default, experimental: uniform descriptor selection for guest loads proven uniform across a dispatch |
+| `VICTORY_CLUSTER_GUEST_LOADS=1` | Off by default, experimental: group up to eight consecutive guest loads proven on a common page |
+| `VICTORY_BAKE_SOURCES_ONLY=1` | Off by default, experimental: prepare only named source textures for decoration bakes when the layout is recognized |
 
 To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=319`
 for the default passes (which include write-free buffer / host-table `FIXED`
