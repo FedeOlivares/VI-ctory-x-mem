@@ -438,6 +438,8 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_BENCH=rt`, `VICTORY_BENCH=nort` | A benchmark run with fixed settings (4K, FSR quality, ray tracing on or off) that closes itself after `VICTORY_BENCH_MINUTES` (5); results in `local/benchmark/`. The `F1` menu's benchmark rows start the same run |
 | `VICTORY_KEYS_FILE=<file>` | Diagnostics build: holds the keys the file names, to drive a running game from a shell |
 | `VICTORY_DSP_CONVOLVE=0` | On by default: disable mono audio DSP convolutions (falls back to short pass-through / silence) to isolate DSP CPU load |
+| `VICTORY_DSP_ASYNC=0` | On by default: convolutions complete on a DSP thread of ours, beside the title's mixing thread, as on the console's coprocessor. 0 runs them on the title's thread when submitted. See docs/AUDIO-STUTTER.md |
+| `VICTORY_APU_THREADS=<n>` | Threads decoding Opus (`xapu`), default a quarter of the cores, 2-4; a stream's commands in order, streams at once. 0 decodes on the title's thread when queued. See docs/AUDIO-STUTTER.md |
 | `VICTORY_DSP_DUMP=1` | Saves each distinct impulse response the game hands the audio DSP (phone and radio voices, reverbs) to `local/dsp/`, for `tools/dsp-ir.py` to work out their layout |
 
 To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=63`
