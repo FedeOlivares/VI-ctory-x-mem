@@ -5,13 +5,15 @@
 #   - NEVER overwrites, edits, or creates `run.conf`.
 #   - Records this repository path in `~/.config/victory-launcher/launcher.json`
 #     while preserving any existing launcher settings (distrobox choice, declined prompts).
-#   - Keeps all build artifacts under gitignored `local/launcher-flatpak-build/`.
+#   - Keeps all build artifacts under `${XDG_CACHE_HOME:-$HOME/.cache}/victory-launcher-flatpak/`
+#     (avoids deep path lengths that trip flatpak-validate-icon).
 #
 # Usage:
-#   ./install-launcher.sh               Build and install the Flatpak + desktop entry
-#   ./install-launcher.sh --check       Verify prerequisites without installing
-#   ./install-launcher.sh --build-only  Build into a local staging directory (no user install)
-#   ./install-launcher.sh --uninstall   Remove the installed user Flatpak
+#   ./install-launcher.sh                   Build and install the Flatpak + desktop entry
+#   ./install-launcher.sh --repo <path>     Record a specific VIctory-xmem checkout path
+#   ./install-launcher.sh --check           Verify prerequisites without installing
+#   ./install-launcher.sh --build-only      Build into a local staging directory (no user install)
+#   ./install-launcher.sh --uninstall       Remove the installed user Flatpak
 set -euo pipefail
 
 readonly APP_ID="io.github.tim_van_oudheusden.VictoryLauncher"
@@ -20,9 +22,11 @@ readonly SDK_REF="org.gnome.Sdk/x86_64/51"
 readonly FLATHUB_REPO="https://dl.flathub.org/repo/flathub.flatpakrepo"
 
 REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+RECORD_REPO="$REPO_ROOT"
 readonly MANIFEST="$REPO_ROOT/launcher/flatpak/${APP_ID}.json"
-readonly BUILD_DIR="$REPO_ROOT/local/launcher-flatpak-build"
-readonly STATE_DIR="$REPO_ROOT/local/launcher-flatpak-state"
+readonly CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/victory-launcher-flatpak"
+readonly BUILD_DIR="$CACHE_ROOT/build"
+readonly STATE_DIR="$CACHE_ROOT/state"
 readonly LAUNCHER_CONFIG_DIR="${HOME}/.config/victory-launcher"
 readonly LAUNCHER_CONFIG_FILE="${LAUNCHER_CONFIG_DIR}/launcher.json"
 
@@ -32,8 +36,16 @@ while (($# > 0)); do
     --check) MODE="check" ;;
     --build-only) MODE="build-only" ;;
     --uninstall) MODE="uninstall" ;;
+    --repo)
+      shift
+      if (($# == 0)); then
+        echo "--repo requires a directory path" >&2
+        exit 2
+      fi
+      RECORD_REPO="$(cd "$1" && pwd)"
+      ;;
     -h|--help)
-      sed -n '2,15s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+      sed -n '2,16s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
       exit 0
       ;;
     *)
@@ -109,7 +121,7 @@ if [[ -f "$REPO_ROOT/run.conf" ]]; then
   echo "Preserving existing run.conf untouched."
 fi
 
-mkdir -p "$REPO_ROOT/local"
+mkdir -p "$CACHE_ROOT"
 
 BUILDER_ARGS=(
   --force-clean
@@ -136,7 +148,7 @@ echo "Building and installing $APP_ID for user…"
 # Record this repository checkout in ~/.config/victory-launcher/launcher.json,
 # merging cleanly so any existing launcher settings stay intact.
 mkdir -p "$LAUNCHER_CONFIG_DIR"
-python3 - "$LAUNCHER_CONFIG_FILE" "$REPO_ROOT" <<'PY'
+python3 - "$LAUNCHER_CONFIG_FILE" "$RECORD_REPO" <<'PY'
 import json
 import os
 import sys
@@ -171,6 +183,6 @@ fi
 
 echo
 echo "VIctory Launcher installed successfully!"
-echo "  Repository recorded: $REPO_ROOT"
+echo "  Repository recorded: $RECORD_REPO"
 echo "  Run from app menu:   VIctory Launcher"
 echo "  Or from terminal:    flatpak run --user $APP_ID"
