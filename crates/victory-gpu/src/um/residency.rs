@@ -25,6 +25,17 @@ const RETIRED: u8 = 2;
 const CROWDED: u8 = 4;
 const TOUCHED: u8 = 8;
 const STRIKES: u8 = 0xf0;
+/// Strikes after which a non-combined page stays in RAM: the CPU took it down
+/// this many times across doubling probations. Without this cap, probation
+/// stopped at 51 s and CPU-touched pages thrashed up and down forever
+/// (upstream `7910104`).
+const SETTLED: u8 = 4;
+
+/// Whether a page's accumulated CPU-touch strikes have reached [`SETTLED`],
+/// keeping it in RAM permanently.
+fn settled_strikes(flags: u8) -> bool {
+    (flags & STRIKES) >> 4 >= SETTLED
+}
 
 const UP: usize = 0;
 const DOWN_COLD: usize = 1;
@@ -1115,6 +1126,10 @@ fn tick(ticks: u64) {
                     strike(paged, index);
                     continue;
                 }
+                if settled_strikes(flags) {
+                    hot[HOT_STRUCK] += 1;
+                    continue;
+                }
                 if quiet != 0 {
                     hot[if flags & RETIRED != 0 { HOT_WATCHED } else { HOT_STRUCK }] += 1;
                     paged.quiet[index].store(quiet - 1, Ordering::Relaxed);
@@ -1736,4 +1751,20 @@ pub(super) fn line() -> Option<String> {
         n[DOWN_WRITTEN],
         n[DOWN_CARD],
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ON_CARD, RETIRED, SETTLED, settled_strikes};
+
+    #[test]
+    fn four_strikes_settle_a_page_in_ram() {
+        for strikes in 0..SETTLED {
+            assert!(!settled_strikes((strikes << 4) | ON_CARD | RETIRED));
+        }
+        for strikes in SETTLED..=15 {
+            assert!(settled_strikes(strikes << 4));
+            assert!(settled_strikes((strikes << 4) | RETIRED));
+        }
+    }
 }

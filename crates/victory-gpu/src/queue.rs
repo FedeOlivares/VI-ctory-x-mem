@@ -350,6 +350,9 @@ pub(crate) enum Written {
     /// Into the layer's own memory: atomically add the qword at this address
     /// of a mapped host query read-back buffer kept until the list resets.
     Add(usize),
+    /// Copies title memory from this source address after the list has run
+    /// (used for BVH compacted-size slot copies that fell back off GPU copy).
+    CopyOf(usize),
 }
 
 impl Written {
@@ -370,6 +373,15 @@ impl Written {
                 unsafe { &*at.cast::<AtomicU64>() }.fetch_add(n, Ordering::AcqRel);
                 return;
             }
+            Written::CopyOf(from) => {
+                // Title memory to title memory, after the GPU list that wrote
+                // the BVH compacted-size slot has landed.
+                #[cfg(windows)]
+                crate::host::copy_mapped(at, from as *const u8, bytes, true);
+                #[cfg(not(windows))]
+                let _ = (at, from, bytes);
+                return;
+            }
             _ => {}
         }
         let value = match self {
@@ -386,7 +398,7 @@ impl Written {
             }
             Written::SystemTimestamp => system_timestamp(),
             Written::Answer(from) => crate::query::landed(from),
-            Written::Own(_) | Written::Add(_) => return,
+            Written::Own(_) | Written::Add(_) | Written::CopyOf(_) => return,
         };
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::timeline::told("written when its list had run", at as usize, value);

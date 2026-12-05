@@ -677,6 +677,11 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Whether a BVH builder dispatch ran on this list with no intervening
+    /// compute UAV/global barrier yet: the next compute dispatch emits a global
+    /// UAV barrier so back-to-back builder stages (or a consumer after them)
+    /// cannot overlap on header/node-count writes.
+    builder_dirty: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -2402,6 +2407,7 @@ impl State {
                     // SAFETY: an open list; global UAV barrier flushes BVH builder writes
                     // before hardware image_bvh64_intersect_ray reads raw title addresses.
                     unsafe { l.ResourceBarrier(&[barrier]) };
+                    self.builder_dirty = false;
                 }
                 match ready {
                     Some(ready) => Some(ready),
@@ -2648,6 +2654,7 @@ impl State {
     }
 
     fn root_writes(&self, list: &HostList, t: &crate::pipeline::Translated, compute: bool) {
+        let builder = crate::pipeline::is_builder(self.pipeline as This);
         for u in t
             .used
             .iter()
@@ -2659,9 +2666,16 @@ impl State {
             };
             crate::um::cpu_pointer(address, 1, "writable root address");
             if let Some(shadow) = crate::shadow::find(address, 1) {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(address, shadow.left(address), self.pipeline);
-                shadow.gpu_writes(list, address, shadow.left(address));
+                if builder && shadow.in_place() && shadow.is_window() {
+                    let len = bvh_write_len(address, &shadow);
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::wide_write(address, len, self.pipeline);
+                    list.defer_bvh_write(&shadow, address as usize, len as usize);
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::wide_write(address, shadow.left(address), self.pipeline);
+                    shadow.gpu_writes(list, address, shadow.left(address));
+                }
             }
         }
     }
@@ -3250,7 +3264,18 @@ impl State {
             }
             Some(s)
         };
+        let builder = crate::pipeline::is_builder(self.pipeline as This);
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
+            if builder && s.in_place() && s.is_window() {
+                let len = bvh_write_len(a, s);
+                list.defer_bvh_read(s, a as usize, len as usize);
+                if writes {
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::wide_write(a, len, self.pipeline);
+                    list.defer_bvh_write(s, a as usize, len as usize);
+                }
+                return;
+            }
             let len = s.left(a);
             s.refresh(list, a, len);
             if writes {
@@ -3375,7 +3400,15 @@ impl State {
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
         if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, s.left(*a));
+            if crate::pipeline::is_builder(self.pipeline as This)
+                && s.in_place()
+                && s.is_window()
+            {
+                let len = bvh_write_len(*a, s);
+                list.defer_bvh_read(s, *a as usize, len as usize);
+            } else {
+                s.refresh(list, *a, s.left(*a));
+            }
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
@@ -4900,7 +4933,11 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
+        self.flush_builder_barrier(list);
         unsafe { list.list.Dispatch(x, y, z) };
+        if crate::pipeline::is_builder(self.pipeline as This) {
+            self.builder_dirty = true;
+        }
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
@@ -6003,15 +6040,35 @@ impl State {
         }
     }
 
+    /// Emits a global UAV barrier if a prior BVH builder dispatch ran on this
+    /// list with no intervening compute barrier/sync.
+    fn flush_builder_barrier(&mut self, list: &HostList) {
+        if self.builder_dirty {
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            };
+            // SAFETY: an open list; global UAV barrier separates back-to-back
+            // BVH builder stages (or a consumer dispatch after them) when no
+            // title barrier or pipeline sync ran between them.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            self.builder_dirty = false;
+        }
+    }
+
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
         self.window = None;
+        self.builder_dirty = false;
         if self.batch.take().is_some() {
             crate::indirect::batch::count(crate::indirect::batch::BY_COPY);
         }
     }
 
     pub(crate) fn synced(&mut self, stages: u8) {
+        if stages & crate::waits::COMPUTE != 0 {
+            self.builder_dirty = false;
+        }
         if self.batch.as_ref().is_some_and(|b| b.wrote & stages != 0) {
             self.batch = None;
             crate::indirect::batch::count(crate::indirect::batch::BY_SYNC);
@@ -6026,6 +6083,9 @@ impl State {
     /// ([`crate::indirect::batch::final_only`]).
     pub(crate) fn group_synced(&mut self, stages: u8, finals: bool) {
         use crate::indirect::batch;
+        if stages & crate::waits::COMPUTE != 0 {
+            self.builder_dirty = false;
+        }
         if self.batch.as_ref().is_some_and(|b| b.wrote & stages != 0) {
             let ends = finals || !batch::final_only();
             if ends {
@@ -6090,10 +6150,9 @@ impl State {
         (signature, bounded, at): (&ID3D12CommandSignature, &ID3D12Resource, u64),
         counter: Option<(&ID3D12Resource, u64)>,
     ) {
-        #[cfg(feature = "diagnostics")]
         const DISPATCH: u32 = 2;
         #[cfg(not(feature = "diagnostics"))]
-        let _ = (p, kind, stride, arguments, count);
+        let _ = (p, stride, arguments, count);
         #[cfg(feature = "diagnostics")]
         self.follow(list, kind == DISPATCH, "before");
         #[cfg(feature = "diagnostics")]
@@ -6123,6 +6182,9 @@ impl State {
         );
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
+        if kind == DISPATCH {
+            self.flush_builder_barrier(list);
+        }
         unsafe {
             list.list.ExecuteIndirect(
                 signature,
@@ -6133,6 +6195,9 @@ impl State {
                 counter.map_or(0, |c| c.1),
             )
         };
+        if kind == DISPATCH && crate::pipeline::is_builder(self.pipeline as This) {
+            self.builder_dirty = true;
+        }
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
@@ -6279,6 +6344,30 @@ impl State {
         // Alone: no batch at all. Else a batch that a shader writing buffers
         // was recorded after is not used: a new one is opened here, after it.
         if ordered {
+            self.window = None;
+        }
+        // Under `VICTORY_BATCH_FINAL=1`, a kept clamp batch can span a culling
+        // or sun-shadow pass that updates an in-place RT trace/shadow indirect
+        // argument buffer without naming arguments final. Flush a dirty batch
+        // right before RT trace/shadow dispatches so the clamp reads the fresh
+        // triple-buffered argument record (ReVIctory PR #132 insight).
+        let is_rt_dispatch = kind == DISPATCH
+            && p.stages.first().is_some_and(|s| {
+                let t = s.translated();
+                t.host
+                    .root_srvs
+                    .contains(&victory_shader::emit::SLOT_MEMORY)
+                    || t.host.user_data.iter().any(|u| {
+                        u.root == RootType::Other(victory_shader::emit::USER_MEMORY_CARD)
+                    })
+                    || RT_TRACE_SHADERS.contains(&s.shader.hash.as_str())
+            });
+        if rt_indirect_needs_fresh_batch(
+            in_place,
+            is_rt_dispatch,
+            self.batch.as_ref().is_some_and(|b| b.wrote != 0),
+        ) {
+            self.batch = None;
             self.window = None;
         }
         // One record without a count: clamped in a batch (`batches`).
@@ -7149,6 +7238,71 @@ fn plan_bindless_slot(
     }
     BindlessSlotAction::CheckCpuUpload {
         allow_ahead: late && !tabled && fresh,
+    }
+}
+
+/// Ray-traced shadow and trace compute shader hash prefixes whose in-place
+/// indirect argument records can be written by an earlier culling/sun-shadow
+/// pass while a `VICTORY_BATCH_FINAL=1` batch stays open (ReVIctory PR #132).
+const RT_TRACE_SHADERS: [&str; 5] = [
+    "0873f80dd84a3c5c",
+    "e8c962358d862e3f",
+    "afeea48bbb9913ad",
+    "a1b20bc47e3c9597",
+    "17829ac71aab4e8d",
+];
+
+fn rt_indirect_needs_fresh_batch(in_place: bool, is_rt_dispatch: bool, batch_wrote: bool) -> bool {
+    in_place && is_rt_dispatch && batch_wrote
+}
+
+fn bvh_write_len_from(packed: Option<u64>, structure: Option<u64>, window_left: u64) -> u64 {
+    // A packed ("dehydrated") BLAS unpacks in place into exactly (nodes + 1) * 64
+    // bytes: using its exact header length avoids collapsing replicas or marking
+    // WRITTEN on up to 4 MiB of neighboring streamed textures in Pool 15, while
+    // also covering structures that cross a 4 MiB loose-window boundary.
+    if let Some(len) = packed {
+        return len;
+    }
+    // Dynamic BLAS/TLAS builds or loose scratch have no immutable packed header:
+    // keep the conservative window remainder (or the existing structure length
+    // if larger, so cross-boundary replicas are still collapsed).
+    structure.map_or(window_left, |len| len.max(window_left))
+}
+
+fn bvh_write_len(address: u64, shadow: &crate::shadow::Shadow) -> u64 {
+    bvh_write_len_from(
+        crate::memory::packed_bytes(address),
+        crate::memory::structure_bytes(address),
+        shadow.left(address),
+    )
+}
+
+#[cfg(test)]
+mod rt_tests {
+    use super::{bvh_write_len_from, rt_indirect_needs_fresh_batch};
+
+    #[test]
+    fn bvh_write_len_prefers_exact_packed_size_and_covers_cross_boundary_structures() {
+        // Small packed BLAS (64 KiB) inside a 4 MiB loose window: exact 64 KiB,
+        // NOT the 3.5 MiB tail of neighboring textures.
+        assert_eq!(bvh_write_len_from(Some(64 << 10), Some(64 << 10), 3584 << 10), 64 << 10);
+        // Packed BLAS crossing the 4 MiB loose-window boundary: covers full BLAS.
+        assert_eq!(bvh_write_len_from(Some(512 << 10), Some(512 << 10), 128 << 10), 512 << 10);
+        // Unpacked dynamic BLAS/TLAS smaller than window tail: keeps conservative tail.
+        assert_eq!(bvh_write_len_from(None, Some(256 << 10), 2048 << 10), 2048 << 10);
+        // Unpacked dynamic BLAS/TLAS crossing window boundary: expands to cover full structure.
+        assert_eq!(bvh_write_len_from(None, Some(1024 << 10), 128 << 10), 1024 << 10);
+        // Fresh uninitialized dynamic build/scratch: keeps conservative tail.
+        assert_eq!(bvh_write_len_from(None, None, 1536 << 10), 1536 << 10);
+    }
+
+    #[test]
+    fn rt_indirect_batch_flush_only_fires_when_in_place_rt_dispatch_follows_write() {
+        assert!(rt_indirect_needs_fresh_batch(true, true, true));
+        assert!(!rt_indirect_needs_fresh_batch(true, true, false));
+        assert!(!rt_indirect_needs_fresh_batch(true, false, true));
+        assert!(!rt_indirect_needs_fresh_batch(false, true, true));
     }
 }
 

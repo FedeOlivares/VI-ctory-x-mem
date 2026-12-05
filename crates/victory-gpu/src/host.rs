@@ -2732,6 +2732,10 @@ struct Deferred {
         std::hash::BuildHasherDefault<AddressHash>,
     >,
     placed_writes: Vec<(usize, usize)>,
+    /// Loose in-place BVH builder writes: passed to `um::residency::card_writes`
+    /// before submit for replica coherence without entering `PLACED_WRITES` or
+    /// heating innocent neighbor pages via `Reader::PlacedWrite`.
+    bvh_writes: Vec<(usize, usize)>,
     page_writes: write_pages::Recording,
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
@@ -2948,6 +2952,20 @@ fn placed_sent(number: u64, runs: &[&HostList]) -> Vec<(usize, usize)> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push_back(std::sync::Arc::new(flight));
+    ranges
+}
+
+fn bvh_writes_of(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for list in runs {
+        let deferred = list.deferred();
+        if !deferred.bvh_writes.is_empty() {
+            ranges.extend_from_slice(&deferred.bvh_writes);
+        }
+    }
+    if !ranges.is_empty() {
+        join_ranges(&mut ranges, []);
+    }
     ranges
 }
 
@@ -4773,9 +4791,13 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         let mut texture_back_ranges = placed_sent(this_submission, runs);
+        let bvh_card_ranges = bvh_writes_of(runs);
         // Before the lists go: pages they write on the card must have no
         // copy there that the write would land in.
         crate::um::residency::card_writes(&texture_back_ranges);
+        if !bvh_card_ranges.is_empty() {
+            crate::um::residency::card_writes(&bvh_card_ranges);
+        }
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
@@ -6199,6 +6221,50 @@ impl HostList {
             crate::um::lazy::want(address, len, crate::um::lazy::Who::CardWrite);
             crate::um::heat_from(address, len, crate::um::Reader::PlacedWrite);
             deferred.placed_writes.push((address, address + len));
+        }
+    }
+
+    /// Keeps a loose in-place window alive for a BVH builder read and reveals
+    /// its lazy pages without heating up to 4 MiB of innocent Pool 15
+    /// neighbors via `Reader::Buffer`.
+    pub(crate) fn defer_bvh_read(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        if len == 0 {
+            return;
+        }
+        let mut deferred = self.deferred();
+        deferred.hold_placed(shadow.clone());
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if deferred.refreshed.insert(key) {
+            crate::um::lazy::want(address, len, crate::um::lazy::Who::Buffer);
+        }
+    }
+
+    /// Records a BVH builder write to a loose in-place window outside title
+    /// buffer objects: keeps the placed buffer alive, reveals its lazy pages,
+    /// and notifies `um::residency::card_writes` before submit — without
+    /// heating innocent neighbor pages via `Reader::PlacedWrite` (live BVHs
+    /// are heated at exact length by `memory::warm`) and without entering
+    /// `PLACED_WRITES` (the builder never writes textures or descriptor heaps).
+    pub(crate) fn defer_bvh_write(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        if len == 0 {
+            return;
+        }
+        let mut deferred = self.deferred();
+        deferred.hold_placed(shadow.clone());
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if deferred.gpu_written.insert(key) {
+            crate::um::lazy::want(address, len, crate::um::lazy::Who::CardWrite);
+            deferred.bvh_writes.push((address, address + len));
         }
     }
 

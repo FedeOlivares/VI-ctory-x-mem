@@ -755,7 +755,7 @@ impl Memory {
     /// Whether the packed structure at `address` is still in title memory.
     fn there(&self, address: u64) -> bool {
         let mut header = [0u8; 8];
-        crate::texture::committed(address as *const u8, 8) && {
+        crate::texture::gpu_mapped(address as *const u8, 8) && {
             crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
             self.packed
                 .get(&address)
@@ -764,15 +764,7 @@ impl Memory {
     }
 
     fn structure_len(&self, address: u64) -> Option<u64> {
-        if address & 0xFF != 0 || !crate::um::covers(address, 8) {
-            return None;
-        }
-        let mut header = [0u8; 8];
-        crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
-        let header = u64::from_le_bytes(header);
-        let (version, nodes) = (header as u32, header >> 32);
-        let len = (nodes + 1) * 64;
-        (version & 0xFFFF == 6 && nodes > 0 && len <= PACKED).then_some(len)
+        structure_bytes(address)
     }
 
     fn walks(&mut self, address: u64, built: bool) {
@@ -968,18 +960,25 @@ impl Memory {
     /// the write watch here: the submission's asking stands.)
     fn land(&mut self, address: u64) {
         let page = address / PAGE;
-        if !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize) {
+        // A page that is whole on the card is there by our own table: the
+        // kernel does not count it in the working set, and a byte of each of
+        // its 16 pages was read over the bus (56 us a call; upstream 76eddb8).
+        // That table knows whether the page is there, not what is in it: the
+        // header is read below, each time.
+        if !crate::texture::gpu_mapped((page * PAGE) as *const u8, PAGE as usize) {
             return;
         }
         let Some((len, header)) = self.packed_at(address) else {
             // Anything else: what came since its page was first taken.
-            for page in page..=(address + VIEW - 1) / PAGE {
-                if self
-                    .pages
-                    .get(&page)
-                    .is_some_and(|h| h.born + YOUNG >= self.frame)
-                {
-                    self.take(page, 0, PAGE as usize, false);
+            if !self.pages.is_empty() {
+                for page in page..=(address + VIEW - 1) / PAGE {
+                    if self
+                        .pages
+                        .get(&page)
+                        .is_some_and(|h| h.born + YOUNG >= self.frame)
+                    {
+                        self.take(page, 0, PAGE as usize, false);
+                    }
                 }
             }
             return;
@@ -1017,12 +1016,21 @@ impl Memory {
                     held.theirs |= new;
                 }
             }
+            if in_place() {
+                // Ensure every page of a late-arriving packed structure (even
+                // across a 4 MiB loose-window boundary) is revealed and has no
+                // VRAM replica before the rehydration dispatch executes.
+                crate::um::lazy::want(address as usize, len as usize, crate::um::lazy::Who::CardWrite);
+                crate::um::residency::card_writes(&[(address as usize, (address + len) as usize)]);
+            }
             self.stats.packed_bytes += len;
         }
-        for page in page..=last {
-            let from = address.max(page * PAGE) - page * PAGE;
-            let to = (address + len).min((page + 1) * PAGE) - page * PAGE;
-            self.take(page, from as usize, to as usize, true);
+        if !self.pages.is_empty() {
+            for page in page..=last {
+                let from = address.max(page * PAGE) - page * PAGE;
+                let to = (address + len).min((page + 1) * PAGE) - page * PAGE;
+                self.take(page, from as usize, to as usize, true);
+            }
         }
         self.stats.packed += 1;
     }
@@ -1323,7 +1331,9 @@ impl Memory {
 
     /// The structures named in a list's upload memory around `address`
     /// (instances of a top-level build: a structure's address is their last
-    /// 8 bytes): the first page of each.
+    /// 8 bytes): the first page of each, plus any trailing 4 MiB cells when
+    /// running in place so hardware `image_bvh64_intersect_ray` never reads
+    /// a hidden zero-mapped tail page.
     fn named_in_upload(&mut self, address: u64) {
         let Some((from, len)) = crate::upload::block(address as usize) else {
             return;
@@ -1331,6 +1341,7 @@ impl Memory {
         // SAFETY: the block is handed out and stays mapped; the title wrote
         // it before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
+        let placed = in_place();
         for &word in words {
             if word & 0xFF != 0 || !(1 << 32..1 << 37).contains(&word) {
                 continue;
@@ -1344,6 +1355,13 @@ impl Memory {
             self.named[at] |= bit;
             if self.map(page) {
                 self.bring(page, page + 1);
+                if placed && let Some(bytes) = self.structure_len(word) {
+                    let last_cell = (word + bytes - 1) / PAGE / CELL;
+                    let first_cell = page / CELL;
+                    for cell in first_cell + 1..=last_cell {
+                        self.map(cell * CELL);
+                    }
+                }
             }
         }
     }
@@ -1528,6 +1546,121 @@ fn fill(entry: *mut u32, n: usize, offset: u64) {
     }
 }
 
+/// Exact byte length of a packed ("dehydrated") BVH structure at `address`,
+/// if title memory holds a valid packed header there.
+pub(crate) fn packed_bytes(address: u64) -> Option<u64> {
+    if address & 0xFF != 0 || !crate::um::covers(address, 8) {
+        return None;
+    }
+    let mut header = [0u8; 8];
+    crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
+    packed_len(u64::from_le_bytes(header))
+}
+
+/// Byte length of any version-6 BVH structure (packed or unpacked) at
+/// `address`, if title memory holds a valid header there.
+pub(crate) fn structure_bytes(address: u64) -> Option<u64> {
+    if address & 0xFF != 0 || !crate::um::covers(address, 8) {
+        return None;
+    }
+    let mut header = [0u8; 8];
+    crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
+    structure_len_from_header(u64::from_le_bytes(header))
+}
+
+fn structure_len_from_header(header: u64) -> Option<u64> {
+    let (version, nodes) = (header as u32, header >> 32);
+    let len = (nodes + 1) * 64;
+    (version & 0xFFFF == 6 && nodes > 0 && len <= PACKED).then_some(len)
+}
+
+/// Parses one 48-byte D3D12/Xbox triangle geometry record read by the BVH
+/// builder's leaf-unpacking stage (`threads == [1024, 1, 1]`). Returns
+/// `(ib, ib_len, vb, vb_len)`, or `None` once past the table's end.
+fn parse_geometry_record(bytes: &[u8; 48]) -> Option<(u64, u64, u64, u64)> {
+    const BIGGEST: u64 = 64 << 20;
+    let title = |a: u64| (1 << 32..1 << 40).contains(&a);
+    let d = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let q = |at: usize| u64::from(d(at)) | u64::from(d(at + 4)) << 32;
+    let (index_format, indices, vertices) = (d(8), u64::from(d(16)), u64::from(d(20)));
+    let (ib, vb, stride) = (q(24), q(32), q(40));
+    // Console records use format 0x35 for packed 16-bit indices and 42
+    // (R32_UINT) for 32-bit indices; any non-zero ib without 42 uses 16-bit.
+    let index_size = match (index_format, ib) {
+        (_, 0) => 0,
+        (42, _) => 4,
+        _ => 2,
+    };
+    if !title(vb)
+        || !(4..=256).contains(&stride)
+        || vertices == 0
+        || vertices >= 1 << 24
+        || indices >= 1 << 26
+        || (index_size > 0 && (!title(ib) || indices == 0))
+    {
+        return None;
+    }
+    let ib_len = (indices * index_size).min(BIGGEST);
+    let vb_len = (vertices * stride).min(BIGGEST);
+    Some((
+        if index_size > 0 { ib } else { 0 },
+        if index_size > 0 { ib_len } else { 0 },
+        vb,
+        vb_len,
+    ))
+}
+
+/// The geometry records at `table` in title memory for the builder's
+/// leaf-unpacking stage (from Whiplash-AMD / ReVIctory `e0090568`).
+fn geometry_records(table: u64) -> Vec<(u64, u64, u64, u64)> {
+    const RECORD: usize = 48;
+    const MOST: usize = 1024;
+    let mut out = Vec::new();
+    let mut bytes = [0u8; RECORD];
+    for i in 0..MOST {
+        let at = table + (i * RECORD) as u64;
+        if !crate::host::read_into(at as *const u8, &mut bytes) {
+            break;
+        }
+        let Some(rec) = parse_geometry_record(&bytes) else {
+            break;
+        };
+        out.push(rec);
+    }
+    out
+}
+
+/// 8-byte aligned slots the builder was asked to store compacted BVH sizes
+/// into (mode 1), for [`is_size_slot`].
+static SIZE_SLOTS: std::sync::RwLock<Option<std::collections::HashSet<u64>>> =
+    std::sync::RwLock::new(None);
+
+fn note_size_slot(slot: u64) {
+    let mut set = SIZE_SLOTS.write().unwrap_or_else(|e| e.into_inner());
+    let set = set.get_or_insert_with(Default::default);
+    if set.len() > 1 << 16 {
+        set.clear();
+    }
+    set.insert(slot & !7);
+}
+
+/// Whether `[at, at + len)` contains a compacted-size slot written by the BVH
+/// builder (`asks_size` mode 1). Used by `list::buffer_copy` when falling back
+/// off GPU `place_copy` so the CPU copy runs after the list lands rather than
+/// reading the previous structure's stale size pre-submission.
+pub(crate) fn is_size_slot(at: u64, len: u64) -> bool {
+    if len == 0 || len > 4096 {
+        return false;
+    }
+    let set = SIZE_SLOTS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(set) = set.as_ref() else {
+        return false;
+    };
+    (at & !7..at.saturating_add(len))
+        .step_by(8)
+        .any(|a| set.contains(&a))
+}
+
 /// The bytes of a packed structure whose first two dwords these are: the
 /// version (6) with the marks of a bottom level and of one that is packed,
 /// and its size unpacked in 64-byte nodes.
@@ -1645,6 +1778,37 @@ pub(crate) fn ready(
     let builds = use_ != Use::Reads;
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
+    }
+    if builds
+        && asks_size(written, constants, threads)
+        && let [_, _, 1, ..] = *constants
+        && let Some(&slot) = written.first()
+    {
+        note_size_slot(slot);
+    }
+    // The builder's leaf-unpacking stage (`1024x1x1`, constants `[0,0,0,_,_,_,_,1,..]`)
+    // reads vertex/index buffers indirectly via 48-byte geometry records: make
+    // their pages ready in the directory beforehand so streamed triangles never
+    // unpack from zeros to `(0, 0, 0)` (Whiplash-AMD / ReVIctory `e0090568`).
+    // Uses distinct key prefix `7 << 26` so it never collides with `m.walks` (`3 << 26`).
+    if builds
+        && threads == Some([1024, 1, 1])
+        && let [0, 0, 0, _, _, _, _, 1, ..] = *constants
+    {
+        for &table in addresses {
+            if !(1 << 32..1 << 40).contains(&table)
+                || table & 7 != 0
+                || !list.first_use(usize::MAX - (7 << 26) - (table / PAGE) as usize)
+            {
+                continue;
+            }
+            for (ib, ib_len, vb, vb_len) in geometry_records(table) {
+                if ib_len > 0 {
+                    m.ready(ib, ib_len);
+                }
+                m.ready(vb, vb_len);
+            }
+        }
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
@@ -2157,5 +2321,70 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn structure_header_accepts_unpacked_and_packed_version_6() {
+        let header = |version: u32, nodes: u32| u64::from(version) | u64::from(nodes) << 32;
+        assert_eq!(
+            structure_len_from_header(header(0x0000_0006, 127)),
+            Some(128 * 64)
+        );
+        assert_eq!(
+            structure_len_from_header(header(0x8102_0006, 255)),
+            Some(256 * 64)
+        );
+        assert_eq!(structure_len_from_header(header(0x0000_0005, 10)), None);
+        assert_eq!(structure_len_from_header(header(0x0000_0006, 0)), None);
+    }
+
+    #[test]
+    fn geometry_record_parser_validates_bounds_and_index_formats() {
+        let make = |idx_fmt: u32, indices: u32, vertices: u32, ib: u64, vb: u64, stride: u64| {
+            let mut b = [0u8; 48];
+            b[8..12].copy_from_slice(&idx_fmt.to_le_bytes());
+            b[16..20].copy_from_slice(&indices.to_le_bytes());
+            b[20..24].copy_from_slice(&vertices.to_le_bytes());
+            b[24..32].copy_from_slice(&ib.to_le_bytes());
+            b[32..40].copy_from_slice(&vb.to_le_bytes());
+            b[40..48].copy_from_slice(&stride.to_le_bytes());
+            b
+        };
+        let ib = 0x10_0000_0000u64;
+        let vb = 0x11_0000_0000u64;
+        // 16-bit console index format (0x35)
+        assert_eq!(
+            parse_geometry_record(&make(0x35, 300, 120, ib, vb, 16)),
+            Some((ib, 600, vb, 1920))
+        );
+        // 32-bit R32_UINT index format (42)
+        assert_eq!(
+            parse_geometry_record(&make(42, 300, 120, ib, vb, 16)),
+            Some((ib, 1200, vb, 1920))
+        );
+        // Non-indexed mesh
+        assert_eq!(
+            parse_geometry_record(&make(0, 0, 120, 0, vb, 12)),
+            Some((0, 0, vb, 1440))
+        );
+        // Zeroed sentinel ends table
+        assert_eq!(parse_geometry_record(&[0u8; 48]), None);
+        // Out-of-range stride or vertex address stops scan
+        assert_eq!(parse_geometry_record(&make(0x35, 30, 10, ib, vb, 2)), None);
+        assert_eq!(
+            parse_geometry_record(&make(0x35, 30, 10, ib, 0x1000, 16)),
+            None
+        );
+    }
+
+    #[test]
+    fn size_slot_tracking_matches_aligned_qwords() {
+        let base = 0x18_0000_1230u64;
+        note_size_slot(base + 4);
+        assert!(is_size_slot(base, 8));
+        assert!(is_size_slot(base - 8, 16));
+        assert!(!is_size_slot(base + 8, 8));
+        assert!(!is_size_slot(base, 0));
+        assert!(!is_size_slot(base, 8192));
     }
 }

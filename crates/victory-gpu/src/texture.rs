@@ -2517,8 +2517,11 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
 
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
-/// For consumers asking if GPU backing exists, not for validation of a CPU load.
-/// A physical VRAM alias can be absent from the CPU working set while resident.
+/// It says whether the backing exists, not that a CPU load of it will
+/// succeed: a physical VRAM alias can be absent from the CPU working set
+/// while resident, and its bits in the table go just after its mapping does.
+/// `Memory::land` asks it before it reads a header all the same: a read of a
+/// page gone by then gives zeros, which is no structure (see there).
 pub(crate) fn gpu_mapped(at: *const u8, len: usize) -> bool {
     (crate::um::resident(at as usize, len)) || committed(at, len)
 }

@@ -1085,6 +1085,11 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Whether this is an unsized loose 4 MiB window outside any title buffer.
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
     pub(crate) fn source(&self) -> u64 {
         use windows::core::Interface;
         if self.place.is_some() {

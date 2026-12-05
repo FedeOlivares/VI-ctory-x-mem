@@ -1122,6 +1122,11 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     }
     if list.place_copy(to as usize, from as usize, len) {
         with_state(this, |_, state| state.copied());
+    } else if crate::memory::is_size_slot(from as u64, len as u64) {
+        // Out of a BVH compacted-size slot without a GPU-side placed copy:
+        // defer until after the list runs so it reads the builder's new answer
+        // instead of the stale previous structure's size.
+        list.defer_write(to, crate::queue::Written::CopyOf(from as usize), len);
     } else {
         list.defer_copy(to, from, len);
     }
