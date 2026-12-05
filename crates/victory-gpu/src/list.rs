@@ -216,7 +216,7 @@ fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
 pub(crate) struct Detached {
     host: crate::host::HostList,
     _uploads: Vec<Upload>,
-    _state: crate::draw::State,
+    _state: Option<crate::draw::State>,
 }
 
 #[cfg(windows)]
@@ -229,7 +229,9 @@ impl Detached {
     /// has completed, without waiting for the lag its host list is reset
     /// after (`crate::host::BURY_LAG`): the slots ran out at ~10k draws a frame.
     pub(crate) fn release_tables(&mut self) {
-        self._state.tables_done();
+        if let Some(state) = &mut self._state {
+            state.tables_done();
+        }
     }
 }
 
@@ -259,6 +261,21 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// profile cpu-1), and the most upload memory they may keep between them.
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+
+/// Cleared draw states of recycled lists, keeping their internal vector and
+/// hash-map capacities so detached lists do not re-grow them every recording.
+#[cfg(windows)]
+static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn spare_state() -> crate::draw::State {
+    SPARE_STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_default()
+}
 
 #[cfg(windows)]
 pub(crate) static TRIMMED_LISTS: std::sync::atomic::AtomicU64 =
@@ -322,7 +339,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     ) in lists.into_iter().enumerate()
     {
         // The descriptor slots and the upload memory its commands named.
-        drop(_state);
+        if let Some(mut state) = _state {
+            state.reset(std::ptr::null());
+            let mut spares = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            if spares.len() < IDLE_MOST.0 {
+                spares.push(state);
+            }
+        }
         drop(_uploads);
         if !ran.contains(&i)
             || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0
@@ -484,7 +507,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let state = std::mem::replace(
+            &mut *list.state.lock().unwrap_or_else(|e| e.into_inner()),
+            spare_state(),
+        );
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -494,7 +520,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     Detached {
                         host: part.host,
                         _uploads: Vec::new(),
-                        _state: Default::default(),
+                        _state: None,
                     },
                 )
             })
@@ -504,7 +530,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             Detached {
                 host,
                 _uploads: uploads,
-                _state: state,
+                _state: Some(state),
             },
         ));
         let mut last = None;
@@ -550,8 +576,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             };
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+            let state = std::mem::replace(
+                &mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()),
+                spare_state(),
+            );
             (host, uploads, state)
         };
         order.push(taken.len());
@@ -560,7 +588,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             Detached {
                 host,
                 _uploads: uploads,
-                _state: state,
+                _state: Some(state),
             },
         ));
     }
@@ -682,7 +710,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         borrow_recording: false,
         #[cfg(windows)]
         state: {
-            let mut state = crate::draw::State::default();
+            let mut state = spare_state();
             state.set_pipeline(pipeline);
             std::sync::Mutex::new(state)
         },
@@ -1753,49 +1781,89 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _ = this;
 }
 
-/// Pipeline syncs: waits for earlier work and cache flushes, at the top or
-/// bottom of the pipe `(flags, control, address, size)`. The host orders
-/// nothing between dispatches by itself: what shaders wrote is waited for
-/// here as at the title's barriers (the ray-tracing structure builder has
-/// no other wait between its stages).
-/// (Arguments may be what earlier shaders wrote from here on:
-/// `State::synced`.)
-extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+/// Pipeline syncs: cache write-back/invalidate (slot 129, vt+0x418 on newer
+/// lists) and wait for earlier work (slot 130, vt+0x420).
+///
+/// The cache action records nothing when the console BVH builder is off (host
+/// barriers already make shader memory visible); when the builder runs we keep
+/// the UAV barrier because its stages have no other barrier between them.
+extern "system" fn sync_cache(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    #[cfg(windows)]
+    if crate::pipeline::builder_runs() {
+        sync_uav(this, flags, control, address, size);
+    }
+    let _ = (this, flags, control, address, size);
+}
+
+/// Wait for earlier work (slot 130, vt+0x420): an enhanced global barrier
+/// `ALL -> ALL / COMMON -> COMMON` when the list exposes `CommandList7`,
+/// falling back to a global UAV barrier otherwise.
+extern "system" fn sync_wait(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
     {
         with_state(this, |_, state| state.synced(crate::waits::SHADERS));
         if let Some(list) = host_list(this) {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+            use windows::Win32::Graphics::Direct3D12::*;
             #[cfg(feature = "diagnostics")]
-            crate::waits::count(crate::waits::Count::Syncs);
-            #[cfg(feature = "diagnostics")]
-            {
-                // The shapes of the title's calls, each once.
-                static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> =
-                    std::sync::Mutex::new(Vec::new());
-                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                let shape = (flags, control, address == 0);
-                if seen.len() < 64 && !seen.contains(&shape) {
-                    seen.push(shape);
-                    tracing::info!(
-                        flags = format_args!("{flags:#x}"),
-                        control = format_args!("{control:#x}"),
-                        address = format_args!("{address:#x}"),
-                        size = format_args!("{size:#x}"),
-                        "a pipeline sync"
-                    );
-                }
-                crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+            note_sync(flags, control, address, size);
+            if let Some(precise) = list.list.precise() {
+                let barrier = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                    SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                    AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                    AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                };
+                // SAFETY: an open list.
+                unsafe { crate::waits::record(precise, &barrier) };
+            } else {
+                // SAFETY: the same layout; no resource named.
+                let barrier =
+                    unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                // SAFETY: an open list.
+                unsafe { list.list.barriers(&[barrier]) };
             }
-            // SAFETY: the same layout; no resource named.
-            let barrier =
-                unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.barriers(&[barrier]) };
             list.waited_mem(crate::waits::SHADERS);
         }
     }
     let _ = (this, flags, control, address, size);
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn note_sync(flags: u32, control: u32, address: u64, size: u64) {
+    crate::waits::count(crate::waits::Count::Syncs);
+    // The shapes of the title's calls, each once.
+    static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let shape = (flags, control, address == 0);
+    if seen.len() < 64 && !seen.contains(&shape) {
+        seen.push(shape);
+        tracing::info!(
+            flags = format_args!("{flags:#x}"),
+            control = format_args!("{control:#x}"),
+            address = format_args!("{address:#x}"),
+            size = format_args!("{size:#x}"),
+            "a pipeline sync"
+        );
+    }
+    crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+}
+
+#[cfg(windows)]
+fn sync_uav(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    with_state(this, |_, state| state.synced(crate::waits::SHADERS));
+    if let Some(list) = host_list(this) {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        #[cfg(feature = "diagnostics")]
+        note_sync(flags, control, address, size);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (flags, control, address, size);
+        // SAFETY: the same layout; no resource named.
+        let barrier =
+            unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        // SAFETY: an open list.
+        unsafe { list.list.barriers(&[barrier]) };
+        list.waited_mem(crate::waits::SHADERS);
+    }
 }
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
@@ -1826,12 +1894,11 @@ impl Upload {
 /// same address; null on failure. The title's BVH builder puts
 /// its instance descriptions there (and wrote through our old
 /// `E_NOTIMPL` as a pointer).
-extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
-    let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size)
-        .ok()
-        .and_then(|s| s.checked_add(align))
-    else {
+extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    // Both arguments are 32-bit in the console ABI; reading them as u64 picks
+    // up garbage upper register halves.
+    let align = (alignment as usize).max(16);
+    let Some(len) = (size as usize).checked_add(align) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
@@ -1903,6 +1970,9 @@ mod state {
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+    }
+    pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
+        with_binding(this, |s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_binding(this, |s| s.set_heaps(items(heaps, count)));
@@ -1980,6 +2050,23 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
+        // SAFETY: the title passes a handle or null.
+        let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+        if count <= 8 {
+            let mut stack = [0u64; 8];
+            let n = if handles.is_null() { 0 } else { count as usize };
+            if one_range != 0 && n > 0 {
+                // SAFETY: the title passes the first handle.
+                let first = unsafe { *handles };
+                for (i, slot) in stack[..n].iter_mut().enumerate() {
+                    *slot = first + 128 * i as u64;
+                }
+            } else if n > 0 {
+                stack[..n].copy_from_slice(items(handles, count));
+            }
+            with_state(this, |list, s| s.set_targets(list, &stack[..n], depth));
+            return;
+        }
         let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
@@ -1987,8 +2074,6 @@ mod state {
         } else {
             items(handles, count).to_vec()
         };
-        // SAFETY: the title passes a handle or null.
-        let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
         with_state(this, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
@@ -2072,6 +2157,7 @@ mod state {
     pub(super) use super::ignored_state as scissors;
     pub(super) use super::ignored_state as stencil_ref;
     pub(super) use super::ignored_state as depth_bounds;
+    pub(super) use super::ignored_state as quad_mask;
     pub(super) use super::ignored_state as targets;
     pub(super) use super::ignored_state as topology;
     pub(super) use super::ignored_state as vertex_buffers;
@@ -2598,9 +2684,9 @@ const MORE_METHODS: [(usize, *const ()); 9] = [
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310
     (99, driver_hint as *const ()),            // 0x318
-    // Pipeline syncs at the top and bottom of the pipe, 0x408 and 0x410.
-    (129, sync as *const ()),
-    (130, sync as *const ()),
+    // Pipeline syncs: cache action (0x418) and wait for earlier work (0x420).
+    (129, sync_cache as *const ()),
+    (130, sync_wait as *const ()),
     (137, reset_x as *const ()), // 0x448
 ];
 
@@ -2617,12 +2703,11 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`:
+/// quad sample mask (16 sample-enable bits per pixel of a 2x2 quad), cleared
+/// on the next pipeline set.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, state::quad_mask as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

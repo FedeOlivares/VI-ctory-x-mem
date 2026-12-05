@@ -545,7 +545,9 @@ plain! {
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
     WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
-    SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
+    SYNC_CACHE sync_cache = super::sync_cache, (flags: u32, control: u32, address: u64, size: u64);
+    SYNC_WAIT sync_wait = super::sync_wait, (flags: u32, control: u32, address: u64, size: u64);
+    QUAD_MASK quad_mask = state::quad_mask, (mask: u64);
 }
 
 const fn after(n: u64) -> u64 {
@@ -632,12 +634,9 @@ extern "system" fn list_reset_x(
 ) -> HRESULT {
     list_reset(this, allocator, pipeline)
 }
-extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
-    let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size)
-        .ok()
-        .and_then(|s| s.checked_add(align))
-    else {
+extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    let align = (alignment as usize).max(16);
+    let Some(len) = (size as usize).checked_add(align) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
@@ -1009,6 +1008,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         i += 1;
     }
     if newer {
+        f[142] = quad_mask as *const ();
         f[146] = barrier_groups as *const ();
         f[148] = allocate_upload as *const ();
     }
@@ -1063,8 +1063,8 @@ const MINE: [(usize, *const ()); 50] = [
     (84, copy_resource_x as *const ()),
     (98, dispatch_mesh_x as *const ()),
     (127, dispatch_mesh as *const ()),
-    (129, sync as *const ()),
-    (130, sync as *const ()),
+    (129, sync_cache as *const ()),
+    (130, sync_wait as *const ()),
     (137, list_reset_x as *const ()),
 ];
 
