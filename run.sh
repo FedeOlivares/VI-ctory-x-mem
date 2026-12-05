@@ -3,7 +3,7 @@
 mapfile -d '' given < <(env -0)
 restart_env=()
 for kv in "${given[@]}"; do
-  case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*) ;; *) restart_env+=("$kv");; esac
+  case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*) ;; *) restart_env+=("$kv");; esac
 done
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 source "$root/tools/built.sh"
@@ -151,7 +151,7 @@ if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
   benchdir=$root/local/benchmark/$(date +%Y%m%d-%H%M%S)-$bench
   mkdir -p "$benchdir"
   export VICTORY_BENCH_DIR=$(win "$benchdir")
-  echo "Benchmark (ray tracing $([ "$bench" = rt ] && echo on || echo off)): the game closes itself after $VICTORY_BENCH_MINUTES min of frames. Results: $benchdir"
+  echo "Benchmark (ray tracing $([ "$bench" = rt ] && echo on || echo off)${VICTORY_BENCH_ROUTE:+, route $VICTORY_BENCH_ROUTE}): the game closes itself after $VICTORY_BENCH_MINUTES min of frames. Results: $benchdir"
 fi
 if [ "${VICTORY_FIDELITYFX_FRAMEGEN:-}" = 1 ] && [ "$mode" = play ] && [ ! -f "$root/deps/fsr4/amd_fidelityfx_framegeneration_dx12.dll" ]; then
   stop "frame generation is not installed" "Run ./setup.sh fsr4 in $root, then start again. (Or take VICTORY_FIDELITYFX_FRAMEGEN out of run.conf.)"
@@ -224,7 +224,7 @@ if [ -n "$bench" ] && [ -z "$again" ]; then
 fi
 if [ -n "$again" ]; then
   restart_args=()
-  for kv in "$@"; do case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*) ;; *) restart_args+=("$kv");; esac; done
+  for kv in "$@"; do case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*) ;; *) restart_args+=("$kv");; esac; done
   [[ $next =~ ^(rt|nort):([0-9]+)$ ]] && restart_args+=("VICTORY_BENCH=${BASH_REMATCH[1]}" "VICTORY_BENCH_MINUTES=${BASH_REMATCH[2]}")
   echo "Restarting the game..."
   # Let the old session give its memory back first: the RAM cap of the next
