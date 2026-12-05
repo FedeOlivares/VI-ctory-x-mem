@@ -23,6 +23,7 @@ const AUDIT: u32 = 8192;
 const LONG: u32 = 64;
 const BUSY: u32 = 1 << 30;
 const SIDE: usize = 64 << 20;
+const UAV_SIDE: usize = 16 << 20;
 const PLACES: usize = victory_shader::emit::RECORD_PLACES as usize;
 const PLACE: usize = 16;
 const KICKS: usize = 64;
@@ -1083,6 +1084,52 @@ pub(crate) fn aside(bytes: usize) -> Option<usize> {
     loop {
         let at = side.next.load(Relaxed);
         let (from, to) = if at + bytes > SIDE {
+            (0, bytes)
+        } else {
+            (at, at + bytes)
+        };
+        if side.next.compare_exchange(at, to, AcqRel, Relaxed).is_ok() {
+            return Some(side.at + from);
+        }
+    }
+}
+
+fn uav_side() -> Option<&'static Side> {
+    static UAV_SIDE_SPACE: OnceLock<Option<Side>> = OnceLock::new();
+    UAV_SIDE_SPACE
+        .get_or_init(|| {
+            let at = crate::um::own_records_reach(UAV_SIDE)?;
+            let base = u64::from(victory_shader::emit::RECORDS_SPACE);
+            let _ = (at as u64)
+                .checked_sub(base)
+                .and_then(|l| u32::try_from(l).ok())?;
+            let _ = (at as u64 + UAV_SIDE as u64)
+                .checked_sub(base)
+                .and_then(|l| u32::try_from(l).ok())?;
+            crate::um::mirror_at(at as u64, UAV_SIDE as u64)?;
+            tracing::info!(
+                at = format_args!("{at:#x}"),
+                mb = UAV_SIDE >> 20,
+                card = crate::um::dedicated_vram(at, UAV_SIDE),
+                "records: ReBAR VRAM ring for compute UAV table snapshots"
+            );
+            Some(Side {
+                at,
+                next: AtomicUsize::new(0),
+            })
+        })
+        .as_ref()
+}
+
+pub(crate) fn uav_aside(bytes: usize) -> Option<usize> {
+    let side = uav_side()?;
+    let bytes = bytes.next_multiple_of(32);
+    if bytes > UAV_SIDE / 4 {
+        return None;
+    }
+    loop {
+        let at = side.next.load(Relaxed);
+        let (from, to) = if at + bytes > UAV_SIDE {
             (0, bytes)
         } else {
             (at, at + bytes)

@@ -601,32 +601,45 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+groupshared float4 gs_pos[64];
+groupshared float4 gs_col[64];
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
+[numthreads(8, 8, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+    bool valid = at.x < PX && at.y < PY;
+    uint2 qp = min(at.xy, uint2(PX - 1, PY - 1));
+    float3 p = seen(int2((float2(qp) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float4 cell = cells[i];
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        // What a bright cell has above the others' (`mean`) lights only what
-        // is near it (capped at 4x excess so single bright signs don't blow out
-        // adjacent surfaces).
-        float3 L = cell.rgb * (1.0 + min(max(cell.a - 1.0, 0.0), 4.0) * r2 / (dd + r2));
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    for (uint base = 0; base < CELLS; base += 64u) {
+        gs_pos[gi] = cells[CELLS + 1 + base + gi];
+        gs_col[gi] = cells[base + gi];
+        GroupMemoryBarrierWithGroupSync();
+        if (valid) {
+            for (uint k = 0; k < 64u; k++) {
+                float4 c = gs_pos[k];
+                float4 cell = gs_col[k];
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                // What a bright cell has above the others' (`mean`) lights only what
+                // is near it (capped at 4x excess so single bright signs don't blow out
+                // adjacent surfaces).
+                float3 L = cell.rgb * (1.0 + min(max(cell.a - 1.0, 0.0), 4.0) * r2 / (dd + r2));
+                float w = c.w / (dd + r2);
+                float3 dir = d / sqrt(dd + 0.25 * r2);
+                whole += w;
+                toward += w * dir;
+                light += w * L;
+                red += w * L.r * dir;
+                green += w * L.g * dir;
+                blue += w * L.b * dir;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
+    if (!valid) return;
     // Scaled to the slow mean while the light rises (`mean`; 0: not yet written).
     float scale = asfloat(stats.Load(SCALE_AT));
     scale = scale > 0.0 && scale <= 1.0 ? scale : 1.0;
@@ -799,11 +812,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (dot(n, c) > 0.0) n = -n;
     // How open it is (as in beloooo's cd9f78ce).
     float open = 1.0;
-    float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
+    float px = min(radius * size.y / (2.0 * tan_y * c.z), 48.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
-        const int N = 12;
+        const int N = 6;
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
             float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
@@ -1127,7 +1140,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Miss => {
                 run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                run(&pass.gather, 20, 12, 1);
                 run(
                     surface,
                     views.size[0].div_ceil(8),
@@ -1151,7 +1164,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(&pass.gather, 20, 12, 1);
                 }
                 run(
                     surface,

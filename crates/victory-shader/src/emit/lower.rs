@@ -50,6 +50,47 @@ fn quad_guard_swizzle_on() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_QUAD_GUARD").is_some_and(|v| v == "2"))
 }
 
+/// Whether accesses outside a program's own shared memory read 0 and drop
+/// writes/atomics, matching console hardware (`VICTORY_LDS_BOUNDS=0` disables).
+/// On by default.
+fn lds_bounds_value(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+pub fn lds_bounds_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lds_bounds_value(crate::envs::var("VICTORY_LDS_BOUNDS").ok().as_deref()))
+}
+
+/// Whether 32-bit float pixel colour exports are clamped to `[-65024, 65024]`
+/// (the largest finite `R11G11B10_FLOAT` value) in addition to zeroing NaNs
+/// (`VICTORY_HDR_CLAMP=0` keeps only `±Inf -> ±65504`). On by default.
+fn hdr_clamp_value(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+pub fn hdr_clamp_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| hdr_clamp_value(crate::envs::var("VICTORY_HDR_CLAMP").ok().as_deref()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NanGuard {
+    /// 32-bit float pixel colour export: zero all NaNs and clamp magnitude to
+    /// `65024.0` when `VICTORY_HDR_CLAMP` is on (else `±Inf -> ±65504.0`).
+    Color32,
+    /// Compressed FP16 pixel colour export: zero all NaNs and hold `±Inf` at
+    /// `±65504.0` (largest finite FP16).
+    Color16,
+    /// `image_store` of a known float (`d16` or tracked float register): zero
+    /// all NaNs and hold `±Inf` at `±65504.0` without clamping large finites.
+    FloatStore,
+    /// `image_store` of an untyped 32-bit value: zero canonical float NaNs
+    /// (`±0x7FC0_0000`, `+0x7FFF_FFFF`, keeping `0xFFFF_FFFF` intact) and hold
+    /// `±Inf` at `±65504.0`.
+    RawStore,
+}
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -454,7 +495,7 @@ fn lower_mode(
         lower.loop_probe = loop_probe;
         lower.fault_tag = fault_tag;
         lower.sick = sick && lower.s.pixel;
-        if early_depth {
+        if early_depth && !(lower.s.pixel && QUAD_MASK.get()) {
             lower.s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         match lower.run(counted, exits) {
@@ -2235,6 +2276,21 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
 }
 
 thread_local! {
+    /// Whether pixel programs are lowered as their quad sample mask variant:
+    /// killing masked-out pixels at entry (`USER_QUAD_MASK`) and leaving depth
+    /// testing after the shader ([`with_quad_mask`]).
+    static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `translate` producing the quad sample mask variant of pixel shaders.
+pub(super) fn with_quad_mask<R>(translate: impl FnOnce() -> R) -> R {
+    let before = QUAD_MASK.replace(true);
+    let result = translate();
+    QUAD_MASK.set(before);
+    result
+}
+
+thread_local! {
     /// Whether a mask operation on numbers read as data is the number it
     /// computes ([`with_mask_ops_on_numbers`]).
     static MASK_OPS_ON_NUMBERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2500,6 +2556,27 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        if s.pixel && QUAD_MASK.get() && !s.inputs.iter().any(|e| e.kind == 3) {
+            let row = s
+                .inputs
+                .iter()
+                .filter_map(|e| e.row)
+                .map(|r| r + 1)
+                .max()
+                .unwrap_or(0);
+            s.inputs.push(SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(row),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                half: false,
+            });
+        }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
@@ -2527,6 +2604,7 @@ impl<'a> Lower<'a> {
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
+            s.title_lds_dwords = s.lds_dwords;
             let is_mask = |v: Value| x.st.masks.contains_key(&v) || x.st.highs.contains_key(&v);
             let phi_reads_mask = p.blocks.iter().flat_map(|b| &b.phis).any(|phi| {
                 !is_mask(phi.value)
@@ -2695,6 +2773,7 @@ impl<'a> Lower<'a> {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            s.title_lds_dwords = s.lds_dwords;
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -3575,6 +3654,17 @@ impl<'a> Lower<'a> {
 
         self.cur = self.s.entry;
         self.inputs()?;
+        if self.s.pixel && QUAD_MASK.get() {
+            let position = self
+                .s
+                .inputs
+                .iter()
+                .position(|e| e.kind == 3)
+                .expect("declared in `Lower::new`");
+            let mask = self.host_word(RootType::Other(super::shader::USER_QUAD_MASK), 0, 0);
+            let entry = self.s.entry;
+            self.s.kill_by_quad_mask(entry, position, mask);
+        }
         if self.loop_probe {
             self.loop_probe_count(super::loop_probe::STARTED);
         }
@@ -6430,14 +6520,12 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `VICTORY_NAN_GUARD` (on unless `0`): a float a pixel program exports to a colour
-    /// target, or a store writes to a typed image or buffer, with NaN made 0 and an infinity
-    /// ±65504, so one bad pixel does not stay in a history the title blends into each frame.
-    /// `strict` (float targets): every NaN. Otherwise only the NaNs the GPU makes (0x7FC00000,
-    /// either sign) and infinities: a typed store may carry an integer's bits, and all-ones or
-    /// other NaN patterns are common integers.
+    /// `VICTORY_NAN_GUARD` (on unless `0`): guards float pixel colour exports
+    /// and typed `image_store` writes against NaN/Inf (and finite HDR overflow
+    /// past `65024.0` on 32-bit colour exports when `VICTORY_HDR_CLAMP` is on),
+    /// so one bad pixel does not poison temporal history or bloom.
     // shortcut: raw buffer stores are left as they are (no type to go by).
-    fn nan_guard(&mut self, f: V, strict: bool) -> V {
+    fn nan_guard(&mut self, f: V, mode: NanGuard) -> V {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| crate::envs::var_os("VICTORY_NAN_GUARD").is_none_or(|v| v != "0")) {
             return f;
@@ -6447,19 +6535,32 @@ impl<'a> Lower<'a> {
         let mag = self.s.m.i32(0x7FFF_FFFF);
         let abs = self.s.m.bin(c, Bin::And, bits, mag);
         let inf_bits = self.s.m.i32(0x7F80_0000);
-        let nan = if strict {
-            self.s.m.cmp(c, pred::IUGT, abs, inf_bits)
-        } else {
-            let quiet = self.s.m.i32(0x7FC0_0000);
-            self.s.m.cmp(c, pred::EQ, abs, quiet)
+        let nan = match mode {
+            NanGuard::Color32 | NanGuard::Color16 | NanGuard::FloatStore => {
+                self.s.m.cmp(c, pred::IUGT, abs, inf_bits)
+            }
+            NanGuard::RawStore => {
+                let quiet = self.s.m.i32(0x7FC0_0000);
+                let is_quiet = self.s.m.cmp(c, pred::EQ, abs, quiet);
+                let is_pos_ones = self.s.m.cmp(c, pred::EQ, bits, mag);
+                self.s.m.bin(c, Bin::Or, is_quiet, is_pos_ones)
+            }
         };
-        let inf = self.s.m.cmp(c, pred::EQ, abs, inf_bits);
+        let clamp_hdr = mode == NanGuard::Color32 && hdr_clamp_on();
+        let (cap_val, over) = if clamp_hdr {
+            // Largest finite R11G11B10_FLOAT value (also finite in FP16): clamps
+            // both finite HDR spikes (>65024) and ±Inf in one integer compare.
+            let cap = self.s.m.i32(65024f32.to_bits());
+            (cap, self.s.m.cmp(c, pred::IUGT, abs, cap))
+        } else {
+            let cap = self.s.m.i32(65504f32.to_bits());
+            (cap, self.s.m.cmp(c, pred::EQ, abs, inf_bits))
+        };
         let sign_bit = self.s.m.i32(0x8000_0000);
         let sign = self.s.m.bin(c, Bin::And, bits, sign_bit);
-        let big = self.s.m.i32(65504f32.to_bits());
-        let big = self.s.m.bin(c, Bin::Or, sign, big);
+        let big = self.s.m.bin(c, Bin::Or, sign, cap_val);
         let zero = self.s.m.i32(0);
-        let r = self.s.m.select(c, inf, big, bits);
+        let r = self.s.m.select(c, over, big, bits);
         let r = self.s.m.select(c, nan, zero, r);
         self.as_float(r)
     }
@@ -7067,6 +7168,14 @@ impl<'a> Lower<'a> {
             let one = self.s.m.i32(1);
             says = self.s.m.bin(c, Bin::Xor, says, one);
         }
+        // A host helper lane counts as not live (console live mask starts as
+        // EXEC before s_wqm, excluding helpers), so dead triangle-edge quads
+        // exit instead of running past the kill.
+        let helper = self.helper_lane();
+        let t = self.s.m.bool(true);
+        let not_helper = self.s.m.bin(c, Bin::Xor, helper, t);
+        let not_helper = self.s.m.cast(c, Cast::ZExt, not_helper, i32t);
+        says = self.s.m.bin(c, Bin::And, says, not_helper);
         self.s.flags |= flags::WAVE_OPS;
         let mut some = says;
         for kind in 0..3u8 {
@@ -8026,16 +8135,48 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
-        // shortcut: LDS addresses are taken as dword-aligned and in bounds
-        // (out-of-bounds console accesses read 0 and drop writes).
-        let dword = |l: &mut Self, bytes: u32| -> V {
+        // shortcut: LDS addresses are taken as dword-aligned.
+        // Outside the program's shared memory the console reads 0 and drops
+        // writes; host group-shared memory is undefined there (and behind the
+        // title's dwords lie ours). When `VICTORY_LDS_BOUNDS` is on (default),
+        // out-of-bounds indices clamp to `title_lds_dwords - 1`, reads select 0,
+        // and writes/atomics are guarded out (returning 0 for active `_rtn`).
+        let limit = if lds_bounds_on() {
+            self.s.title_lds_dwords
+        } else {
+            0
+        };
+        let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
             let index = l.s.m.bin(c, Bin::LShr, at, two);
             let lds = l.s.lds();
-            l.s.m.element(c, lds, index)
+            if limit == 0 {
+                return (l.s.m.element(c, lds, index), None);
+            }
+            let end = l.s.m.i32(limit);
+            let inside = l.s.m.cmp(c, pred::IULT, index, end);
+            let last = l.s.m.i32(limit - 1);
+            let index = l.s.m.select(c, inside, index, last);
+            (l.s.m.element(c, lds, index), Some(inside))
+        };
+        let both = |l: &mut Self, guard: Option<V>, inside: Option<V>| -> Option<V> {
+            match (guard, inside) {
+                (Some(g), Some(i)) => Some(l.s.m.bin(l.cur, Bin::And, g, i)),
+                (g, None) => g,
+                (None, i) => i,
+            }
+        };
+        let read_bounded = |l: &mut Self, x: V, inside: Option<V>| -> V {
+            match inside {
+                Some(i) => {
+                    let zero = l.s.m.i32(0);
+                    l.s.m.select(l.cur, i, x, zero)
+                }
+                None => x,
+            }
         };
         let width = |n: &str| match n.rsplit('_').next() {
             Some("b64") => 2,
@@ -8069,7 +8210,7 @@ impl<'a> Lower<'a> {
                 || name.ends_with("_d16_hi")
         });
         if let Some(bits) = sub {
-            let p = dword(self, offset);
+            let (p, inside) = dword(self, offset);
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, a, o);
             let three = self.s.m.i32(3);
@@ -8079,6 +8220,7 @@ impl<'a> Lower<'a> {
             if name.starts_with("ds_read") {
                 let reg = dst_reg.ok_or("an LDS read result")?;
                 let w = self.s.m.load(c, p);
+                let w = read_bounded(self, w, inside);
                 let x = self.s.m.bin(c, Bin::LShr, w, sh);
                 let x = if base.contains("_i") {
                     let k = self.s.m.i32(32 - bits);
@@ -8121,6 +8263,7 @@ impl<'a> Lower<'a> {
                 let ones = self.s.m.i32(u32::MAX);
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
                 use super::bitcode::Rmw;
+                let guard = both(self, guard, inside);
                 let at = self.begin_guarded(guard);
                 self.s.m.atomic(self.cur, Rmw::And, p, keep);
                 self.s.m.atomic(self.cur, Rmw::Or, p, x);
@@ -8140,8 +8283,9 @@ impl<'a> Lower<'a> {
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {
-                    let p = dword(self, off + 4 * k);
+                    let (p, inside) = dword(self, off + 4 * k);
                     let x = self.s.m.load(self.cur, p);
+                    let x = read_bounded(self, x, inside);
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }
@@ -8165,8 +8309,11 @@ impl<'a> Lower<'a> {
             }
             let at = self.begin_guarded(guard);
             for (off, x) in stores {
-                let p = dword(self, off);
+                let (p, inside) = dword(self, off);
+                let here = both(self, None, inside);
+                let inner = self.begin_guarded(here);
                 self.s.m.store(self.cur, p, x);
+                self.end_guarded(inner, &[]);
             }
             self.end_guarded(at, &[]);
             return Ok(());
@@ -8201,7 +8348,20 @@ impl<'a> Lower<'a> {
             Some((_, v)) => self.i32_of(v).unwrap_or(self.s.m.i32(0)),
             None => self.s.m.i32(0),
         };
-        let p = dword(self, offset);
+        let (p, inside) = dword(self, offset);
+        // Outside title LDS nothing is done; an active OOB lane gets 0 back as a read does.
+        let outside = match inside {
+            Some(i) => {
+                let zero = self.s.m.i32(0);
+                let missed = match guard {
+                    Some(g) => self.s.m.select(self.cur, g, zero, outside),
+                    None => zero,
+                };
+                self.s.m.select(self.cur, i, outside, missed)
+            }
+            None => outside,
+        };
+        let guard = both(self, guard, inside);
         if let Some(max) = match op.as_str() {
             "max_f32" => Some(true),
             "min_f32" => Some(false),
@@ -17182,20 +17342,30 @@ impl<'a> Lower<'a> {
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
-                vals.push(if *d16 {
+                let (val, mode) = if *d16 {
                     let mut x = self.i32_of(v)?;
                     if k % 2 == 1 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
                     let f32t = self.s.t.f32;
-                    self.s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    let f = self
+                        .s
+                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    (f, NanGuard::FloatStore)
                 } else {
-                    self.float_of(v)?
-                });
+                    let known_float = self.floats.contains_key(&v);
+                    (
+                        self.float_of(v)?,
+                        if known_float {
+                            NanGuard::FloatStore
+                        } else {
+                            NanGuard::RawStore
+                        },
+                    )
+                };
+                vals.push(self.nan_guard(val, mode));
             }
-            let vals: Vec<V> = vals.into_iter().map(|v| self.nan_guard(v, false)).collect();
             let mut args = vec![h];
             args.extend(cs);
             args.extend(vals);
@@ -18391,7 +18561,7 @@ impl<'a> Lower<'a> {
                         args.push(x);
                     } else {
                         let f = self.as_float(x);
-                        args.push(self.nan_guard(f, false));
+                        args.push(self.nan_guard(f, NanGuard::RawStore));
                     }
                 }
                 for _ in present..4 {
@@ -18952,7 +19122,18 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
-            let x = if target { self.nan_guard(x, true) } else { x };
+            let x = if target {
+                self.nan_guard(
+                    x,
+                    if e.compressed {
+                        NanGuard::Color16
+                    } else {
+                        NanGuard::Color32
+                    },
+                )
+            } else {
+                x
+            };
             let x = match sick {
                 Some((hit, marks)) if suffix == ".f32" && col < 4 => {
                     self.s.m.select(self.cur, hit, marks[usize::from(col)], x)
@@ -22217,5 +22398,205 @@ mod tests {
             0x7E04028B, 0xD5010001, 0x00120480, 0x34060082, 0xE0701000, 0x80020103, 0xBF810000,
         ];
         lower_cs(CNDMASK_SCALAR_CONST, [64, 1, 1], false).unwrap();
+    }
+
+    #[test]
+    fn stage2_switch_parsers_default_on() {
+        assert!(super::lds_bounds_value(None));
+        assert!(super::lds_bounds_value(Some("1")));
+        assert!(!super::lds_bounds_value(Some("0")));
+        assert!(!super::lds_bounds_value(Some(" 0 ")));
+        assert!(super::hdr_clamp_value(None));
+        assert!(super::hdr_clamp_value(Some("1")));
+        assert!(!super::hdr_clamp_value(Some("0")));
+        assert!(!super::hdr_clamp_value(Some(" 0 ")));
+    }
+
+    #[test]
+    fn hdr_clamp_bounds_32bit_color_exports_to_r11g11b10_max() {
+        if !nan_guard_on() || !super::hdr_clamp_on() {
+            return;
+        }
+        // `lower_export` exports [v0, v1, v0, v1] to mrt0.
+        let l = lower_export(
+            [100_000.0f32.to_bits(), (-1e10f32).to_bits()],
+            0,
+            0xF,
+            false,
+            None,
+        )
+        .unwrap();
+        let stores = l.stores.unwrap();
+        assert_eq!(
+            stores,
+            [
+                (0, 0, 65024.0f32.to_bits()),
+                (0, 1, (-65024.0f32).to_bits()),
+                (0, 2, 65024.0f32.to_bits()),
+                (0, 3, (-65024.0f32).to_bits()),
+            ]
+        );
+        // Normal finite value and +Inf: finite stays exact, +Inf clamps to 65024.0.
+        let l = lower_export(
+            [1234.5f32.to_bits(), f32::INFINITY.to_bits()],
+            0,
+            0xF,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            l.stores.unwrap(),
+            [
+                (0, 0, 1234.5f32.to_bits()),
+                (0, 1, 65024.0f32.to_bits()),
+                (0, 2, 1234.5f32.to_bits()),
+                (0, 3, 65024.0f32.to_bits()),
+            ]
+        );
+        // NaNs zero cleanly while -0.0 stays intact.
+        let l = lower_export([0x7FFF_FFFF, (-0.0f32).to_bits()], 0, 0xF, false, None).unwrap();
+        assert_eq!(
+            l.stores.unwrap(),
+            [
+                (0, 0, 0),
+                (0, 1, (-0.0f32).to_bits()),
+                (0, 2, 0),
+                (0, 3, (-0.0f32).to_bits()),
+            ]
+        );
+    }
+
+    #[test]
+    fn quad_mask_variant_emits_user_word_and_clears_early_depth() {
+        use super::super::container::{self, SigElement};
+        let words: [u32; 7] = [
+            0x7E00_02F2, // v_mov_b32 v0, 1.0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x7E06_02F2, // v_mov_b32 v3, 1.0
+            0xF800_180F,
+            0x0302_0100, // exp mrt0 v0, v1, v2, v3 done vm
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 1 << 12,
+                patches: Vec::new(),
+                formats: None,
+            },
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let out = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![out],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let lowered = super::with_quad_mask(|| {
+            super::lower_with_exits(&parts, false, false, false, false, true, false, None)
+        })
+        .unwrap();
+        assert!(
+            lowered
+                .user_data
+                .iter()
+                .any(|u| u.root == RootType::Other(super::super::shader::USER_QUAD_MASK)),
+            "quad-mask variant must request USER_QUAD_MASK"
+        );
+        // Verify quad_mask_ps builds a valid pixel shader from a minimal VS container.
+        let pos = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let osg1 = container::signature(&[pos], false);
+        let vs_dxil = crate::dxbc::build(&[(crate::FourCC::OSG1, &osg1)]);
+        let synth = super::super::quad_mask_ps(&vs_dxil).unwrap();
+        assert_eq!(synth.stage, HwStage::Ps);
+        assert_eq!(synth.user_data.len(), 1);
+        assert_eq!(
+            synth.user_data[0].root,
+            RootType::Other(super::super::shader::USER_QUAD_MASK)
+        );
+    }
+
+    #[test]
+    fn lds_bounds_lowers_read_write_and_atomic() {
+        // Compute shader with 1 LDS block (512 bytes) doing ds_write_b32, ds_read_b32, ds_add_rtn_u32.
+        let words: &[u32] = &[
+            0x7E02_0284, // v_mov_b32 v1, 4 (byte addr)
+            0x7E04_0287, // v_mov_b32 v2, 7 (data)
+            0xD834_0000,
+            0x0000_0201, // ds_write_b32 v1, v2
+            0xD8D8_0000,
+            0x0300_0001, // ds_read_b32 v3, v1
+            0xD880_0000,
+            0x0400_0201, // ds_add_rtn_u32 v4, v1, v2
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15,
+                threads: [64, 1, 1],
+            }),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        assert!(lower(&parts).is_ok());
     }
 }

@@ -179,6 +179,13 @@ fn build() -> [u8; 32] {
                 bytes.push(0);
             }
         }
+        // Default-on Stage 2 switches: named only when disabled so default keys stay concise.
+        if !victory_shader::emit::lds_bounds_on() {
+            bytes.extend_from_slice(b"VICTORY_LDS_BOUNDS=0\0");
+        }
+        if !victory_shader::emit::hdr_clamp_on() {
+            bytes.extend_from_slice(b"VICTORY_HDR_CLAMP=0\0");
+        }
         // Textures found at the places their records carry
         // (`VICTORY_RECORD_PLACES`): only when on, so that the translations
         // made without it stay valid.
@@ -243,7 +250,25 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => cached_id(cache, "shader.dxil", &build(), container, translate),
+        None => translate(container),
+    }
+}
+
+/// The quad sample mask variant of a pixel shader's translation
+/// (`victory_shader::emit::translate_quad_masked`), stored under its own
+/// converter id so it never collides with regular translations.
+pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
+    let translate =
+        |c: &[u8]| victory_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    match CACHE.get() {
+        Some(cache) => cached_id(
+            cache,
+            "shader-quad-mask.dxil",
+            &build(),
+            container,
+            translate,
+        ),
         None => translate(container),
     }
 }
@@ -251,6 +276,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation out. `ran` tells a miss from a hit.
 struct Translate<'a, F> {
+    id: &'static str,
     translate: F,
     /// The build of the translator, written into the entry.
     source: &'a str,
@@ -259,7 +285,7 @@ struct Translate<'a, F> {
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
     fn id(&self) -> &'static str {
-        "shader.dxil"
+        self.id
     }
     fn version(&self) -> u32 {
         // The build fingerprint in the input does the versioning.
@@ -305,6 +331,7 @@ pub(crate) fn on_disk(build: &[u8; 32], container: &[u8]) -> bool {
         return false;
     };
     let key = Translate {
+        id: "shader.dxil",
         translate: |_: &[u8]| Err(String::new()),
         source: SOURCE,
         ran: AtomicBool::new(false),
@@ -339,12 +366,23 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    cached_by(cache, build, SOURCE, container, translate)
+    cached_by(cache, "shader.dxil", build, SOURCE, container, translate)
+}
+
+fn cached_id(
+    cache: &Cache,
+    id: &'static str,
+    build: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    cached_by(cache, id, build, SOURCE, container, translate)
 }
 
 /// [`cached`] with the build of the translator given (`source`).
 fn cached_by(
     cache: &Cache,
+    id: &'static str,
     build: &[u8; 32],
     source: &str,
     container: &[u8],
@@ -352,6 +390,7 @@ fn cached_by(
 ) -> Result<HostShader, String> {
     let input = shader_input(build, container);
     let converter = Translate {
+        id,
         translate,
         source,
         ran: AtomicBool::new(false),
@@ -710,7 +749,7 @@ mod tests {
             Ok(old())
         };
         assert_eq!(
-            cached_by(&cache, &build, "build a", container, first),
+            cached_by(&cache, "shader.dxil", &build, "build a", container, first),
             Ok(old())
         );
         let now = |_: &[u8]| {
@@ -720,16 +759,30 @@ mod tests {
         let (stale, refreshed, changed) = stale_counts();
         // The next build, same version: translated again and kept.
         assert_eq!(
-            cached_by(&cache, &build, "build b", container, now),
+            cached_by(&cache, "shader.dxil", &build, "build b", container, now),
             Ok(shader())
         );
         assert_eq!(runs.load(Ordering::Relaxed), 2);
         // Now the entry is this build's: served.
         assert_eq!(
-            cached_by(&cache, &build, "build b", container, now),
+            cached_by(&cache, "shader.dxil", &build, "build b", container, now),
             Ok(shader())
         );
         assert_eq!(runs.load(Ordering::Relaxed), 2);
+        // Quad-masked variant uses its own converter id and does not collide.
+        let mut q = shader();
+        q.dxil = b"quad mask variant".to_vec();
+        assert_eq!(
+            cached_by(
+                &cache,
+                "shader-quad-mask.dxil",
+                &build,
+                "build b",
+                container,
+                |_| Ok(q.clone())
+            ),
+            Ok(q)
+        );
         // (Other tests count too; these at least.)
         let (s, r, c) = stale_counts();
         assert!(s > stale && r > refreshed && c > changed, "{s} {r} {c}");

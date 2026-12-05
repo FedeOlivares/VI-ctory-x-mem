@@ -78,6 +78,9 @@ pub(crate) struct Shader {
     pub(crate) bake: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// Quad sample mask variant of a pixel shader, made lazily on first use.
+    #[cfg(windows)]
+    quad: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -144,6 +147,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                     && crate::draw::BAKE_PIXEL_SHADERS.contains(&&full.to_hex()[..16]),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                quad: OnceLock::new(),
             })
         })
         .clone()
@@ -173,7 +178,7 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container)
+                    translate(&self.container, false)
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -212,13 +217,73 @@ impl Shader {
             })
             .as_ref()
     }
+
+    /// A pixel shader's quad sample mask variant (`translate_quad_masked`),
+    /// made lazily on first use.
+    pub(crate) fn quad_translated(&self) -> Option<&Translated> {
+        self.quad
+            .get_or_init(|| {
+                if self.stage != "pixel" {
+                    return None;
+                }
+                let done = {
+                    let _translation =
+                        crate::timeline::span("pipeline: translate a quad-mask shader");
+                    translate(&self.container, true)
+                };
+                match &done {
+                    Ok(t) => tracing::debug!(
+                        hash = %self.hash,
+                        user_data = t.host.user_data.len(),
+                        "quad mask variant shader translated"
+                    ),
+                    Err(e) => tracing::warn!(
+                        hash = %self.hash,
+                        error = %e,
+                        "quad mask variant shader does not translate; draws with a quad mask are drawn whole"
+                    ),
+                }
+                done.ok()
+            })
+            .as_ref()
+    }
+}
+
+/// Synthesised pixel stage for the quad mask variant of a depth/stencil-only
+/// pipeline (no title pixel shader).
+#[cfg(windows)]
+pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
+    let host = match victory_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+        Ok(host) => host,
+        Err(e) => {
+            tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
+            return None;
+        }
+    };
+    let translated = OnceLock::new();
+    let _ = translated.set(Some(Translated {
+        host,
+        threads: None,
+        used: Vec::new(),
+        tables: crate::draw::TablePlan::new(&[], &[]),
+        stores: false,
+        stores_by_address: false,
+    }));
+    Some(Arc::new(Shader {
+        stage: "pixel",
+        hash: format!("{}-quad-mask", first.hash),
+        material_fields: None,
+        container: Vec::new(),
+        ambient: None,
+        probe: None,
+        bake: false,
+        translated,
+        quad: OnceLock::new(),
+    }))
 }
 
 #[cfg(windows)]
-impl Shader {}
-
-#[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -227,7 +292,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = if quad_masked {
+        crate::shader_cache::host_shader_quad_masked(container)?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => {
@@ -450,6 +519,9 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// Quad sample mask variant of its host pipeline, queued lazily on first use.
+    #[cfg(windows)]
+    quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -505,6 +577,22 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&p.host)
 }
 
+/// The quad sample mask variant of a title pipeline's host pipeline, queued on
+/// a background worker on first use without stalling the calling frame.
+#[cfg(windows)]
+pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let base = if let Some(n) = &p.native {
+        n.made.get()?.1.as_ref().ok()?
+    } else {
+        &p.host
+    };
+    make::ready_nonblocking(p.quad.get_or_init(|| make::shared_quad(base)))
+}
+
 #[cfg(windows)]
 pub(crate) fn host_pipeline_for_dispatch<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
@@ -534,6 +622,7 @@ pub(crate) fn create_native_graphics(
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
+        quad: OnceLock::new(),
         builder: false,
         native: Some(Box::new(NativeGraphics {
             key,
@@ -755,6 +844,8 @@ fn hand_out(
         #[cfg(windows)]
         host,
         #[cfg(windows)]
+        quad: OnceLock::new(),
+        #[cfg(windows)]
         builder,
         #[cfg(windows)]
         native: None,
@@ -822,6 +913,7 @@ pub(crate) fn create_probe(key: u64, iid: *const Iid, out: *mut This) -> HRESULT
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
+        quad: OnceLock::new(),
         builder: false,
         native: None,
         shaders: Vec::new(),

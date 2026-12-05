@@ -665,7 +665,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let key: String = entry.iter().take(16).map(|b| format!("{b:02x}")).collect();
         let made = super::prepared::with(&key, || {
             parse(entry, &mut read)
-                .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+                .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref(), false))
         })
         .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));

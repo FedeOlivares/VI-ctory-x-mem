@@ -4026,3 +4026,73 @@ Audited `crates/victory-gpu/src/um/lazy.rs`, `um.rs`, `um/demand.rs`, `draw.rs:r
 | **Walk / Drive `norm@9500` & `preparing_ms`** | `27.80 / 31.32 ms`, `prep 5.35 ms` (`4.60` med) | Flat within `±0.5 ms` (`aside` AVX snapshots cost ~µs; pooled-only aliasing barriers slightly reduce barrier churn) `[inference]` |
 | **Texture `pool` / free VRAM / partial uploads** | `94` blocks / `6,968 MiB` free / `1,293` partial | Hold (`pool ~90–96`, free VRAM `~6,500–7,000 MiB`, `0` pressure); `oldest written` tabled slot age drops sharply (`8,450+ → < 100` frames) `[inference]` |
 | **Long frames `>= 60 ms` / `written_to_shown` / errors** | `0.31 % (12)` / `12.18 ms` / `0` errors | Hold; `0` errors/refused/copies `>= 1 s`/clock gaps `> 1.4 s` `[inference]` |
+
+### Measured run #1 (`fb21a48`, `play-20261205-184253`, go `2026-12-05T17:45:01Z`, 24 play windows)
+
+Built from `fb21a48` (`victory.source = ad2d458c6362900b`, `0 s` warm time — reused all `99,329` pipelines on `7797143ef0cb3839`). Streamed remotely over 60 Hz Sunshine in a 2560×1440 window (`mclk` mean `835.6 MHz`, med `772 MHz`); menu lines from `17:47:03.1Z` (`99.99 fps`) excluded.
+
+| Metric | Run #2 (`-165216`, remote 60 Hz) | **Flicker Run #1 (`-184253`, remote 60 Hz)** | Against expected |
+|---|---:|---:|---|
+| **Active anti-flicker hits** | — | **`OCCLUSION_FAR far=8/null=0`, `COMING_WAITS deferred>=128`, `ambient Resolve (0,688)` active, `UAV snapped 3,274/f (3.48 MB/f)`, `PLACED_BY_VIEW 0`, `64x64f50` active** | `OCCLUSION_FAR`, `COMING_WAITS`, `ambient`, `64x64f50` active; `UAV snapped` much wider than expected (`3,274/f`) |
+| **Walk M1 `fps` / `norm@9500` (draws)** | `35.9` / `27.80 ms` (`9,628`) | **`34.3` / `30.09 ms` (`8,816`; `+2.29 ms`)** | **Wrong** (`+2.29 ms` regression; see diagnosis) |
+| **Drive M2 `fps` / `norm@9500` (draws)** | `30.8` / `31.32 ms` (`10,588`) | **`30.2` / `33.99 ms` (`8,981`; `+2.67 ms`)** | **Wrong** (`+2.67 ms` regression; see diagnosis) |
+| **`gpu_wait` / `preparing` / `copy` ms** | `12.61` / `5.35` (`4.60` med) / `1.24` | **`12.71` / `5.63` (`5.05` med; `4.87` W / `6.40` D) / `1.38 ms`** | `prep` `+0.28 ms` (`+1.05 ms` Drive) |
+| **`list::thin` CPU ms / `heaps_rec` waited** | `52.65` (`49.17` W) / `1.35 ms` | **`55.11` (`53.57` W, `56.65` D) / `1.38 ms`** | **Wrong** (`+4.40 ms` Walk CPU from `3.5 MB/f` table copies) |
+| **DXGI `vram` / `pool` blocks / free VRAM** | `9,037 → 11,045` / `68 → 94` / `6,968 MiB` | **`8,772 → 11,043 MiB` / `61 → 95` (`47` returned, `0` pressure) / `6,918 MiB`** (`demand VRAM 694/2,909`, `0` in play) | **Held** |
+| **Partial-mapped uploads (GO → END)** | `1,293` | **`867` (`464 → 1,331`; `-33 %` vs Run #2)** | **Better than expected** |
+| **`written_to_shown` (`> 50 ms` wins)** | `12.18 ms` (`1`: `59.5 ms`) | **`13.37 ms` (`1`: `74.6 ms` at `17:46:07`)** (`sharper` `51.78 ms` [12w], `new` `46.12 ms` [4w], `away` `810.95 ms` [23w]) | **Held** |
+| **`oldest written` slot age** | `8,450` frames | **`10,555` frames** (`25,809` unmapped waiting slots; only `796` tabled writes) | **Wrong** (metric is dominated by unmapped slots, not tabled slots) |
+| **`picked_textures` `made.lock` / settle / touch / move / print** | `0.45` / `37.3` / `2.1` / `3.36` / `[2.66,2.45,2.92]` | **`1.59` (max `32.2`) / `40.91` (max `63.3`) / `0.00` (max `36.0`) / `5.30` (max `9.89`) / `[2.77,2.07,2.87]` ms** | Slight `made.lock` uptick (`0.45 → 1.59 ms` med) |
+| **Long frames `>= 60 ms` / `>= 100 ms` (max)** | `0.31 % (12)` / `0.00 % (0, 90.8 ms)` | **`0.35 % (13)` / `0.03 % (1, 118.3 ms)`** (Walk **`0`**, max `52.6 ms`; Drive `13`) | Held (Walk `0 >= 60 ms`) |
+| **`sysfs` `mclk` / `sclk` / `gpu_busy` / `mem_busy`** | `901` (med `772`) / `2,720` / `96.5 %` / `11.7 %` | **`835.6` (med `772`) / `2,748.5` / `96.6 %` / `11.7 %`** | `-65 MHz` mean `mclk` under 60 Hz Sunshine |
+| **`page residency` / RADV moves** | `+4,945` up / `+1,009` down / `cta med 8.4 ms` | **`+6,093` up (`0` seen-only), `+1,443` down CPU, `+7.8 s` moving; RADV `6,042 p / 347 c` (`17.4 p/c`), settle `6,791.6 ms`, point `650.7 ms`, `23,617` GEM_VA, `cta med 0.6 ms/10s` (max `1.1 ms`)** | **14× lower `copies taken away`** |
+| **Errors / refused / copies `>= 1 s` / gaps `> 1.4 s`** | `0 / 0 / 0 / 0` (`48` warns) | **`0 / 0 / 0 / 0`** (`41` routine warns, `11` in play) | **Held** |
+
+Reading & root-cause of the `+2.29 / +2.67 ms` `norm@9500` regression:
+1. **`VICTORY_SNAPSHOT_UAV_TABLES` snapped `3,274` tables/frame (`3.48 MB/frame`, peak `4.58 MB/frame`) into system-RAM `records::aside` (`um::own(SIDE, false)`):** copying `~3.5 MB/frame` on CPU drove the `+4.4 ms` Walk `list::thin` / `+0.67–1.05 ms` `preparing_ms` jump, AND redirecting 3,274 descriptor tables/frame off local VRAM `HEAP_COPY` onto PCIe system RAM directly undid the `HEAP_COPY`-in-VRAM win (`[inference]`). Fix: allocate UAV snapshot ring in ReBAR VRAM (`um::own_records_reach`), scope snapshots to compute UAV tables (`compute && group.has_uav`), and copy only the sparse `group.by_descriptor` slots (or disable/narrow) `[inference]`.
+2. **Fixing `ambient::DEPTH` `(0, 464) → (0, 688)` activated the 12-tap SSAO crease loop in `ambient.rs:raise()` (`c.z < 400.0`):** with broken stencil depth, `c.z` was always `1000.0`, so `12` random-offset `depth.Load`s per pixel at `1706×960` (`~19.7M` fetches/frame) had previously been skipped every frame `[inference]`.
+3. **Mean `mclk` was `-65 MHz` lower (`835.6` vs `901 MHz`)** under 60 Hz Sunshine.
+
+### Stage 2: Perf-regression recovery + shader-translator anti-flicker pass (`FORK_TRANSLATOR_REVISION = 4`)
+
+User reported less flickering in Flicker Run #1 (`-184253`) with some flickering still remaining, and approved fixing the Run #1 regression together with the Stage 2 shader-translator pass (one `./run.sh shaders && ./run.sh warm` cycle).
+
+#### 1. Perf-regression fixes (zero shader-key impact)
+- **Compute-only sparse ReBAR VRAM UAV table snapshots ([records.rs](file:///var/home/tim/Git/VIctory-xmem/crates/victory-gpu/src/records.rs), [draw.rs](file:///var/home/tim/Git/VIctory-xmem/crates/victory-gpu/src/draw.rs)):**
+  - Added a dedicated `16 MiB` ReBAR VRAM ring (`records::uav_aside` backed by `um::own_records_reach(UAV_SIDE)` + `um::mirror_at`) inside the same 32-bit locator space as `HEAP_COPY`; falls back to `direct` if ReBAR VRAM is unavailable (never PCIe system RAM).
+  - Scoped `VICTORY_SNAPSHOT_UAV_TABLES` to `compute && !copied && group.has_uav && group.indexed.is_empty() && !group.by_descriptor.is_empty()` and copied only the sparse `group.by_descriptor` 32-byte slots via AVX `copy_slots` (`beside_uav`), logging actual sparse bytes in `UAV_SNAP_BYTES`. Eliminates both the `3.5 MB/f` CPU copy and the GPU PCIe descriptor-read regression `[inference]`.
+- **`ambient.rs` Wave64 LDS tiling + trimmed crease loop ([ambient.rs](file:///var/home/tim/Git/VIctory-xmem/crates/victory-gpu/src/ambient.rs)):**
+  - Upgraded `gather` from `[numthreads(8, 2, 1)]` (25 % Wave64, unshared, `1.06 GB/frame` global reads) to `[numthreads(8, 8, 1)]` dispatched `(20, 12, 1)` (full Wave64, both `Role::Miss` and `Role::Resolve`), tiling `CELLS = 2,304` into `groupshared float4 gs_pos[64], gs_col[64]` (`64×` fewer global reads, barriers strictly uniform before `valid` guard).
+  - Trimmed `raise()` SSAO crease loop from `N = 12` to `N = 6` taps and capped screen-space radius `px` from `128.0` to `48.0` to halve depth fetches and preserve texture L1/L2 locality `[inference]`.
+
+#### 2. Stage 2 shader-translator anti-flicker pass (`FORK_TRANSLATOR_REVISION = 3 → 4`)
+- **Partial `SetQuadSampleMask` (`USER_QUAD_MASK`, `VICTORY_QUAD_MASK=0` opt-out, default ON; ported from `larp`):**
+  - [shader.rs](file:///var/home/tim/Git/VIctory-xmem/crates/victory-shader/src/emit/shader.rs), [lower.rs](file:///var/home/tim/Git/VIctory-xmem/crates/victory-shader/src/emit/lower.rs), [mod.rs](file:///var/home/tim/Git/VIctory-xmem/crates/victory-shader/src/emit/mod.rs): added `USER_QUAD_MASK = 0x10B`, `Shader::kill_by_quad_mask` (discards pixels whose `(x & 1) | ((y & 1) << 1)` bit is clear), `translate_quad_masked` (adds `SV_Position` if missing, clears `EARLY_DEPTH_STENCIL`), and `quad_mask_ps` for depth/stencil-only pipelines.
+  - [shader_cache.rs](file:///var/home/tim/Git/VIctory-xmem/crates/victory-gpu/src/shader_cache.rs), [pipeline.rs](file:///var/home/tim/Git/VIctory-xmem/crates/victory-gpu/src/pipeline.rs), [pipeline/make.rs](file:///var/home/tim/Git/VIctory-xmem/crates/victory-gpu/src/pipeline/make.rs), [pipeline/host.rs](file:///var/home/tim/Git/VIctory-xmem/crates/victory-gpu/src/pipeline/host.rs), [draw.rs](file:///var/home/tim/Git/VIctory-xmem/crates/victory-gpu/src/draw.rs): cached under converter id `"shader-quad-mask.dxil"`, deduplicated via `make::shared_quad` with valid 32-hex `prepared` keys, compiled lazily on background workers via `make::ready_nonblocking` (0 ms hitch on first partial-mask draw), wired into `prepare_for_once` & `execute_indirect` before `indirect::merge`, with `set_quad_mask` / `set_pipeline` bumping `self.rebound(OTHERS, ...)` so draws with different masks never merge. Directly addresses LOD cross-fade z-fighting and foliage/prop fade popping `[inference]`.
+- **`VICTORY_LDS_BOUNDS` (default ON, `=0` off; ported from `ReVIctory @ 34dcb017`):**
+  - Captures `Shader::title_lds_dwords` before lowering appends internal exchange/counter slots; clamps LDS indices to `title_lds_dwords - 1`, zeroes OOB reads (sub-dword and 32..128-bit), drops OOB writes and atomics, and returns `0` for active OOB `_rtn` lanes (preserving `outside` for inactive lanes). Fixes cloud tile-sort / volumetric OOB LDS garbage `[inference]`.
+- **`VICTORY_HDR_CLAMP` + known-float `image_store` NaN scrub (default ON, `=0` off; adapted from `ReVIctory @ b85c30b0` & `42a334de`):**
+  - Upgraded `Lower::nan_guard` (`NanGuard::{Color32, Color16, FloatStore, RawStore}`): 32-bit float pixel colour exports clamp magnitude to `±65024.0` (`R11G11B10_FLOAT` max finite, also finite in FP16) in addition to zeroing all NaNs in the exact same integer compare (**0 extra RDNA 3 instructions**); compressed FP16 pixel exports hold `±Inf` at `±65504.0`; known-float `image_store` channels (`d16` or tracked `self.floats`) scrub all NaNs (`abs > 0x7F80_0000`), while untyped 32-bit `image_store` / typed buffer stores also scrub `+0x7FFF_FFFF` while keeping `0xFFFF_FFFF` integer masks intact.
+- **Whole-quad helper-lane masking in `quad_wide` ([lower.rs](file:///var/home/tim/Git/VIctory-xmem/crates/victory-shader/src/emit/lower.rs)):**
+  - Masks `says` with `!isHelperLane()` inside `quad_wide` so triangle-edge helper lanes do not keep dead quads alive past a kill (`structure::helped` + `quad_wide` already keeps partially-live quads running for post-kill derivatives while letting all-dead quads exit early; offline `isa_probe` confirmed `VICTORY_KILL_CONTINUE=1` would strip early exits from deferred PS shaders, so it stays opt-in).
+
+#### Offline verification
+- Workspace build (`PKG=victory ./build.sh check`) & test binaries: **0 errors, 0 warnings**.
+- `victory-shader`: **422 passed, 0 failed** (including 4 new Stage 2 unit tests, live RX 7900 XT `a_killed_pixel_is_read_by_its_quad`, `a_killed_pixel_stays_in_its_quad`, and `fp16_compressed_exports_widen_each_half_exactly`).
+- `victory-gpu`: **398 passed, 5 failed** (subset of exact 6 known; `ambient::tests::the_passes_build`, `quad_mask_classifies_whole_zero_and_partial_quads`, and `shader_cache` quad-mask non-collision test passed).
+- `victory-hle`: **174 passed, exact 5 known failed**.
+- RX 7900 XT card tests: `pages_move_between_ram_and_card_with_their_bytes` (`14.80 s`) and `demand_2mib_pools_promote_and_preserve_bytes` (`0.32 s`) passed.
+- **RDNA 3 `isa_probe` A/B (`RADV_DEBUG=asm,nocache`, 33 real game shaders — 12 CS incl. 6 cloud/tile + 12 PS incl. 6 glass/alpha/foliage + 3 MS + 3 VS + 3 `b5` CS):**
+  - **33 / 33** translated and compiled to live RDNA 3 pipelines (`0` failures, `0` scratch spills).
+  - Total DXIL: `1,196,519 → 1,200,827` (`+0.36 %`); total post-RA RDNA 3 instructions: `96,877 → 97,153` (`+276`, `+0.28 %`); **0 VGPR/occupancy regression** on every PS, MS, VS, and high-VGPR CS (`+6` VGPRs on two small 37→43 VGPR CS shaders within the same Wave64 bucket); `0x477e0000` (`65024.0`) verified in PS RDNA 3 asm with **+0 instructions**.
+
+#### Expected effects before Flicker Run #2 (beside Run #2 `-165216` & Flicker Run #1 `-184253`)
+
+| Metric | Run #2 (`-165216`, remote 60 Hz) | Flicker Run #1 (`-184253`, remote 60 Hz) | Expected on Stage 2 `[inference]` |
+|---|---:|---:|---|
+| **Visual stability (LOD/foliage fades, clouds, HDR glitter, glass/occlusion)** | Residual drive flicker | Less flicker than before, some still present | Further reduction in LOD cross-fade/foliage popping (`USER_QUAD_MASK`), cloud/volumetric tile noise (`VICTORY_LDS_BOUNDS`), and HDR/FP16 glitter (`VICTORY_HDR_CLAMP`) `[inference]` |
+| **Walk / Drive `norm@9500`** | `27.80 / 31.32 ms` | `30.09 / 33.99 ms` | Recover back to **`~27.6–28.3 / ~31.0–32.0 ms`** (reclaiming `+2.0–2.5 ms` from ReBAR sparse compute-only UAV snapshots + LDS-tiled `ambient::gather` + `N=6` `raise`) `[inference]` |
+| **`list::thin` CPU ms / `preparing_ms`** | `49.17 W` / `5.35 ms` | `53.57 W` / `5.63 ms` (`6.40 D`) | Recover back to **`~49–50 ms` Walk** / **`~5.1–5.4 ms`** `preparing_ms` `[inference]` |
+| **UAV tables snapped / frame** | — | `3,274/f (3,480 KB/f)` in system RAM | Drop to **`~300–700/f (~100–250 KB/f)`** in ReBAR VRAM (`card=true`) `[inference]` |
+| **DXGI `vram` / `pool` / free VRAM / partial uploads** | `11,045` / `94` / `6,968` / `1,293` | `11,043` / `95` / `6,918` / `867` | Hold (`~11.0 GiB`, `~6.8–7.0 GiB` free, `~850–1,300` partial, `0` pressure) `[inference]` |
+| **Long frames `>= 60 ms` / `written_to_shown` / errors** | `0.31 % (12)` / `12.18 ms` / `0` | `0.35 % (13)` / `13.37 ms` / `0` | Hold (`0` Walk `>= 60 ms`, `~11–14 ms` `written_to_shown`, `0` errors/refused/copies `>= 1 s`/clock gaps `> 1.4 s`) `[inference]` |

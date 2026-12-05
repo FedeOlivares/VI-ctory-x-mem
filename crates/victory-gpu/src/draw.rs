@@ -153,15 +153,16 @@ thread_local! {
     static CAST_USE: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Maximum table width (in 32-byte slots) snapshotted into `records::aside`
-/// for tables containing UAVs (`VICTORY_SNAPSHOT_UAV_TABLES`).
+/// Maximum table width (in 32-byte slots) snapshotted into ReBAR VRAM
+/// (`records::uav_aside`) for compute tables containing UAVs
+/// (`VICTORY_SNAPSHOT_UAV_TABLES`).
 const UAV_SNAPSHOT_MOST: u32 = 256;
 
-/// Snapshots non-indexed descriptor tables that contain UAVs into
-/// `records::aside` at translation time (`VICTORY_SNAPSHOT_UAV_TABLES`, on by
-/// default; `0` off), so subsequent `records::round()` updates of `HEAP_COPY`
-/// for the next frame cannot overwrite UAV culling tables still in flight on
-/// the GPU (trees, terrain pieces and shadows vanishing for a frame).
+/// Snapshots non-indexed compute descriptor tables that contain UAVs into the
+/// ReBAR VRAM ring (`records::uav_aside`, sparse `by_descriptor` slots only) at
+/// bind time (`VICTORY_SNAPSHOT_UAV_TABLES`, on by default; `0` off), so
+/// subsequent `records::round()` updates of `HEAP_COPY` for the next frame
+/// cannot overwrite culling tables still in flight on the GPU.
 fn snapshot_uav_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -169,8 +170,31 @@ fn snapshot_uav_tables() -> bool {
         if on {
             tracing::info!(
                 max_slots = UAV_SNAPSHOT_MOST,
-                "UAV descriptor tables snapshotted into aside ring (VICTORY_SNAPSHOT_UAV_TABLES)"
+                "compute UAV descriptor tables snapshotted sparsely into ReBAR VRAM ring (VICTORY_SNAPSHOT_UAV_TABLES)"
             );
+        }
+        on
+    })
+}
+
+/// Classification of the active console quad sample mask against a pipeline's
+/// sample count and sample mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Quad {
+    /// Matches the pipeline's own sample mask on all 4 pixels of the 2x2 quad.
+    Whole,
+    /// 4-bit enable mask (bits 0..3 = TL, TR, BL, BR) when any pixel differs.
+    Pixels(u32),
+}
+
+/// Enables per-quad pixel discarding (`USER_QUAD_MASK`) for partial
+/// `SetQuadSampleMask` draws (`VICTORY_QUAD_MASK`, on by default; `0` off).
+fn quad_mask_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_QUAD_MASK").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("partial SetQuadSampleMask variants disabled (VICTORY_QUAD_MASK=0)");
         }
         on
     })
@@ -661,6 +685,10 @@ pub(crate) struct State {
     sent: Sent,
     /// Console quad sample mask (slot 142, vt+0x470), cleared on pipeline set.
     quad_mask: Option<u64>,
+    /// Memoized classification of `quad_mask` against the bound `HostPipeline` pointer.
+    quad_classed: Option<(usize, Quad)>,
+    /// Active 4-bit per-quad pixel enable mask bound to `USER_QUAD_MASK`.
+    quad_bits: u32,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -1388,27 +1416,40 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
-        self.rebound(OTHERS, self.pipeline != pipeline as usize);
+        self.rebound(
+            OTHERS,
+            self.pipeline != pipeline as usize || self.quad_mask.is_some(),
+        );
         self.pipeline = pipeline as usize;
         self.quad_mask = None;
+        self.quad_classed = None;
     }
 
     /// Console quad sample mask (slot 142, vt+0x470): 16 sample-enable bits
     /// per pixel of a 2x2 quad, active until the next pipeline set.
     pub(crate) fn set_quad_mask(&mut self, mask: u64) {
+        self.rebound(OTHERS, self.quad_mask != Some(mask));
         self.quad_mask = Some(mask);
+        self.quad_classed = None;
     }
 
-    /// True when the active quad sample mask disables every sample of all four
-    /// pixels in the 2x2 quad and the first stage writes no UAVs/buffers, so
-    /// the draw produces neither pixels nor side effects.
-    fn masked_out(&self) -> bool {
+    /// Classifies the active quad sample mask against `p`'s sample count and mask.
+    fn quad_class(&mut self, p: &HostPipeline) -> Quad {
         let Some(mask) = self.quad_mask else {
-            return false;
+            return Quad::Whole;
         };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
+        let key = std::ptr::from_ref(p) as usize;
+        if let Some((k, class)) = self.quad_classed
+            && k == key
+        {
+            return class;
+        }
+        let class = Self::quad_class_of(mask, p);
+        self.quad_classed = Some((key, class));
+        class
+    }
+
+    fn quad_class_of(mask: u64, p: &HostPipeline) -> Quad {
         let all = if p.samples >= 16 {
             0xffff
         } else {
@@ -1416,15 +1457,52 @@ impl State {
         };
         let fields = [0, 1, 2, 3].map(|i| ((mask >> (16 * i)) as u32) & all);
         if fields.iter().all(|&f| f == p.sample_mask & all) {
+            return Quad::Whole;
+        }
+        let pixels = fields
+            .iter()
+            .enumerate()
+            .fold(0u32, |b, (i, &f)| b | (u32::from(f != 0) << i));
+        Quad::Pixels(pixels)
+    }
+
+    /// True when the active quad sample mask disables every sample of all four
+    /// pixels in the 2x2 quad and the first stage writes no UAVs/buffers, so
+    /// the draw produces neither pixels nor side effects.
+    fn masked_out(&mut self) -> bool {
+        if self.quad_mask.is_none() {
             return false;
         }
-        if fields.iter().any(|&f| f != 0) {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        if !matches!(self.quad_class(p), Quad::Pixels(0)) {
             return false;
         }
         !p.stages.first().is_some_and(|s| {
             let t = s.translated();
             t.stores || t.used.iter().any(|u| u.kind == ResourceType::Uav)
         })
+    }
+
+    /// Returns the quad-mask PSO variant for `p` when the active quad sample
+    /// mask omits pixels of the 2x2 quad (setting `self.quad_bits` for
+    /// `USER_QUAD_MASK`), or falls back to `p` while the variant compiles or if
+    /// `VICTORY_QUAD_MASK=0`.
+    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+        if !quad_mask_on() {
+            return p;
+        }
+        let Quad::Pixels(pixels) = self.quad_class(p) else {
+            return p;
+        };
+        match crate::pipeline::quad_pipeline(self.pipeline as This) {
+            Some(v) if v.rects == p.rects && v.mesh == p.mesh => {
+                self.quad_bits = pixels;
+                v
+            }
+            _ => p,
+        }
     }
 
     /// The title changed (`changed`) what the next draw or dispatch binds:
@@ -1781,6 +1859,10 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        // Enabled pixels of the 2x2 quad for the quad sample mask variant.
+        if kind == victory_shader::emit::USER_QUAD_MASK {
+            return self.quad_bits;
+        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -2024,6 +2106,7 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
+        let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
             return false;
         }
@@ -3023,9 +3106,11 @@ impl State {
         let n = group.max_dword / 8 + 1;
         let offset = if !uncovered.is_empty() {
             self.beside(list, table, n, &uncovered).unwrap_or(direct)
-        } else if !copied
+        } else if compute
+            && !copied
             && group.has_uav
             && group.indexed.is_empty()
+            && !group.by_descriptor.is_empty()
             && n <= UAV_SNAPSHOT_MOST
             && snapshot_uav_tables()
             && self.heap_of(table).is_some_and(|h| {
@@ -3033,10 +3118,13 @@ impl State {
                     .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
             })
         {
-            match self.beside(list, table, n, &[]) {
+            match self.beside_uav(table, n, &group.by_descriptor) {
                 Some(snapped) => {
                     crate::records::count(crate::records::UAV_SNAP, 1);
-                    crate::records::count(crate::records::UAV_SNAP_BYTES, u64::from(n) * 32);
+                    crate::records::count(
+                        crate::records::UAV_SNAP_BYTES,
+                        group.by_descriptor.len() as u64 * 32,
+                    );
                     snapped
                 }
                 None => direct,
@@ -3048,6 +3136,24 @@ impl State {
             self.scanned.insert(key, (list.epoch(), offset, read_depth));
         }
         offset
+    }
+
+    /// Snapshots only the slots named in `slots` (`by_descriptor`) of a
+    /// non-indexed compute UAV table into the ReBAR VRAM ring (`uav_aside`) so
+    /// subsequent CPU writes to `HEAP_COPY` cannot clobber in-flight dispatches
+    /// without paying PCIe GPU reads or copying unused slots.
+    fn beside_uav(&self, table: u64, n: u32, slots: &[(u32, usize)]) -> Option<u32> {
+        let bytes = n as usize * 32;
+        let to = crate::records::uav_aside(bytes)?;
+        for &(k, _) in slots {
+            if k < n {
+                let off = k as usize * 32;
+                // SAFETY: `k < n`, both `table + off` and `to + off` are valid
+                // 32-byte slots and do not overlap.
+                unsafe { crate::records::copy_slots(table as usize + off, to + off, 32) };
+            }
+        }
+        Some((to as u64 - u64::from(victory_shader::emit::RECORDS_SPACE)) as u32)
     }
 
     fn beside(&mut self, list: &HostList, table: u64, n: u32, uncovered: &[u32]) -> Option<u32> {
@@ -6090,6 +6196,11 @@ impl State {
             ));
             return false;
         }
+        let p = if kind == DISPATCH {
+            p
+        } else {
+            self.quad_pipeline(p)
+        };
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find(arguments, len) else {
             why("arguments outside title buffers");
@@ -6908,6 +7019,39 @@ mod record_hash_tests {
             (0..n).for_each(|i| few.push(n - i));
             assert_eq!(few.to_vec(), (0..n).map(|i| n - i).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn quad_mask_classifies_whole_zero_and_partial_quads() {
+        let classify = |mask: u64, samples: u32, sample_mask: u32| {
+            let all = if samples >= 16 {
+                0xffff
+            } else {
+                (1u32 << samples) - 1
+            };
+            let fields = [0, 1, 2, 3].map(|i| ((mask >> (16 * i)) as u32) & all);
+            if fields.iter().all(|&f| f == sample_mask & all) {
+                super::Quad::Whole
+            } else {
+                let pixels = fields
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |b, (i, &f)| b | (u32::from(f != 0) << i));
+                super::Quad::Pixels(pixels)
+            }
+        };
+        assert_eq!(classify(u64::MAX, 1, u32::MAX), super::Quad::Whole);
+        assert_eq!(classify(0, 1, u32::MAX), super::Quad::Pixels(0));
+        // Diagonal checker: TL (bit 0) and BR (bit 3) enabled.
+        assert_eq!(
+            classify(0x0001_0000_0000_0001, 1, u32::MAX),
+            super::Quad::Pixels(0b1001)
+        );
+        // Three pixels enabled (TR disabled): bits 0, 2, 3.
+        assert_eq!(
+            classify(0x0001_0001_0000_0001, 1, u32::MAX),
+            super::Quad::Pixels(0b1101)
+        );
     }
 }
 

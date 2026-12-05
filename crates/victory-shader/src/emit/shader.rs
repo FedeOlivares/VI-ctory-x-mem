@@ -113,6 +113,10 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// (32 bits, then 8). Dword 2: that byte's title address in 64-byte nodes.
 /// Dword 3: how many nodes the card holds from that one on (0: none yet).
 pub const USER_MEMORY_CARD: u32 = 0x10A;
+/// `RootType::Other` code of a user-data dword the host sets for a draw's quad
+/// sample mask variant: bit `(x & 1) | (y & 1) << 1` enables the pixel at that
+/// position in its 2x2 quad; clear bits are killed at entry (`kill_by_quad_mask`).
+pub const USER_QUAD_MASK: u32 = 0x10B;
 /// The DXIL operation of ours the node test is written as on such a host:
 /// a descriptor (four dwords), a 64-bit node pointer (two), the ray's
 /// extent, origin, direction and inverse direction (ten floats); four
@@ -448,6 +452,9 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// Shared memory declared by the title's header, in dwords, before lowering
+    /// appends internal exchange/counter dwords (`VICTORY_LDS_BOUNDS`).
+    pub title_lds_dwords: u32,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -503,6 +510,7 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            title_lds_dwords: 0,
             lds: None,
             main,
             entry,
@@ -799,6 +807,37 @@ impl Shader {
             &[index, s, n],
         );
         self.annotate(block, h, props.0, props.1)
+    }
+
+    /// Kills the pixel in `block` when its bit of `mask` (a [`USER_QUAD_MASK`]
+    /// dword) is clear: bit `(x & 1) | (y & 1) << 1` of its window position,
+    /// read from input element `position` (`SV_Position`, the pixel's centre).
+    /// A killed pixel goes on as a helper of its quad: it writes no target,
+    /// no depth or stencil and stores nothing.
+    pub(crate) fn kill_by_quad_mask(&mut self, block: usize, position: usize, mask: V) {
+        use super::bitcode::{Bin, Cast, pred};
+        self.inputs[position].usage |= 0b11;
+        let one = self.m.i32(1);
+        let parity = |s: &mut Self, col: u8| {
+            let args = [
+                s.m.i32(position as u32),
+                s.m.i32(0),
+                s.m.i8(col),
+                s.m.undef(s.t.i32),
+            ];
+            let f = s.op(block, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+            let i = s.m.cast(block, Cast::FpToUi, f, s.t.i32);
+            s.m.bin(block, Bin::And, i, one)
+        };
+        let x = parity(self, 0);
+        let y = parity(self, 1);
+        let y = self.m.bin(block, Bin::Shl, y, one);
+        let bit = self.m.bin(block, Bin::Or, x, y);
+        let shifted = self.m.bin(block, Bin::LShr, mask, bit);
+        let keep = self.m.bin(block, Bin::And, shifted, one);
+        let zero = self.m.i32(0);
+        let kill = self.m.cmp(block, pred::EQ, keep, zero);
+        self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
     /// The finished container.

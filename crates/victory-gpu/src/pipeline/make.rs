@@ -44,6 +44,9 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// When `Some`, this is the quad sample mask variant of `base` and reuses
+    /// its graphics state.
+    base: Option<Arc<Pending>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -75,6 +78,26 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            base: None,
+        }
+    }
+
+    /// Quad sample mask variant of `base` (`super::quad_pipeline`): reuses
+    /// `base`'s shaders and graphics state under its own 32-hex key.
+    pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
+        let mut h = blake3::Hasher::new();
+        h.update(b"victory quad mask ");
+        h.update(base.key.as_bytes());
+        Pending {
+            screen: base.screen,
+            shaders: base.shaders.clone(),
+            graphics: None,
+            queue_state: AtomicU8::new(NOT_QUEUED),
+            was_slow: AtomicBool::new(false),
+            made: OnceLock::new(),
+            key: h.finalize().to_hex()[..32].to_owned(),
+            used: AtomicBool::new(false),
+            base: Some(base.clone()),
         }
     }
 
@@ -101,8 +124,9 @@ impl Pending {
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
-                let made = super::prepared::restoring(&self.key, || {
-                    HostPipeline::new(&self.shaders, self.graphics.as_deref())
+                let made = super::prepared::restoring(&self.key, || match &self.base {
+                    None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+                    Some(base) => HostPipeline::new(&self.shaders, base.graphics.as_deref(), true),
                 });
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
@@ -448,6 +472,31 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
+    }
+    p.made.get()?.as_ref()
+}
+
+/// Deduplicates quad-mask variants across title pipelines with the same key.
+pub(crate) fn shared_quad(base: &Arc<Pending>) -> Arc<Pending> {
+    static VARIANTS: Mutex<Option<BTreeMap<String, Arc<Pending>>>> = Mutex::new(None);
+    let candidate = Pending::quad_of(base);
+    let mut map = VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_with(BTreeMap::new)
+        .entry(candidate.key.clone())
+        .or_insert_with(|| Arc::new(candidate))
+        .clone()
+}
+
+/// Like [`ready`], without blocking the calling thread: queues `p` on a worker
+/// and returns `None` until compiled, so optional quad-mask variants fall back
+/// to the base pipeline with zero frame hitch on first use.
+pub(crate) fn ready_nonblocking(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
+    if p.made.get().is_none() {
+        start(p, REQUESTED);
+        return None;
     }
     p.made.get()?.as_ref()
 }

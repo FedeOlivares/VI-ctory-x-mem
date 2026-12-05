@@ -33,4 +33,10 @@
 //! statically counted loop limit removal, BDD variable reordering, FIXED
 //! write-free buffer load + SLOT_STRIDES CSE, and per-program by_hash rules
 //! (PS_VoxelizeVisiblity, water volumetrics LDS init, VS_WaterResolveTiled).
-pub const FORK_TRANSLATOR_REVISION: u32 = 3;
+//! 4: Stage 2 anti-flicker translator pass: partial `SetQuadSampleMask`
+//! (`USER_QUAD_MASK` quad-masked PS variants), `VICTORY_LDS_BOUNDS` (OOB LDS
+//! reads 0 / writes & atomics dropped to title header size), `VICTORY_HDR_CLAMP`
+//! (32-bit colour exports clamped to ±65024 + all NaNs zeroed, known-float
+//! `image_store` full NaN scrub & `+0x7FFF_FFFF` raw scrub), and helper-lane
+//! masking in `quad_wide`.
+pub const FORK_TRANSLATOR_REVISION: u32 = 4;
