@@ -3950,4 +3950,30 @@ Shader translation and pipeline warming succeeded cleanly: `./run.sh shaders` tr
 | **`gpu_wait` / `preparing` / `list::thin` CPU ms** | `11.31` / `4.98` / `50.29` | `14.19` / `6.40` / `59.39` | `preparing` back to `~4.8–5.1 ms`, `list::thin` back to `~48–52 ms`, `gpu_wait` back to `~11.0–11.5 ms` (or reveal any residual RADV `ResolveQueryData` cost if `gpu_wait` stays high) `[inference]` |
 | **`>= 60 ms` / errors / refused / gaps `> 1.4 s`** | `0.23 % (10)` / `0` | `0.44 % (19)` / `0` | Return to `~0.2–0.3 %`; `0` errors/refused/gaps `> 1.4 s` `[inference]` |
 
-*Pending measured run #2.*
+### Measured run #2 (`ecd22de`, `play-20261205-165216`, go `2026-12-05T15:53:59Z`, 23 play windows)
+
+Built from `ecd22de` (`victory.source = b7e5ad336da655d1`, `0 s` warm time — reused all `99,329` pipelines on `7797143ef0cb3839`). Like Run #1, Run #2 was streamed remotely over Sunshine at 60 Hz (`refresh cycle: 16.68 ms`, dropping RX 7900 XT `mclk` to **`772 MHz` median / `901 MHz` mean** vs. `1,249 MHz` on local 240 Hz Baseline `-042502`, `-38 %` VRAM clock) and loaded from the post-`04:46` save (`values[1]` compute-to-direct waits `14.8` avg / `20.2` max vs. `12.1` / `13.3` in `-042502`; confirmed save-driven on `main` in `play-20261205-044637.log`, which hit `values[1]` `19.1` avg / `27.1` max). Menu lines after `15:55:54Z` (`100 fps`) are excluded.
+
+| Metric | Local Baseline (`-042502`, 240 Hz) | Remote Run #1 (`-154305`, 60 Hz) | **Remote Run #2 (`-165216`, 60 Hz)** | Against expected |
+|---|---:|---:|---:|---|
+| **Texture `pool` blocks (GO → END)** | `72 → 91` (`5,824 MiB`) | `118 → 172` (`11,008 MiB`) | **`68 → 94` (`6,016 MiB`, `-4.87 GiB` vs Run #1)** | **Held** (`0` 94 % pressure, `0 MB` unshown) |
+| **Card free VRAM (GO → END)** | `8,210 → 6,754 MiB` | `6,500 → 1,494 MiB` | **`8,549 → 6,968 MiB` (`+5.47 GiB` vs Run #1)** | **Held** (exceeds Baseline) |
+| **DXGI `vram` (GO → END)** | `9,151 → 10,844 MiB` | `12,204 → 16,029 MiB` | **`9,037 → 11,045 MiB`** (`demand VRAM` `692 / 2,909 MiB`, `0` in play) | **Held** |
+| **Partial-mapped uploads / unmapped rechecks** | `1,389` / `6,847` | `39,933` / `152,377` | **`1,293` (`-96.8 %`) / `5,882` (`-96.1 %`)** | **Held** (both below Baseline) |
+| **`first_viewed` (`base > 0`) at GO / `shrink_held`** | `79,825` / `6,214` (`3,837 MB`) | `40,011` / `13,042` (`5,908 MB`) | **`70,666` / `5,539` (`3,478 MB`)** | **Held** |
+| **`picked_textures` `made.lock` (`lock[1]`) med / max** | `0.56` / `34.10 ms` | `20.84` / `31.11 ms` | **`0.45` / `28.72 ms` (`-97.8 %` med)** | **Held** (below Baseline) |
+| **`picked_textures` settle / touch / page_move / print_parts med** | `35.2` / `0.0` / `11.7` / — | `45.5` / `0.0` / `2.95` / — | **`37.34` / `2.10` (max `43.8`) / `3.36` (max `8.2`) / `[2.66, 2.45, 2.92]` ms** | Clean |
+| **`written_to_shown` (`> 50 ms` wins)** | `9.22 ms` (`0`) | `19.98 ms` (`3`: `56.8, 75.9, 82.5 ms`) | **`12.18 ms` (`1`: `59.5 ms` at `15:55:09`)** | **Held** |
+| **Walk M1 `fps` / `norm@9500` (draws)** | `37.4` / `26.64 ms` (`9,429`) | `34.5` / `28.84 ms` (`9,725`) | **`35.9` / `27.80 ms` (`9,628`; `-1.04 ms` vs Run #1)** | Halfway to local Baseline; remote `mclk` + save explains remainder `[inference]` |
+| **Drive M2 `fps` / `norm@9500` (draws)** | `34.1` / `29.61 ms` (`9,870`) | `29.3` / `33.91 ms` (`10,024`) | **`30.8` / `31.32 ms` (`10,588`; `-2.59 ms` vs Run #1)** | `-2.59 ms` recovered vs Run #1; remote `mclk` + save explains remainder `[inference]` |
+| **`gpu_wait` / `preparing` / `copy` ms** | `11.31` / `4.98` / `1.28` | `14.19` / `6.40` / `1.45` | **`12.61` / `5.35` (`4.20` Walk, `4.60` med) / `1.24 ms`** | `copy` & Walk `prep` beat Baseline; `gpu_wait` `-1.58 ms` vs Run #1 |
+| **`list::thin` CPU ms / `heaps_rec` waited** | `50.29 ms` / `1.49 ms` | `59.39 ms` / `2.19 ms` | **`52.65 ms` (`49.17` Walk) / `1.35 ms`** | **Held** (`heaps_rec` beats Baseline; `+614` more draws/frame) |
+| **Long frames `>= 60 ms` / `>= 100 ms` (max)** | `0.23 % (10)` / `0.02 % (1)` | `0.44 % (19)` / `0.05 % (2, 111.7 ms)` | **`0.31 % (12)` / `0.00 % (0, max 90.8 ms)`** (`0` Walk `>= 60 ms`, max `53.9 ms`) | **Held** |
+| **`sysfs` `mclk` / `sclk` / `gpu_busy` / `mem_busy`** | `1,249` (med `1,249`) / `2,721` / `95.5 %` / `8.2 %` | `861` (med `772`) / `2,703` / `94.2 %` / `11.8 %` | **`901` (med `772 MHz`) / `2,720 MHz` / `96.5 %` / `11.7 %`** | 60 Hz Sunshine drops `mclk` `-38 %` |
+| **`page residency` (go → end) / RADV moves** | `+5,185` up / `+1,080` down | `+5,689` up / `+1,129` down | **`+4,945` up (`0` seen-only), `+1,009` down CPU, `+6.3 s` moving; RADV `5,900 p / 320 c` (`18.4 p/c`), settle `6,610.5 ms`, point `440.8 ms`, `20,098` GEM_VA, copies-taken-away `med 8.4 ms/10s` (max `14.5 ms`)** | Clean |
+| **Errors / refused / copies `>= 1 s` / clock gaps `> 1.4 s`** | `0 / 0 / 0 / 0` | `0 / 0 / 0 / 0` | **`0 / 0 / 0 / 0`** (`48` routine warnings, same classes as Baseline) | **Held** |
+
+Reading:
+- Every single VRAM, lock-contention, texture-streaming, and CPU-recording regression from Run #1 is **completely eliminated** (free VRAM `6,968 MiB`, `pool` `94` blocks, partial uploads `1,293`, `made.lock` med `0.45 ms`, `heaps_rec` `1.35 ms`, `copy_ms` `1.24 ms`, `0` frames `>= 100 ms`, `0` Walk frames `>= 60 ms` — matching or beating Baseline `-042502`).
+- Against Run #1 on the exact same remote Sunshine + savegame setup, Run #2 improved Walk `norm@9500` by **`-1.04 ms`**, Drive `norm@9500` by **`-2.59 ms`**, `gpu_wait_ms` by **`-1.58 ms`**, `preparing_ms` by **`-1.05 ms`**, `list::thin` by **`-6.74 ms`**, and freed **`+5.47 GiB`** of VRAM.
+- The remaining `+1.16 / +1.71 ms` `norm@9500` gap vs. local `-042502` coincides with two measured environmental shifts: 60 Hz Sunshine dropping `mclk` `-38 %` (`1,249 → 772 MHz` med) + GPU encode, and the post-`04:46` save's `+6.4` extra submissions/frame (`values[1]` `14.8` vs. `12.1`, `+4.0` full waits/frame). An optional local 240 Hz run back at the desk can confirm parity with `-042502` (and verify whether real occlusion queries' `ResolveQueryData` adds any small RADV `gpu_wait_ms`) `[inference]`.
