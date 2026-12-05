@@ -39,4 +39,9 @@
 //! (32-bit colour exports clamped to ±65024 + all NaNs zeroed, known-float
 //! `image_store` full NaN scrub & `+0x7FFF_FFFF` raw scrub), and helper-lane
 //! masking in `quad_wide`.
-pub const FORK_TRANSLATOR_REVISION: u32 = 4;
+//! 5: Tier 2 universal hardware BVH64 RT fixes (upstream `8aec563`, `2039e43`,
+//! `c7b4e1e`, `e7e7bb4`, `a5afe77`): RADV canonical zero-based full-range BVH64
+//! descriptor, `box32` 2-node tail bounds check, `[+Inf, 0, 0, 0]` hardware
+//! triangle-miss normalization (`card_result`), pre-encoded biased BVH64 base
+//! (`bvh64_base_words`), pointer-unit `card_pointer`, and absolute `card_contains`.
+pub const FORK_TRANSLATOR_REVISION: u32 = 5;

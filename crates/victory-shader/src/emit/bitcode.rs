@@ -178,6 +178,17 @@ pub(crate) enum Term {
     Ret,
 }
 
+#[cfg(test)]
+impl Module {
+    pub(crate) fn test_call_arg(&self, call: V, n: usize) -> Option<V> {
+        let V::Inst(i) = call else { return None };
+        let Op::Call(_, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        args.get(n).copied()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Block {
     phis: Vec<u32>,

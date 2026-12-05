@@ -1546,26 +1546,22 @@ fn fill(entry: *mut u32, n: usize, offset: u64) {
     }
 }
 
-/// Exact byte length of a packed ("dehydrated") BVH structure at `address`,
-/// if title memory holds a valid packed header there.
-pub(crate) fn packed_bytes(address: u64) -> Option<u64> {
+/// Reads a single 8-byte BVH header at `address` and returns
+/// `(packed_bytes, structure_bytes)` in one `copy_mapped` call.
+pub(crate) fn bvh_header_bytes(address: u64) -> (Option<u64>, Option<u64>) {
     if address & 0xFF != 0 || !crate::um::covers(address, 8) {
-        return None;
+        return (None, None);
     }
     let mut header = [0u8; 8];
     crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
-    packed_len(u64::from_le_bytes(header))
+    let raw = u64::from_le_bytes(header);
+    (packed_len(raw), structure_len_from_header(raw))
 }
 
 /// Byte length of any version-6 BVH structure (packed or unpacked) at
 /// `address`, if title memory holds a valid header there.
 pub(crate) fn structure_bytes(address: u64) -> Option<u64> {
-    if address & 0xFF != 0 || !crate::um::covers(address, 8) {
-        return None;
-    }
-    let mut header = [0u8; 8];
-    crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
-    structure_len_from_header(u64::from_le_bytes(header))
+    bvh_header_bytes(address).1
 }
 
 fn structure_len_from_header(header: u64) -> Option<u64> {

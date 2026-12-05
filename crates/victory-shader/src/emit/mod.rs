@@ -136,8 +136,8 @@ pub use lower::{
     set_host_bvh, set_host_max_wave, set_host_rdna, set_thread_max_wave,
 };
 pub use node_probe::{
-    NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_FOUND, NODE_PROBE_RESULT, node_probe,
-    node_probe_node,
+    NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_RESULT, bvh64_base_words,
+    node_probe, node_probe_matches, node_probe_writer,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;

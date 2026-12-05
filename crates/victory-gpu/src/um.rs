@@ -30,6 +30,8 @@ const K64: usize = 64 << 10;
 
 pub const CELL: usize = 4 << 20;
 pub const SPACE: (usize, usize) = (CELL, 1 << 37);
+// Native BVH bounds add the start and length in 64-byte nodes as a dword.
+const _: () = assert!(SPACE.1 >> 6 <= u32::MAX as usize);
 
 const APPLICATION_INFO: u32 = 0;
 const INSTANCE_CREATE_INFO: u32 = 1;
@@ -1215,8 +1217,8 @@ pub(crate) fn card_tests_nodes() -> bool {
 }
 
 /// Where the card holds title memory, for a shader that runs the node test
-/// on it (`victory_shader::emit::USER_MEMORY_CARD`): the card's address of
-/// the first title byte it holds in 256-byte units (two dwords), that byte's
+/// on it (`victory_shader::emit::USER_MEMORY_CARD`): a biased BVH64 base
+/// (two dwords) from the GPU address of its first title byte, that byte's
 /// title address in 64-byte nodes, and how many nodes follow it at the
 /// addresses the title's follow at. All 0 until the first mirror is made.
 pub(crate) fn card_words() -> [u32; 4] {
@@ -1246,9 +1248,11 @@ fn card_reaches(state: &State) {
         });
     }
     let end = (SPACE.0 + (chunks - 1) * STRIDE + CHUNK).min(SPACE.1);
-    CARD_WORDS[0].store((first >> 8) as u32, Ordering::Release);
-    CARD_WORDS[1].store((first >> 40) as u32 & 0xff, Ordering::Release);
-    CARD_WORDS[2].store((SPACE.0 >> 6) as u32, Ordering::Release);
+    let first_node = (SPACE.0 >> 6) as u32;
+    let [lo, hi] = victory_shader::emit::bvh64_base_words(first, first_node);
+    CARD_WORDS[0].store(lo, Ordering::Release);
+    CARD_WORDS[1].store(hi, Ordering::Release);
+    CARD_WORDS[2].store(first_node, Ordering::Release);
     CARD_WORDS[3].store(((end - SPACE.0) >> 6) as u32, Ordering::Release);
 }
 

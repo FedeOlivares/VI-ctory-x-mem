@@ -2667,10 +2667,12 @@ impl State {
             crate::um::cpu_pointer(address, 1, "writable root address");
             if let Some(shadow) = crate::shadow::find(address, 1) {
                 if builder && shadow.in_place() && shadow.is_window() {
-                    let len = bvh_write_len(address, &shadow);
+                    let len = list.defer_bvh(&shadow, address, false, true, || {
+                        bvh_lengths(address, &shadow)
+                    });
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(address, len, self.pipeline);
-                    list.defer_bvh_write(&shadow, address as usize, len as usize);
+                    let _ = len;
                 } else {
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(address, shadow.left(address), self.pipeline);
@@ -3267,13 +3269,12 @@ impl State {
         let builder = crate::pipeline::is_builder(self.pipeline as This);
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             if builder && s.in_place() && s.is_window() {
-                let len = bvh_write_len(a, s);
-                list.defer_bvh_read(s, a as usize, len as usize);
+                let len = list.defer_bvh(s, a, true, writes, || bvh_lengths(a, s));
                 if writes {
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(a, len, self.pipeline);
-                    list.defer_bvh_write(s, a as usize, len as usize);
                 }
+                let _ = len;
                 return;
             }
             let len = s.left(a);
@@ -3404,8 +3405,7 @@ impl State {
                 && s.in_place()
                 && s.is_window()
             {
-                let len = bvh_write_len(*a, s);
-                list.defer_bvh_read(s, *a as usize, len as usize);
+                let _ = list.defer_bvh(s, *a, true, false, || bvh_lengths(*a, s));
             } else {
                 s.refresh(list, *a, s.left(*a));
             }
@@ -7256,45 +7256,61 @@ fn rt_indirect_needs_fresh_batch(in_place: bool, is_rt_dispatch: bool, batch_wro
     in_place && is_rt_dispatch && batch_wrote
 }
 
-fn bvh_write_len_from(packed: Option<u64>, structure: Option<u64>, window_left: u64) -> u64 {
-    // A packed ("dehydrated") BLAS unpacks in place into exactly (nodes + 1) * 64
-    // bytes: using its exact header length avoids collapsing replicas or marking
-    // WRITTEN on up to 4 MiB of neighboring streamed textures in Pool 15, while
-    // also covering structures that cross a 4 MiB loose-window boundary.
+/// Returns `(write_len, heat_len)` for a loose Pool 15 BVH builder access:
+/// - `write_len` covers the exact packed BLAS when packed (avoiding collapsing
+///   replicas on 4 MiB of neighboring streamed textures), or `structure.max(window_left)`
+///   for unpacked dynamic builds so cross-boundary replicas are still collapsed.
+/// - `heat_len` keeps exact packed/built BVH structures AND fresh dynamic
+///   TLAS/BLAS/scratch builds (up to 1 MiB before their header exists) hot in
+///   VRAM via `Reader::Structure`, without heating 3–4 MiB of innocent texture
+///   neighbors.
+fn bvh_lengths_from(packed: Option<u64>, structure: Option<u64>, window_left: u64) -> (u64, u64) {
+    const UNINIT_HEAT_CAP: u64 = 1 << 20;
     if let Some(len) = packed {
-        return len;
+        return (len, len);
     }
-    // Dynamic BLAS/TLAS builds or loose scratch have no immutable packed header:
-    // keep the conservative window remainder (or the existing structure length
-    // if larger, so cross-boundary replicas are still collapsed).
-    structure.map_or(window_left, |len| len.max(window_left))
+    let write_len = structure.map_or(window_left, |len| len.max(window_left));
+    let heat_len = structure.unwrap_or_else(|| window_left.min(UNINIT_HEAT_CAP));
+    (write_len, heat_len)
 }
 
-fn bvh_write_len(address: u64, shadow: &crate::shadow::Shadow) -> u64 {
-    bvh_write_len_from(
-        crate::memory::packed_bytes(address),
-        crate::memory::structure_bytes(address),
-        shadow.left(address),
-    )
+fn bvh_lengths(address: u64, shadow: &crate::shadow::Shadow) -> (u64, u64) {
+    let (packed, structure) = crate::memory::bvh_header_bytes(address);
+    bvh_lengths_from(packed, structure, shadow.left(address))
 }
 
 #[cfg(test)]
 mod rt_tests {
-    use super::{bvh_write_len_from, rt_indirect_needs_fresh_batch};
+    use super::{bvh_lengths_from, rt_indirect_needs_fresh_batch};
 
     #[test]
     fn bvh_write_len_prefers_exact_packed_size_and_covers_cross_boundary_structures() {
-        // Small packed BLAS (64 KiB) inside a 4 MiB loose window: exact 64 KiB,
-        // NOT the 3.5 MiB tail of neighboring textures.
-        assert_eq!(bvh_write_len_from(Some(64 << 10), Some(64 << 10), 3584 << 10), 64 << 10);
+        // Small packed BLAS (64 KiB) inside a 4 MiB loose window: exact 64 KiB
+        // for both write and heat, NOT the 3.5 MiB tail of neighboring textures.
+        assert_eq!(
+            bvh_lengths_from(Some(64 << 10), Some(64 << 10), 3584 << 10),
+            (64 << 10, 64 << 10)
+        );
         // Packed BLAS crossing the 4 MiB loose-window boundary: covers full BLAS.
-        assert_eq!(bvh_write_len_from(Some(512 << 10), Some(512 << 10), 128 << 10), 512 << 10);
-        // Unpacked dynamic BLAS/TLAS smaller than window tail: keeps conservative tail.
-        assert_eq!(bvh_write_len_from(None, Some(256 << 10), 2048 << 10), 2048 << 10);
-        // Unpacked dynamic BLAS/TLAS crossing window boundary: expands to cover full structure.
-        assert_eq!(bvh_write_len_from(None, Some(1024 << 10), 128 << 10), 1024 << 10);
-        // Fresh uninitialized dynamic build/scratch: keeps conservative tail.
-        assert_eq!(bvh_write_len_from(None, None, 1536 << 10), 1536 << 10);
+        assert_eq!(
+            bvh_lengths_from(Some(512 << 10), Some(512 << 10), 128 << 10),
+            (512 << 10, 512 << 10)
+        );
+        // Unpacked dynamic BLAS/TLAS smaller than window tail: conservative write, exact heat.
+        assert_eq!(
+            bvh_lengths_from(None, Some(256 << 10), 2048 << 10),
+            (2048 << 10, 256 << 10)
+        );
+        // Unpacked dynamic BLAS/TLAS crossing window boundary: covers full structure.
+        assert_eq!(
+            bvh_lengths_from(None, Some(1024 << 10), 128 << 10),
+            (1024 << 10, 1024 << 10)
+        );
+        // Fresh uninitialized dynamic build/scratch: conservative write, capped 1 MiB heat.
+        assert_eq!(
+            bvh_lengths_from(None, None, 1536 << 10),
+            (1536 << 10, 1024 << 10)
+        );
     }
 
     #[test]

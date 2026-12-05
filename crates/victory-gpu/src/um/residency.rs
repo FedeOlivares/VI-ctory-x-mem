@@ -371,7 +371,15 @@ pub fn window_written(window: usize, len: usize) {
         .div_ceil(K64)
         .min(paged.pages());
     for index in first..end {
-        collapse(&paged, index, DOWN_WRITTEN);
+        if collapse(&paged, index, DOWN_WRITTEN) {
+            // A page written through the pool window (e.g., DirectStorage
+            // streaming into Pool 15) had its read-only replica revoked: cool
+            // down its heat and hold it off the card for one probation window
+            // so the residency mover does not immediately re-replicate it on
+            // the next tick and ping-pong under `um->lock`.
+            paged.hits[index].store(0, Ordering::Relaxed);
+            paged.quiet[index].store(PROBATION, Ordering::Relaxed);
+        }
         if let Some(cell) = paged.sums.get(index)
             && paged.flags[index].load(Ordering::Acquire) & ON_CARD != 0
             && cell.swap(0, Ordering::AcqRel) != 0

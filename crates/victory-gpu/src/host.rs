@@ -2733,9 +2733,15 @@ struct Deferred {
     >,
     placed_writes: Vec<(usize, usize)>,
     /// Loose in-place BVH builder writes: passed to `um::residency::card_writes`
-    /// before submit for replica coherence without entering `PLACED_WRITES` or
-    /// heating innocent neighbor pages via `Reader::PlacedWrite`.
+    /// before submit for replica coherence without entering `PLACED_WRITES`.
     bvh_writes: Vec<(usize, usize)>,
+    /// Per-list cache of `(write_len, heat_len)` by BVH root address so the
+    /// 8-byte BVH header is read at most once per unique address per list.
+    bvh_lens: std::collections::HashMap<
+        u64,
+        (usize, usize),
+        std::hash::BuildHasherDefault<AddressHash>,
+    >,
     page_writes: write_pages::Recording,
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
@@ -6224,48 +6230,46 @@ impl HostList {
         }
     }
 
-    /// Keeps a loose in-place window alive for a BVH builder read and reveals
-    /// its lazy pages without heating up to 4 MiB of innocent Pool 15
-    /// neighbors via `Reader::Buffer`.
-    pub(crate) fn defer_bvh_read(
+    /// Keeps a loose in-place window alive for a BVH builder read/write,
+    /// reveals its lazy pages, heats the exact BVH range (`Reader::Structure`)
+    /// so active TLAS/BLAS/scratch stay resident in VRAM without smearing 4 MiB
+    /// of neighboring textures, and notifies `um::residency::card_writes` before
+    /// submit — without entering `PLACED_WRITES`. Caches `(write_len, heat_len)`
+    /// per address on the list so header probes run at most once per address.
+    /// Returns the resolved `write_len`.
+    pub(crate) fn defer_bvh(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
-        address: usize,
-        len: usize,
-    ) {
-        if len == 0 {
-            return;
-        }
+        address: u64,
+        read: bool,
+        write: bool,
+        resolve: impl FnOnce() -> (u64, u64),
+    ) -> u64 {
         let mut deferred = self.deferred();
+        let (write_len, heat_len) = *deferred.bvh_lens.entry(address).or_insert_with(|| {
+            let (w, h) = resolve();
+            (w as usize, h as usize)
+        });
+        if write_len == 0 {
+            return 0;
+        }
         deferred.hold_placed(shadow.clone());
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            crate::um::lazy::want(address, len, crate::um::lazy::Who::Buffer);
+        let addr = address as usize;
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, addr, write_len);
+        if read && deferred.refreshed.insert(key) {
+            crate::um::lazy::want(addr, write_len, crate::um::lazy::Who::Buffer);
+            if heat_len != 0 {
+                crate::um::heat_from(addr, heat_len, crate::um::Reader::Structure);
+            }
         }
-    }
-
-    /// Records a BVH builder write to a loose in-place window outside title
-    /// buffer objects: keeps the placed buffer alive, reveals its lazy pages,
-    /// and notifies `um::residency::card_writes` before submit — without
-    /// heating innocent neighbor pages via `Reader::PlacedWrite` (live BVHs
-    /// are heated at exact length by `memory::warm`) and without entering
-    /// `PLACED_WRITES` (the builder never writes textures or descriptor heaps).
-    pub(crate) fn defer_bvh_write(
-        &self,
-        shadow: &std::sync::Arc<crate::shadow::Shadow>,
-        address: usize,
-        len: usize,
-    ) {
-        if len == 0 {
-            return;
+        if write && deferred.gpu_written.insert(key) {
+            crate::um::lazy::want(addr, write_len, crate::um::lazy::Who::CardWrite);
+            if heat_len != 0 {
+                crate::um::heat_from(addr, heat_len, crate::um::Reader::Structure);
+            }
+            deferred.bvh_writes.push((addr, addr + write_len));
         }
-        let mut deferred = self.deferred();
-        deferred.hold_placed(shadow.clone());
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.gpu_written.insert(key) {
-            crate::um::lazy::want(address, len, crate::um::lazy::Who::CardWrite);
-            deferred.bvh_writes.push((address, address + len));
-        }
+        write_len as u64
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
