@@ -11,17 +11,16 @@ const WHOLE: usize = 64 << 20;
 const READ: usize = 4096;
 const PROBATION: u8 = 10;
 const WARM: u8 = 2;
-/// Sustained GPU-read ticks (1.6 s) required before moving a `card_written`
-/// page whole to VRAM, so transient Pool 15 pages the CPU reads right after
-/// creation stay in RAM instead of triggering whole-up + `DOWN_TOUCHED` churn,
-/// while persistent live RT BVHs promote fast at `MOST = 384`.
-const WARM_WRITTEN: u8 = 8;
+/// Sustained GPU-read ticks (0.8 s) required before moving a `card_written`
+/// page whole to VRAM: filters out 1-frame transient scratch/upload writes
+/// while ramping live RT BVH pools quickly (`BATCH = 64`, `MOST = 512`).
+const WARM_WRITTEN: u8 = 4;
 const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
 const RUN: usize = 16;
 const WAVE: u64 = 5;
-const MOST: usize = 384;
-const RETIRES: usize = 48;
+const MOST: usize = 512;
+const RETIRES: usize = 96;
 const VIEWS: usize = 4;
 const MOST_POOLS: usize = 255;
 
@@ -35,11 +34,23 @@ const STRIKES: u8 = 0xf0;
 /// stopped at 51 s and CPU-touched pages thrashed up and down forever
 /// (upstream `7910104`).
 const SETTLED: u8 = 4;
+/// Strikes after which a `card_written` page stays in RAM instead of moving
+/// whole to VRAM: 2 lets one-shot CPU-read BVH pages recover into VRAM after
+/// surviving 6 s of quiet + watch probation (`4 s` quiet + `2 s` retired),
+/// while genuinely CPU-active pages take their second strike during watch
+/// probation without ever moving to VRAM a second time.
+const WRITTEN_SETTLED: u8 = 2;
 
 /// Whether a page's accumulated CPU-touch strikes have reached [`SETTLED`],
 /// keeping it in RAM permanently.
 fn settled_strikes(flags: u8) -> bool {
     (flags & STRIKES) >> 4 >= SETTLED
+}
+
+/// Whether a `card_written` page's accumulated CPU-touch strikes have reached
+/// [`WRITTEN_SETTLED`], keeping it off whole-page VRAM moves.
+fn written_settled_strikes(flags: u8) -> bool {
+    (flags & STRIKES) >> 4 >= WRITTEN_SETTLED
 }
 
 const UP: usize = 0;
@@ -1168,11 +1179,11 @@ fn tick(ticks: u64) {
                 // 17 to 38 ms at the longest in 20 of 27 windows of 5 s with
                 // 553 such pages going up in two minutes (run
                 // `play-20261202-203523`). Require sustained GPU reads
-                // (`WARM_WRITTEN`) before moving whole, and keep struck pages
-                // in memory.
+                // (`WARM_WRITTEN`) before moving whole, and keep repeatedly
+                // CPU-touched pages (`WRITTEN_SETTLED`) in memory.
                 if copies()
                     && card_written(paged, index)
-                    && (flags & STRIKES != 0 || hits < WARM_WRITTEN)
+                    && (written_settled_strikes(flags) || hits < WARM_WRITTEN)
                 {
                     hot[HOT_WRITTEN] += 1;
                     continue;
@@ -1325,8 +1336,11 @@ enum MoveKind {
 }
 
 /// Whole-move pages (`Down` and `UpWhole`) whose copies are waited for
-/// together: keeping whole batches at 32 bounds `touch_wait` and `settle`.
-const BATCH: usize = 32;
+/// together: 64 pages (4 MiB) doubles Pool 15 RT BVH promotion throughput and
+/// halves full-GPU-draining RADV swap submits now that all RADV `um->lock`
+/// syscall holds (`frames`, `settle`, `trim`, aperture `GEM_VA`, `mprotect`)
+/// run outside `um->lock`.
+const BATCH: usize = 64;
 
 /// Zero-stall replica promotion batch size (`UpCopy`): replicas never mark
 /// pages `MOVING` and never block CPU touches, so 64 pages per copy submit
@@ -1853,7 +1867,9 @@ pub(super) fn line() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ON_CARD, RETIRED, SETTLED, settled_strikes};
+    use super::{
+        ON_CARD, RETIRED, SETTLED, WRITTEN_SETTLED, settled_strikes, written_settled_strikes,
+    };
 
     #[test]
     fn four_strikes_settle_a_page_in_ram() {
@@ -1863,6 +1879,17 @@ mod tests {
         for strikes in SETTLED..=15 {
             assert!(settled_strikes(strikes << 4));
             assert!(settled_strikes((strikes << 4) | RETIRED));
+        }
+    }
+
+    #[test]
+    fn two_strikes_settle_a_written_page_in_ram() {
+        for strikes in 0..WRITTEN_SETTLED {
+            assert!(!written_settled_strikes((strikes << 4) | ON_CARD | RETIRED));
+        }
+        for strikes in WRITTEN_SETTLED..=15 {
+            assert!(written_settled_strikes(strikes << 4));
+            assert!(written_settled_strikes((strikes << 4) | RETIRED));
         }
     }
 }
