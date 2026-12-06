@@ -314,7 +314,7 @@ index 0000000..fbe1bd1
 +
 +#endif
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
-index ea78270..4e2c18d 100644
+index ea78270..164f438 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
 @@ -14,6 +14,7 @@
@@ -346,7 +346,7 @@ index ea78270..4e2c18d 100644
  
        if ((bo_flags & RADEON_FLAG_GL2_BYPASS) && ws->info.gfx_level >= GFX9)
           flags |= AMDGPU_VM_MTYPE_UC;
-@@ -348,6 +352,2340 @@ radv_amdgpu_global_bo_list_del(struct radv_amdgpu_winsys *ws, struct radv_amdgpu
+@@ -348,6 +352,2409 @@ radv_amdgpu_global_bo_list_del(struct radv_amdgpu_winsys *ws, struct radv_amdgpu
     u_rwlock_wrunlock(&ws->global_bo_list.lock);
  }
  
@@ -363,7 +363,7 @@ index ea78270..4e2c18d 100644
 +#define RADV_AMDGPU_UM_BIG_SLOT_SIZE      (2ull << 20)
 +/* Frames kept for later moves, per kind: VRAM ones are made with a clear that stalls CPU faults (see
 + * radv_amdgpu_um_frame_take); both kinds take a GEM_CREATE and a GEM_CLOSE on the shared reservation. */
-+#define RADV_AMDGPU_UM_FREE_VRAM 256u
++#define RADV_AMDGPU_UM_FREE_VRAM 1024u
 +#define RADV_AMDGPU_UM_FREE_GTT  1024u
 +
 +struct radv_amdgpu_um_alias {
@@ -522,6 +522,7 @@ index ea78270..4e2c18d 100644
 +   um = calloc(1, sizeof(*um));
 +   if (um) {
 +      simple_mtx_init(&um->lock, mtx_plain);
++      simple_mtx_init(&um->flush_lock, mtx_plain);
 +      u_rwlock_init(&um->bo_lock);
 +      um->refcount = 1;
 +      um->cookie = cookie;
@@ -603,6 +604,7 @@ index ea78270..4e2c18d 100644
 +      ac_drm_cs_ctx_free(ws->dev, um->move_ctx);
 +   }
 +   simple_mtx_destroy(&um->move_lock);
++   simple_mtx_destroy(&um->flush_lock);
 +   simple_mtx_destroy(&um->lock);
 +   u_rwlock_destroy(&um->bo_lock);
 +   free(um->bos);
@@ -759,12 +761,13 @@ index ea78270..4e2c18d 100644
 +                           uint64_t base_va, uint64_t offset, uint64_t size, uint32_t ops)
 +{
 +   const uint32_t zero_handle = radv_amdgpu_winsys_bo(um->zero_bo)->bo_handle;
++   const uint64_t va_flags = um->flush_delay ? AMDGPU_VM_DELAY_UPDATE : 0;
 +
 +   while (size > 0) {
 +      const uint64_t within = offset % RADV_AMDGPU_UM_ZERO_SIZE;
 +      const uint64_t chunk = MIN2(size, RADV_AMDGPU_UM_ZERO_SIZE - within);
 +      int r = radv_amdgpu_bo_va_op(ws, zero_handle, within, chunk, base_va + offset, RADEON_FLAG_READ_ONLY,
-+                                   0, ops);
++                                   va_flags, ops);
 +      if (r)
 +         return r;
 +
@@ -776,12 +779,14 @@ index ea78270..4e2c18d 100644
 +}
 +
 +static int
-+radv_amdgpu_um_bo_va(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *bo, uint64_t bo_offset,
-+                     uint64_t size, uint64_t va)
++radv_amdgpu_um_bo_va(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_um *um, struct radv_amdgpu_winsys_bo *bo,
++                     uint64_t bo_offset, uint64_t size, uint64_t va)
 +{
++   const uint64_t va_flags = um->flush_delay ? AMDGPU_VM_DELAY_UPDATE : 0;
++
 +   if (!bo->um_paged)
-+      return radv_amdgpu_bo_va_op(ws, bo->bo_handle, bo_offset, size, va, bo->flags & RADEON_FLAG_GL2_BYPASS, 0,
-+                                  AMDGPU_VA_OP_REPLACE);
++      return radv_amdgpu_bo_va_op(ws, bo->bo_handle, bo_offset, size, va, bo->flags & RADEON_FLAG_GL2_BYPASS,
++                                  va_flags, AMDGPU_VA_OP_REPLACE);
 +
 +   const uint64_t grain = 1ull << bo->um_grain;
 +   int result = 0;
@@ -790,7 +795,7 @@ index ea78270..4e2c18d 100644
 +      const uint64_t within = (bo_offset + done) & (grain - 1);
 +      const uint64_t n = MIN2(size - done, grain - within);
 +      const uint32_t handle = bo->um_page_rep[page].handle ? bo->um_page_rep[page].handle : bo->um_page_handles[page];
-+      int r = radv_amdgpu_bo_va_op(ws, handle, within, n, va + done, 0, 0, AMDGPU_VA_OP_REPLACE);
++      int r = radv_amdgpu_bo_va_op(ws, handle, within, n, va + done, 0, va_flags, AMDGPU_VA_OP_REPLACE);
 +      if (r)
 +         result = r;
 +      done += n;
@@ -805,7 +810,7 @@ index ea78270..4e2c18d 100644
 +   if (!bo)
 +      return radv_amdgpu_um_mirror_zero(ws, um, base_va, offset, size, AMDGPU_VA_OP_REPLACE);
 +
-+   return radv_amdgpu_um_bo_va(ws, bo, bo_offset, size, base_va + offset);
++   return radv_amdgpu_um_bo_va(ws, um, bo, bo_offset, size, base_va + offset);
 +}
 +
 +static struct radv_amdgpu_um_range
@@ -1261,20 +1266,64 @@ index ea78270..4e2c18d 100644
 +   if (!um || !p_atomic_read(&um->dirty_count))
 +      return;
 +
-+   radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_FLUSH);
-+   radv_amdgpu_um_flush_locked(ws, um);
-+   if (um->keep) {
-+      const int64_t now = os_time_get_nano();
-+      if (now - um->counted > 10000000000ll) {
-+         um->counted = now;
-+         fprintf(stderr,
-+                 "radv/amdgpu: unified memory on the card: %" PRIu64 " ranges written, %" PRIu64
-+                 " already there, %" PRIu64 " unmaps left as they were, %" PRIu64 " maps not shown, %" PRIu64
-+                 " of them shown when read\n",
-+                 um->counts[0], um->counts[1], um->counts[2], um->counts[3], um->counts[4]);
++   simple_mtx_lock(&um->flush_lock);
++   for (;;) {
++      radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_FLUSH);
++      const uint32_t count = um->dirty_count;
++      if (!count) {
++         radv_amdgpu_um_unlock(um);
++         break;
 +      }
++      qsort(um->dirty, count, sizeof(*um->dirty), radv_amdgpu_um_range_cmp);
++      uint32_t merged = 0;
++      for (uint32_t i = 0; i < count; i++) {
++         if (merged && um->dirty[i].start <= um->dirty[merged - 1].end) {
++            um->dirty[merged - 1].end = MAX2(um->dirty[merged - 1].end, um->dirty[i].end);
++         } else {
++            um->dirty[merged++] = um->dirty[i];
++         }
++      }
++      /* Flush at most 16 MiB (256 pages) per um->lock hold using AMDGPU_VM_DELAY_UPDATE
++       * so the upcoming CS submit commits all PTE updates in one coalesced VM job without
++       * blocking CPU page faults on um->lock for tens or thousands of ms. */
++      uint64_t budget = 256ull << 16;
++      uint32_t done_idx = 0;
++      um->flush_delay = true;
++      while (done_idx < merged && budget > 0) {
++         const uint64_t s = um->dirty[done_idx].start;
++         const uint64_t e = um->dirty[done_idx].end;
++         if (e - s > budget) {
++            const uint64_t cut = s + budget;
++            radv_amdgpu_um_flush_range(ws, um, s, cut);
++            um->dirty[done_idx].start = cut;
++            budget = 0;
++         } else {
++            radv_amdgpu_um_flush_range(ws, um, s, e);
++            budget -= (e - s);
++            done_idx++;
++         }
++      }
++      um->flush_delay = false;
++      const uint32_t left = merged - done_idx;
++      if (left && done_idx)
++         memmove(um->dirty, um->dirty + done_idx, left * sizeof(*um->dirty));
++      p_atomic_set(&um->dirty_count, left);
++      if (!left && um->keep) {
++         const int64_t now = os_time_get_nano();
++         if (now - um->counted > 10000000000ll) {
++            um->counted = now;
++            fprintf(stderr,
++                    "radv/amdgpu: unified memory on the card: %" PRIu64 " ranges written, %" PRIu64
++                    " already there, %" PRIu64 " unmaps left as they were, %" PRIu64 " maps not shown, %" PRIu64
++                    " of them shown when read\n",
++                    um->counts[0], um->counts[1], um->counts[2], um->counts[3], um->counts[4]);
++         }
++      }
++      radv_amdgpu_um_unlock(um);
++      if (!left)
++         break;
 +   }
-+   radv_amdgpu_um_unlock(um);
++   simple_mtx_unlock(&um->flush_lock);
 +}
 +
 +static struct radv_amdgpu_um_alias *
@@ -1357,6 +1406,7 @@ index ea78270..4e2c18d 100644
 +   frame->size = bytes;
 +   frame->map = map.out.addr_ptr;
 +   frame->va = 0;
++   frame->retire_seq = 0;
 +   frame->card = card;
 +   radv_amdgpu_um_frame_track(ws, bytes, card, true);
 +   return true;
@@ -1373,6 +1423,7 @@ index ea78270..4e2c18d 100644
 +   for (uint32_t i = um->free_count; i > 0; i--) {
 +      if (um->free_frames[i - 1].card == card && um->free_frames[i - 1].size == bytes) {
 +         *frame = um->free_frames[i - 1];
++         frame->retire_seq = 0;
 +         um->free_frames[i - 1] = um->free_frames[--um->free_count];
 +         um->free_kind[card]--;
 +         if (card)
@@ -1841,7 +1892,11 @@ index ea78270..4e2c18d 100644
 +      rep->handle = 0;
 +      radv_amdgpu_um_reshow_pool(ws, um, pool, &move, 1);
 +      um->card_bytes -= move.to.size;
-+      radv_amdgpu_um_frame_keep(um, &move.to);
++      /* Wait for at least one subsequent move submit (whose anchor_va delayed update drains
++       * all earlier title submits in this VM) before GEM_CLOSE can ever free this replica BO. */
++      struct radv_amdgpu_um_frame kept = move.to;
++      kept.retire_seq = p_atomic_read(&um->move_seq) + 1;
++      radv_amdgpu_um_frame_keep(um, &kept);
 +      um->collapsed++;
 +      count++;
 +   }
@@ -2123,28 +2178,41 @@ index ea78270..4e2c18d 100644
 + * new frame read-write in its pool window and gives back the frames the pages left. Only the caller waits; title
 + * threads wait only for a page they map with CPU access. Every 10 s it tells where moves spent their time. Called
 + * with um->move_lock held. */
++static void
++radv_amdgpu_um_trim_free_frames(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_um *um)
++{
++   /* Trim frames kept past RADV_AMDGPU_UM_FREE_* ONLY after in-flight copies have
++    * settled, oldest-first, and never closing a collapsed replica BO until a subsequent
++    * move submit (retire_seq) has drained earlier title submits in the VM. */
++   if (um->free_kind[0] <= RADV_AMDGPU_UM_FREE_GTT && um->free_kind[1] <= RADV_AMDGPU_UM_FREE_VRAM)
++      return;
++   const uint64_t done = p_atomic_read(&um->move_done_seq);
++   radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_SETTLE);
++   for (uint32_t i = 0; i < um->free_count;) {
++      const struct radv_amdgpu_um_frame frame = um->free_frames[i];
++      if (um->free_kind[frame.card] <= (frame.card ? RADV_AMDGPU_UM_FREE_VRAM : RADV_AMDGPU_UM_FREE_GTT) ||
++          frame.retire_seq > done) {
++         i++;
++         continue;
++      }
++      um->free_frames[i] = um->free_frames[--um->free_count];
++      um->free_kind[frame.card]--;
++      if (frame.card)
++         um->free_card_bytes -= frame.size;
++      radv_amdgpu_um_frame_close(ws, um, &frame);
++   }
++   radv_amdgpu_um_unlock(um);
++}
++
 +static void __attribute__((noinline))
 +radv_amdgpu_um_settle(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_um *um, bool wait)
 +{
-+   /* Frames kept past the counts kept (radv_amdgpu_um_frame_keep) are closed here, where the aperture may change. */
-+   if (um->free_kind[0] > RADV_AMDGPU_UM_FREE_GTT || um->free_kind[1] > RADV_AMDGPU_UM_FREE_VRAM) {
-+      radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_SETTLE);
-+      for (uint32_t i = um->free_count; i > 0; i--) {
-+         const struct radv_amdgpu_um_frame frame = um->free_frames[i - 1];
-+         if (um->free_kind[frame.card] <= (frame.card ? RADV_AMDGPU_UM_FREE_VRAM : RADV_AMDGPU_UM_FREE_GTT))
-+            continue;
-+         um->free_frames[i - 1] = um->free_frames[--um->free_count];
-+         um->free_kind[frame.card]--;
-+         if (frame.card)
-+            um->free_card_bytes -= frame.size;
-+         radv_amdgpu_um_frame_close(ws, um, &frame);
-+      }
-+      radv_amdgpu_um_unlock(um);
-+   }
 +   /* (A copy for a page that keeps its own frame retires nothing, and is waited for all the same: title submits
 +    * carry it as a dependency until it is known done.) */
-+   if (!um->retiring_count && p_atomic_read(&um->move_seq) <= p_atomic_read(&um->move_done_seq))
++   if (!um->retiring_count && p_atomic_read(&um->move_seq) <= p_atomic_read(&um->move_done_seq)) {
++      radv_amdgpu_um_trim_free_frames(ws, um);
 +      return;
++   }
 +   const int64_t t = os_time_get_nano();
 +   if (wait)
 +      radv_amdgpu_um_wait_done(ws, um, p_atomic_read(&um->move_seq), "settle");
@@ -2167,6 +2235,7 @@ index ea78270..4e2c18d 100644
 +   }
 +   um->retiring_count = 0;
 +   radv_amdgpu_um_unlock(um);
++   radv_amdgpu_um_trim_free_frames(ws, um);
 +
 +   if (now - um->move_reported >= 10000000000ll) {
 +      const double ms = 1e-6;
@@ -2630,7 +2699,7 @@ index ea78270..4e2c18d 100644
 +        alias; alias = radv_amdgpu_um_next_overlap(alias, end)) {
 +      const uint64_t from = MAX2(start, alias->start);
 +      const uint64_t to = MIN2(end, alias->start + alias->size);
-+      int r = radv_amdgpu_um_bo_va(ws, alias->bo, alias->bo_offset + (from - alias->start), to - from,
++      int r = radv_amdgpu_um_bo_va(ws, um, alias->bo, alias->bo_offset + (from - alias->start), to - from,
 +                                   va + (from - start));
 +      if (r) {
 +         fprintf(stderr, "radv/amdgpu: Failed to fill a unified memory mirror (%d).\n", r);
@@ -2687,7 +2756,7 @@ index ea78270..4e2c18d 100644
  static void
  radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
  {
-@@ -355,6 +2693,11 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
+@@ -355,6 +2762,11 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
     struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
     int r;
  
@@ -2699,7 +2768,7 @@ index ea78270..4e2c18d 100644
     r = radv_amdgpu_virtual_bo_clear_mapping(ws, bo);
     if (r) {
        fprintf(stderr, "radv/amdgpu: Failed to clear a PRT VA region (%d).\n", r);
-@@ -377,6 +2720,8 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
+@@ -377,6 +2789,8 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
        return;
     }
  
@@ -2708,7 +2777,7 @@ index ea78270..4e2c18d 100644
     if (bo->cpu_map)
        munmap(bo->cpu_map, bo->base.size);
  
-@@ -567,7 +2912,9 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
+@@ -567,7 +2981,9 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
     bo->va_handle = va_handle;
  
     request.alloc_size = size;
@@ -2719,7 +2788,7 @@ index ea78270..4e2c18d 100644
  
     if (initial_domain & RADEON_DOMAIN_VRAM) {
        request.preferred_heap |= AMDGPU_GEM_DOMAIN_VRAM;
-@@ -815,6 +3162,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
+@@ -815,6 +3231,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
      */
     *out_bo = NULL;
  
@@ -2731,7 +2800,7 @@ index ea78270..4e2c18d 100644
     bo = CALLOC_STRUCT(radv_amdgpu_winsys_bo);
     if (!bo)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
-@@ -1212,7 +3564,7 @@ radv_amdgpu_winsys_bo_make_resident(struct radeon_winsys *_ws, struct radeon_win
+@@ -1212,7 +3633,7 @@ radv_amdgpu_winsys_bo_make_resident(struct radeon_winsys *_ws, struct radeon_win
     /* Do not add the BO to the global list if it's a local BO because the
      * kernel maintains a list for us.
      */
@@ -2740,7 +2809,7 @@ index ea78270..4e2c18d 100644
        return VK_SUCCESS;
  
     /* Do not add the BO twice to the global list if the allbos debug
-@@ -1324,6 +3676,8 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
+@@ -1324,6 +3745,8 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
     ws->base.buffer_virtual_bind = radv_amdgpu_winsys_bo_virtual_bind;
     ws->base.buffer_get_flags_from_fd = radv_amdgpu_bo_get_flags_from_fd;
     ws->base.buffer_make_resident = radv_amdgpu_winsys_bo_make_resident;
@@ -2927,7 +2996,7 @@ index 8d06821..7ded882 100644
  
     ws->chain_ib = !BITSET_TEST(debug_flags, RADV_DEBUG_NO_IB_CHAINING);
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
-index bf1236b..771e922 100644
+index bf1236b..9170077 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
 @@ -13,6 +13,7 @@
@@ -2938,7 +3007,7 @@ index bf1236b..771e922 100644
  #include "util/rwlock.h"
  #include "util/simple_mtx.h"
  #include "ac_gpu_info.h"
-@@ -37,6 +38,139 @@ struct radv_amdgpu_alloc_tracker {
+@@ -37,6 +38,142 @@ struct radv_amdgpu_alloc_tracker {
     uint32_t refcount;
  };
  
@@ -2955,6 +3024,7 @@ index bf1236b..771e922 100644
 +   uint32_t size;
 +   uint64_t map;
 +   uint64_t va;
++   uint64_t retire_seq;
 +   bool card;
 +};
 +
@@ -2984,6 +3054,8 @@ index bf1236b..771e922 100644
 +struct radv_amdgpu_um {
 +   struct radv_amdgpu_um *next;
 +   simple_mtx_t lock;
++   simple_mtx_t flush_lock;
++   bool flush_delay;
 +   uint32_t refcount;
 +   uintptr_t cookie;
 +   struct rb_tree aliases;
@@ -3078,7 +3150,7 @@ index bf1236b..771e922 100644
  struct radv_amdgpu_winsys {
     struct radeon_winsys base;
     ac_drm_device *dev;
-@@ -53,6 +187,7 @@ struct radv_amdgpu_winsys {
+@@ -53,6 +190,7 @@ struct radv_amdgpu_winsys {
     uint64_t perftest;
  
     struct radv_amdgpu_alloc_tracker *alloc_tracker;
@@ -3086,6 +3158,15 @@ index bf1236b..771e922 100644
  
     /* Global BO list */
     struct {
+@@ -74,6 +212,8 @@ struct radv_amdgpu_winsys {
+       /* A zero-allocated BO used to map the LOW address space of virtual allocations. */
+       struct radeon_winsys_bo *bo;
+       simple_mtx_t lock;
++   simple_mtx_t flush_lock;
++   bool flush_delay;
+    } null_prt_bug;
+ };
+ 
 diff --git a/src/compiler/nir/nir_lower_memory_model.c b/src/compiler/nir/nir_lower_memory_model.c
 index 4f018f1..4352e8b 100644
 --- a/src/compiler/nir/nir_lower_memory_model.c

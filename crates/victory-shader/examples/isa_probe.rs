@@ -16,6 +16,9 @@ use victory_shader::emit::host::{Host, stub_ps, stub_vs};
 fn main() {
     victory_shader::emit::set_host_max_wave(64);
     victory_shader::emit::set_host_rdna(true);
+    if std::env::var_os("VICTORY_BVH_HARDWARE").is_some_and(|v| v == "1") {
+        victory_shader::emit::set_host_bvh(true);
+    }
     if std::env::var("K_RECORDS").map_or(true, |v| v != "0") {
         let views = 1u32 << 21;
         victory_shader::emit::set_view_heap_limit(views - 1);

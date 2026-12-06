@@ -16,13 +16,17 @@ pub(crate) const ALL_WORK: u8 = SHADERS | COPIES | CLEARS;
 /// - bits 3..6: shader stages with a prior write needing cache visibility (RAW/WAW)
 /// - bit 6: `UNNAMED` (sync outside shaders: copy, resolve, clear, all)
 /// - bit 7: `FINAL` (names indirect arguments final)
+/// - bit 8: `AFTER_COMPUTE` (a waiting barrier in the group targets `COMPUTE_SHADING`)
+/// - bit 9: `AFTER_OTHER` (a waiting barrier in the group targets draws, indirect, all, or none)
 const EXEC_MASK: u16 = SHADERS as u16;
 const WRITE_SHIFT: u32 = 3;
 const WRITE_MASK: u16 = (SHADERS as u16) << WRITE_SHIFT;
 const UNNAMED: u16 = 1 << 6;
 /// A barrier of the group names indirect arguments final ([`finals`]).
 const FINAL: u16 = 1 << 7;
-const ASKED_MASK: u16 = EXEC_MASK | WRITE_MASK | UNNAMED | FINAL;
+const AFTER_COMPUTE: u16 = 1 << 8;
+const AFTER_OTHER: u16 = 1 << 9;
+const ASKED_MASK: u16 = EXEC_MASK | WRITE_MASK | UNNAMED | FINAL | AFTER_COMPUTE | AFTER_OTHER;
 
 const GLOBAL: u32 = 0;
 const TEXTURE: u32 = 1;
@@ -49,7 +53,7 @@ struct Scope {
 pub(crate) struct Asked(u16);
 
 impl Asked {
-    pub(crate) const ALL: Asked = Asked(EXEC_MASK | WRITE_MASK | UNNAMED);
+    pub(crate) const ALL: Asked = Asked(EXEC_MASK | WRITE_MASK | UNNAMED | AFTER_OTHER);
 
     pub(crate) unsafe fn of(count: u32, groups: *const u8) -> Asked {
         if groups.is_null() || count > MOST {
@@ -117,6 +121,14 @@ impl Asked {
     pub(crate) fn named(self) -> bool {
         self.0 & UNNAMED == 0
     }
+
+    /// True when every waiting barrier in the group strictly targets
+    /// `D3D12_BARRIER_SYNC_COMPUTE_SHADING` as its `SyncAfter`, so the host
+    /// barrier can emit `SyncAfter = COMPUTE_SHADING` instead of stalling
+    /// graphics shaders (`ALL_SHADING`).
+    pub(crate) fn compute_only_after(self) -> bool {
+        self.0 & AFTER_COMPUTE != 0 && self.0 & AFTER_OTHER == 0
+    }
 }
 
 /// Whether what comes after `scope`'s barrier may read indirect arguments:
@@ -165,7 +177,7 @@ fn waited(kind: u32, scope: Scope) -> u16 {
         }
     }
     if scope.sync_before & !(DRAWING | COMPUTING | SHADING) != 0 {
-        return EXEC_MASK | WRITE_MASK | UNNAMED;
+        return EXEC_MASK | WRITE_MASK | UNNAMED | AFTER_OTHER;
     }
     let mut stages = 0u16;
     if scope.sync_before & (COMPUTING | SHADING) != 0 {
@@ -177,11 +189,20 @@ fn waited(kind: u32, scope: Scope) -> u16 {
     if scope.sync_before & (PIXEL_DRAW | ALL_SHADING) != 0 {
         stages |= u16::from(DRAWS_PIXEL);
     }
+    // Strictly D3D12_BARRIER_SYNC_COMPUTE_SHADING (0x80) only — any other bit
+    // (including EXECUTE_INDIRECT 0x800, ALL_SHADING, NON_PIXEL_SHADING, DRAW,
+    // or NONE/ALL) conservatively routes to `AFTER_OTHER` (`ALL_SHADING`).
+    const COMPUTE_ONLY_SYNC: u32 = 0x80;
+    let after_bit = if scope.sync_after == COMPUTE_ONLY_SYNC {
+        AFTER_COMPUTE
+    } else {
+        AFTER_OTHER
+    };
     if before_read_only {
         // Pure WAR hazard: execution dependency only (no dirty writes).
-        stages
+        stages | after_bit
     } else {
-        stages | (stages << WRITE_SHIFT)
+        stages | (stages << WRITE_SHIFT) | after_bit
     }
 }
 
@@ -221,9 +242,18 @@ fn sync_before_mask(stages: u8) -> D3D12_BARRIER_SYNC {
 
 #[cfg(windows)]
 pub(crate) fn after(stages: u8) -> D3D12_GLOBAL_BARRIER {
+    after_to(stages, false)
+}
+
+#[cfg(windows)]
+pub(crate) fn after_to(stages: u8, compute_only_after: bool) -> D3D12_GLOBAL_BARRIER {
     D3D12_GLOBAL_BARRIER {
         SyncBefore: sync_before_mask(stages),
-        SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
+        SyncAfter: if compute_only_after {
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING
+        } else {
+            D3D12_BARRIER_SYNC_ALL_SHADING
+        },
         AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
     }
@@ -234,10 +264,14 @@ pub(crate) fn after(stages: u8) -> D3D12_GLOBAL_BARRIER {
 /// (`indirect::floor::floor_sizing`) this runs in 0.173 us for compute (vs
 /// 0.439 us RAW compute and 1.024 us with shared-WB RAM refill).
 #[cfg(windows)]
-pub(crate) fn after_war(stages: u8) -> D3D12_GLOBAL_BARRIER {
+pub(crate) fn after_war_to(stages: u8, compute_only_after: bool) -> D3D12_GLOBAL_BARRIER {
     D3D12_GLOBAL_BARRIER {
         SyncBefore: sync_before_mask(stages),
-        SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
+        SyncAfter: if compute_only_after {
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING
+        } else {
+            D3D12_BARRIER_SYNC_ALL_SHADING
+        },
         AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
         AccessAfter: D3D12_BARRIER_ACCESS_NO_ACCESS,
     }
@@ -265,12 +299,37 @@ pub(crate) const CLAMPED_RENEWED: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
     ),
 };
 
+/// Compute-only UAV visibility barrier: flushes prior compute UAV stores to L2
+/// and invalidates compute SRV/UAV caches without stalling graphics raster/CB/DB.
+#[cfg(windows)]
+pub(crate) const COMPUTE_UAV: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
+    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    AccessAfter: D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+    ),
+};
+
+/// Compute-to-all-shading UAV visibility barrier (when a graphics shader reads
+/// hardware BVH structures written by prior compute builder stages).
+#[cfg(windows)]
+pub(crate) const COMPUTE_TO_ALL_UAV: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
+    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+    SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
+    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    AccessAfter: D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+    ),
+};
+
 /// Release-build counters for title barrier group outcomes:
 /// `[0]` WAR execution-only, `[1]` RAW narrowed by `since_wait`, `[2]` skipped
-/// (nothing ran or dirty), `[3]` full RAW, `[4]` unnamed (legacy UAV).
+/// (nothing ran or dirty), `[3]` full RAW, `[4]` unnamed (legacy UAV),
+/// `[5]` emitted with compute-only `SyncAfter` (subset of WAR/narrowed/RAW).
 #[cfg(windows)]
-static OPT_COUNTS: [std::sync::atomic::AtomicU64; 5] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static OPT_COUNTS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 #[cfg(windows)]
 pub(crate) const OPT_WAR: usize = 0;
@@ -282,6 +341,8 @@ pub(crate) const OPT_SKIPPED: usize = 2;
 pub(crate) const OPT_RAW: usize = 3;
 #[cfg(windows)]
 pub(crate) const OPT_UNNAMED: usize = 4;
+#[cfg(windows)]
+pub(crate) const OPT_COMPUTE_AFTER: usize = 5;
 
 #[cfg(windows)]
 pub(crate) fn count_opt(kind: usize) {
@@ -293,15 +354,16 @@ pub(crate) fn opt_line(frames: f64, compute_joints: f64) {
     let c = OPT_COUNTS
         .each_ref()
         .map(|v| v.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
-    let total: f64 = c.iter().sum();
+    let total: f64 = c[..5].iter().sum();
     if total > 0.0 || compute_joints > 0.0 {
         tracing::info!(
-            "title barrier groups per frame: {total:.0} (WAR exec-only {:.0}, RAW narrowed {:.0}, skipped {:.0}, full RAW {:.0}, unnamed {:.0}); compute-only joints {:.1}",
+            "title barrier groups per frame: {total:.0} (WAR exec-only {:.0}, RAW narrowed {:.0}, skipped {:.0}, full RAW {:.0}, unnamed {:.0}; compute-only after {:.0}); compute-only joints {:.1}",
             c[OPT_WAR],
             c[OPT_NARROWED],
             c[OPT_SKIPPED],
             c[OPT_RAW],
             c[OPT_UNNAMED],
+            c[OPT_COMPUTE_AFTER],
             compute_joints
         );
     }
@@ -485,6 +547,22 @@ mod tests {
         let np = asked(&[[0x2000, 0x1000, 0x10, 0x80]]);
         assert_eq!(np.stages(), COMPUTE | DRAWS_NON_PIXEL);
         assert_eq!(np.writes(), COMPUTE | DRAWS_NON_PIXEL);
+        assert!(!np.compute_only_after());
         assert_eq!(Asked::from_word(np.word()), np);
+        // Compute-only SyncAfter (0x80 -> 0x80) stays compute-only through a word.
+        let cc = asked(&[[0x80, 0x80, 0x10, 0x80]]);
+        assert!(cc.named() && cc.compute_only_after());
+        assert_eq!(Asked::from_word(cc.word()), cc);
+        assert!(Asked::from_word(cc.word()).compute_only_after());
+        // Adding a non-compute SyncAfter barrier widens the whole group.
+        let mixed_after = asked(&[[0x80, 0x80, 0x10, 0x80], [0x80, 0x10, 0x10, 0x80]]);
+        assert!(!mixed_after.compute_only_after());
+        // Read-only no-op barrier with non-compute sync_after does not widen compute-only.
+        let cc_plus_noop = asked(&[[0x80, 0x80, 0x10, 0x80], [0x10, 0x1000, 0x80, 0x80]]);
+        assert!(cc_plus_noop.compute_only_after());
+        // EXECUTE_INDIRECT (0x800) or ALL (0x1) or NONE (0) is never compute-only.
+        assert!(!asked(&[[0x80, 0x800, 0x10, 0x200]]).compute_only_after());
+        assert!(!asked(&[[0x80, 0x1, 0x10, 0x10]]).compute_only_after());
+        assert!(!asked(&[[0x80, 0x0, 0x10, 0x8000_0000]]).compute_only_after());
     }
 }

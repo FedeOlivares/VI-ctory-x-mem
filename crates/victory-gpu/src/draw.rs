@@ -677,11 +677,22 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
-    /// Whether a BVH builder dispatch ran on this list with no intervening
-    /// compute UAV/global barrier yet: the next compute dispatch emits a global
-    /// UAV barrier so back-to-back builder stages (or a consumer after them)
-    /// cannot overlap on header/node-count writes.
-    builder_dirty: bool,
+    /// Page ranges `[first_page, last_page]` (64 KiB pages) written by BVH
+    /// builder dispatches on this list since the last compute barrier/sync.
+    builder_written: Vec<(u64, u64)>,
+    /// Pipeline pointer of the last BVH builder dispatch since the last barrier.
+    builder_last_pipeline: usize,
+    /// True when a BVH builder dispatch ran whose written pages could not be
+    /// bounded via root UAVs (conservative fallback).
+    builder_unknown: bool,
+    /// Level of compute UAV barrier already satisfied on this list with no
+    /// subsequent BVH builder dispatch or copy: `0` none, `1` compute-only
+    /// (`COMPUTE_UAV`), `2` all-shading (`COMPUTE_TO_ALL_UAV`).
+    card_synced: u8,
+    /// Scratch page ranges collected during `bind()` for the upcoming builder
+    /// dispatch's read and write hazard checks.
+    pending_builder_reads: Vec<(u64, u64)>,
+    pending_builder_writes: Vec<(u64, u64)>,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -1767,6 +1778,7 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.clear_builder_hazards(0);
         self.reflection_miss = None;
         self.vertex_set = None;
         self.index_set = None;
@@ -1953,7 +1965,7 @@ impl State {
     /// the views whose addresses it takes (`t`: the ray-tracing structures
     /// it walks).
     fn memory_ready(
-        &self,
+        &mut self,
         list: &HostList,
         t: &crate::pipeline::Translated,
         compute: bool,
@@ -1985,6 +1997,27 @@ impl State {
         for u in &t.host.user_data {
             if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
+            }
+        }
+        if compute && use_ != crate::memory::Use::Reads {
+            for &a in &addresses {
+                if a >= 1 << 32 {
+                    let page = a >> 16;
+                    self.pending_builder_reads.push((page, page));
+                }
+            }
+            for (i, &c) in constants.iter().enumerate() {
+                if let Some(&high) = constants.get(i + 1)
+                    && (1..=0x1F).contains(&high)
+                    && c >= 0x1_0000
+                {
+                    let page = (u64::from(c) | u64::from(high) << 32) >> 16;
+                    self.pending_builder_reads.push((page, page));
+                }
+                if (0x0100_0000..0x2000_0000).contains(&c) {
+                    let page = (u64::from(c) << 8) >> 16;
+                    self.pending_builder_reads.push((page, page));
+                }
             }
         }
         crate::memory::ready(
@@ -2332,6 +2365,10 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        if compute {
+            self.pending_builder_reads.clear();
+            self.pending_builder_writes.clear();
+        }
         CAST_USE.with_borrow_mut(Vec::clear);
         for stage in &p.stages {
             let t = stage.translated();
@@ -2399,15 +2436,14 @@ impl State {
                 let ready = self.memory_ready(list, t, compute, use_);
                 #[cfg(feature = "diagnostics")]
                 BURST_PARTS[1].fetch_add(readying.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                if uses_card {
-                    let barrier = D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        ..Default::default()
-                    };
-                    // SAFETY: an open list; global UAV barrier flushes BVH builder writes
-                    // before hardware image_bvh64_intersect_ray reads raw title addresses.
-                    unsafe { l.ResourceBarrier(&[barrier]) };
-                    self.builder_dirty = false;
+                let want_sync = if compute { 1 } else { 2 };
+                if uses_card
+                    && (self.card_synced < want_sync
+                        || !self.builder_written.is_empty()
+                        || self.builder_unknown)
+                {
+                    emit_compute_uav_barrier(list, !compute);
+                    self.clear_builder_hazards(want_sync);
                 }
                 match ready {
                     Some(ready) => Some(ready),
@@ -2653,7 +2689,7 @@ impl State {
         }
     }
 
-    fn root_writes(&self, list: &HostList, t: &crate::pipeline::Translated, compute: bool) {
+    fn root_writes(&mut self, list: &HostList, t: &crate::pipeline::Translated, compute: bool) {
         let builder = crate::pipeline::is_builder(self.pipeline as This);
         for u in t
             .used
@@ -2672,11 +2708,19 @@ impl State {
                     });
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(address, len, self.pipeline);
-                    let _ = len;
+                    if len != 0 {
+                        self.pending_builder_writes
+                            .push((address >> 16, (address + len - 1) >> 16));
+                    }
                 } else {
+                    let len = shadow.left(address);
                     #[cfg(feature = "diagnostics")]
-                    crate::host::wide_write(address, shadow.left(address), self.pipeline);
-                    shadow.gpu_writes(list, address, shadow.left(address));
+                    crate::host::wide_write(address, len, self.pipeline);
+                    shadow.gpu_writes(list, address, len);
+                    if builder && len != 0 {
+                        self.pending_builder_writes
+                            .push((address >> 16, (address + len - 1) >> 16));
+                    }
                 }
             }
         }
@@ -3267,24 +3311,6 @@ impl State {
             Some(s)
         };
         let builder = crate::pipeline::is_builder(self.pipeline as This);
-        let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
-            if builder && s.in_place() && s.is_window() {
-                let len = list.defer_bvh(s, a, true, writes, || bvh_lengths(a, s));
-                if writes {
-                    #[cfg(feature = "diagnostics")]
-                    crate::host::wide_write(a, len, self.pipeline);
-                }
-                let _ = len;
-                return;
-            }
-            let len = s.left(a);
-            s.refresh(list, a, len);
-            if writes {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(a, len, self.pipeline);
-                s.gpu_writes(list, a, len);
-            }
-        };
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -3323,7 +3349,35 @@ impl State {
             }
         };
         if let Some((a, s)) = &shadow {
-            ready(*a, s);
+            if builder && s.in_place() && s.is_window() {
+                let len = list.defer_bvh(s, *a, true, writes, || bvh_lengths(*a, s));
+                if writes {
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::wide_write(*a, len, self.pipeline);
+                }
+                if len != 0 {
+                    let range = (*a >> 16, (*a + len - 1) >> 16);
+                    self.pending_builder_reads.push(range);
+                    if writes {
+                        self.pending_builder_writes.push(range);
+                    }
+                }
+            } else {
+                let len = s.left(*a);
+                s.refresh(list, *a, len);
+                if writes {
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::wide_write(*a, len, self.pipeline);
+                    s.gpu_writes(list, *a, len);
+                }
+                if builder && len != 0 {
+                    let range = (*a >> 16, (*a + len - 1) >> 16);
+                    self.pending_builder_reads.push(range);
+                    if writes {
+                        self.pending_builder_writes.push(range);
+                    }
+                }
+            }
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
@@ -3401,13 +3455,20 @@ impl State {
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
         if let Some((a, s)) = &shadow {
-            if crate::pipeline::is_builder(self.pipeline as This)
-                && s.in_place()
-                && s.is_window()
-            {
-                let _ = list.defer_bvh(s, *a, true, false, || bvh_lengths(*a, s));
+            let builder = crate::pipeline::is_builder(self.pipeline as This);
+            if builder && s.in_place() && s.is_window() {
+                let len = list.defer_bvh(s, *a, true, false, || bvh_lengths(*a, s));
+                if len != 0 {
+                    self.pending_builder_reads
+                        .push((*a >> 16, (*a + len - 1) >> 16));
+                }
             } else {
-                s.refresh(list, *a, s.left(*a));
+                let len = s.left(*a);
+                s.refresh(list, *a, len);
+                if builder && len != 0 {
+                    self.pending_builder_reads
+                        .push((*a >> 16, (*a + len - 1) >> 16));
+                }
             }
         }
         let handle = host.gpu_handle(index);
@@ -4933,10 +4994,11 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
-        self.flush_builder_barrier(list);
+        let builder = crate::pipeline::is_builder(self.pipeline as This);
+        self.flush_builder_barrier(list, builder);
         unsafe { list.list.Dispatch(x, y, z) };
-        if crate::pipeline::is_builder(self.pipeline as This) {
-            self.builder_dirty = true;
+        if builder {
+            self.record_builder_dispatch();
         }
         #[cfg(feature = "diagnostics")]
         drop(_sample);
@@ -6040,26 +6102,56 @@ impl State {
         }
     }
 
-    /// Emits a global UAV barrier if a prior BVH builder dispatch ran on this
-    /// list with no intervening compute barrier/sync.
-    fn flush_builder_barrier(&mut self, list: &HostList) {
-        if self.builder_dirty {
-            let barrier = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            };
-            // SAFETY: an open list; global UAV barrier separates back-to-back
-            // BVH builder stages (or a consumer dispatch after them) when no
-            // title barrier or pipeline sync ran between them.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
-            self.builder_dirty = false;
+    fn clear_builder_hazards(&mut self, card_synced: u8) {
+        self.builder_written.clear();
+        self.builder_last_pipeline = 0;
+        self.builder_unknown = false;
+        self.card_synced = if card_synced == 0 {
+            0
+        } else {
+            self.card_synced.max(card_synced)
+        };
+    }
+
+    fn record_builder_dispatch(&mut self) {
+        self.card_synced = 0;
+        self.builder_last_pipeline = self.pipeline;
+        if self.pending_builder_writes.is_empty() {
+            self.builder_unknown = true;
+        } else {
+            self.builder_written
+                .extend_from_slice(&self.pending_builder_writes);
+        }
+    }
+
+    /// Emits a compute-only UAV barrier if a prior BVH builder dispatch on this
+    /// list has a potential RAW/WAW hazard with the upcoming dispatch (different
+    /// builder stage, overlapping written pages, unknown write extent, or any
+    /// non-builder consumer). Parallel independent BLAS dispatches of the same
+    /// stage with disjoint pages overlap freely across CUs without stalling.
+    fn flush_builder_barrier(&mut self, list: &HostList, is_builder: bool) {
+        if self.builder_written.is_empty() && !self.builder_unknown {
+            return;
+        }
+        let needed = !is_builder
+            || builder_needs_barrier(
+                self.builder_last_pipeline,
+                self.pipeline,
+                self.builder_unknown,
+                &self.builder_written,
+                &self.pending_builder_reads,
+                &self.pending_builder_writes,
+            );
+        if needed {
+            emit_compute_uav_barrier(list, false);
+            self.clear_builder_hazards(1);
         }
     }
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
         self.window = None;
-        self.builder_dirty = false;
+        self.clear_builder_hazards(0);
         if self.batch.take().is_some() {
             crate::indirect::batch::count(crate::indirect::batch::BY_COPY);
         }
@@ -6067,7 +6159,7 @@ impl State {
 
     pub(crate) fn synced(&mut self, stages: u8) {
         if stages & crate::waits::COMPUTE != 0 {
-            self.builder_dirty = false;
+            self.clear_builder_hazards(2);
         }
         if self.batch.as_ref().is_some_and(|b| b.wrote & stages != 0) {
             self.batch = None;
@@ -6075,16 +6167,20 @@ impl State {
         }
     }
 
-    /// A title barrier group waits for `stages`; `finals` if it names
-    /// indirect arguments final ([`crate::waits::Asked::finals`]). The open
-    /// batch ends if shaders that can store ran in those stages since its
-    /// pass (its records may be others from here on); with
-    /// `VICTORY_BATCH_FINAL=1` only at a group that names arguments final
-    /// ([`crate::indirect::batch::final_only`]).
-    pub(crate) fn group_synced(&mut self, stages: u8, finals: bool) {
+    /// A title barrier group waits for `stages`; `writes` are the stages with a
+    /// real RAW/WAW memory barrier; `finals` if it names indirect arguments
+    /// final ([`crate::waits::Asked::finals`]); `compute_only_after` if only
+    /// compute consumers were synced.
+    pub(crate) fn group_synced(
+        &mut self,
+        stages: u8,
+        writes: u8,
+        finals: bool,
+        compute_only_after: bool,
+    ) {
         use crate::indirect::batch;
-        if stages & crate::waits::COMPUTE != 0 {
-            self.builder_dirty = false;
+        if writes & crate::waits::COMPUTE != 0 {
+            self.clear_builder_hazards(if compute_only_after { 1 } else { 2 });
         }
         if self.batch.as_ref().is_some_and(|b| b.wrote & stages != 0) {
             let ends = finals || !batch::final_only();
@@ -6182,8 +6278,9 @@ impl State {
         );
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
+        let builder = kind == DISPATCH && crate::pipeline::is_builder(self.pipeline as This);
         if kind == DISPATCH {
-            self.flush_builder_barrier(list);
+            self.flush_builder_barrier(list, builder);
         }
         unsafe {
             list.list.ExecuteIndirect(
@@ -6195,8 +6292,8 @@ impl State {
                 counter.map_or(0, |c| c.1),
             )
         };
-        if kind == DISPATCH && crate::pipeline::is_builder(self.pipeline as This) {
-            self.builder_dirty = true;
+        if builder {
+            self.record_builder_dispatch();
         }
         #[cfg(feature = "diagnostics")]
         drop(_sample);
@@ -7256,61 +7353,165 @@ fn rt_indirect_needs_fresh_batch(in_place: bool, is_rt_dispatch: bool, batch_wro
     in_place && is_rt_dispatch && batch_wrote
 }
 
+#[cfg(windows)]
+fn emit_compute_uav_barrier(list: &HostList, all_shading: bool) {
+    if crate::waits::precise()
+        && let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>()
+    {
+        let barrier = if all_shading {
+            &crate::waits::COMPUTE_TO_ALL_UAV
+        } else {
+            &crate::waits::COMPUTE_UAV
+        };
+        // SAFETY: an open command list with Enhanced Barriers supported.
+        unsafe { crate::waits::record(&list7, barrier) };
+        list.waited_mem_for(crate::waits::COMPUTE, !all_shading);
+        return;
+    }
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        ..Default::default()
+    };
+    // SAFETY: an open command list; fallback when Enhanced Barriers unavailable.
+    unsafe { list.list.ResourceBarrier(&[barrier]) };
+    list.waited_mem(crate::waits::COMPUTE);
+}
+
+fn builder_needs_barrier(
+    last_pipeline: usize,
+    pipeline: usize,
+    unknown: bool,
+    written: &[(u64, u64)],
+    reads: &[(u64, u64)],
+    writes: &[(u64, u64)],
+) -> bool {
+    if unknown || last_pipeline != pipeline {
+        return true;
+    }
+    let overlaps = |a: (u64, u64), b: (u64, u64)| a.0 <= b.1 && b.0 <= a.1;
+    reads
+        .iter()
+        .chain(writes.iter())
+        .any(|&r| written.iter().any(|&w| overlaps(r, w)))
+}
+
 /// Returns `(write_len, heat_len)` for a loose Pool 15 BVH builder access:
-/// - `write_len` covers the exact packed BLAS when packed (avoiding collapsing
-///   replicas on 4 MiB of neighboring streamed textures), or `structure.max(window_left)`
-///   for unpacked dynamic builds so cross-boundary replicas are still collapsed.
-/// - `heat_len` keeps exact packed/built BVH structures AND fresh dynamic
-///   TLAS/BLAS/scratch builds (up to 1 MiB before their header exists) hot in
-///   VRAM via `Reader::Structure`, without heating 3–4 MiB of innocent texture
-///   neighbors.
-fn bvh_lengths_from(packed: Option<u64>, structure: Option<u64>, window_left: u64) -> (u64, u64) {
-    const UNINIT_HEAT_CAP: u64 = 1 << 20;
+/// - `packed = Some(len)`: exact packed BLAS size for both write and heat.
+/// - `structure = Some(len)`: exact built BVH/TLAS size for both write and heat
+///   (avoids smearing `card_writes` across 3–4 MiB of neighboring textures).
+/// - Unaligned (`address & 0xFF != 0`): counters / size slots (never a BVH),
+///   bounded to 1 page (`64 KiB`) with zero neighbor heat.
+/// - Fresh 256B-aligned uninitialized build/scratch (`None, None`): caps write
+///   tracking to `512 KiB` and heat to `256 KiB` (`VIEW`) until the header is
+///   written; late-arriving packed BLASes still get exact `card_writes` via
+///   `Memory::land()`.
+fn bvh_lengths_from(
+    address: u64,
+    packed: Option<u64>,
+    structure: Option<u64>,
+    window_left: u64,
+) -> (u64, u64) {
+    const COUNTER_CAP: u64 = 64 << 10;
+    const UNINIT_WRITE_CAP: u64 = 512 << 10;
+    const UNINIT_HEAT_CAP: u64 = 256 << 10;
     if let Some(len) = packed {
         return (len, len);
     }
-    let write_len = structure.map_or(window_left, |len| len.max(window_left));
-    let heat_len = structure.unwrap_or_else(|| window_left.min(UNINIT_HEAT_CAP));
-    (write_len, heat_len)
+    if let Some(len) = structure {
+        return (len, len);
+    }
+    if address & 0xFF != 0 {
+        return (window_left.min(COUNTER_CAP), 0);
+    }
+    (
+        window_left.min(UNINIT_WRITE_CAP),
+        window_left.min(UNINIT_HEAT_CAP),
+    )
 }
 
 fn bvh_lengths(address: u64, shadow: &crate::shadow::Shadow) -> (u64, u64) {
     let (packed, structure) = crate::memory::bvh_header_bytes(address);
-    bvh_lengths_from(packed, structure, shadow.left(address))
+    bvh_lengths_from(address, packed, structure, shadow.left(address))
 }
 
 #[cfg(test)]
 mod rt_tests {
-    use super::{bvh_lengths_from, rt_indirect_needs_fresh_batch};
+    use super::{builder_needs_barrier, bvh_lengths_from, rt_indirect_needs_fresh_batch};
 
     #[test]
     fn bvh_write_len_prefers_exact_packed_size_and_covers_cross_boundary_structures() {
-        // Small packed BLAS (64 KiB) inside a 4 MiB loose window: exact 64 KiB
-        // for both write and heat, NOT the 3.5 MiB tail of neighboring textures.
+        let aligned = 0x10_0000_0100u64;
+        // Small packed BLAS (64 KiB) inside a 4 MiB loose window: exact 64 KiB.
         assert_eq!(
-            bvh_lengths_from(Some(64 << 10), Some(64 << 10), 3584 << 10),
+            bvh_lengths_from(aligned, Some(64 << 10), Some(64 << 10), 3584 << 10),
             (64 << 10, 64 << 10)
         );
         // Packed BLAS crossing the 4 MiB loose-window boundary: covers full BLAS.
         assert_eq!(
-            bvh_lengths_from(Some(512 << 10), Some(512 << 10), 128 << 10),
+            bvh_lengths_from(aligned, Some(512 << 10), Some(512 << 10), 128 << 10),
             (512 << 10, 512 << 10)
         );
-        // Unpacked dynamic BLAS/TLAS smaller than window tail: conservative write, exact heat.
+        // Unpacked dynamic BLAS/TLAS with valid header: exact structure size (no 4 MiB smear).
         assert_eq!(
-            bvh_lengths_from(None, Some(256 << 10), 2048 << 10),
-            (2048 << 10, 256 << 10)
+            bvh_lengths_from(aligned, None, Some(256 << 10), 2048 << 10),
+            (256 << 10, 256 << 10)
         );
         // Unpacked dynamic BLAS/TLAS crossing window boundary: covers full structure.
         assert_eq!(
-            bvh_lengths_from(None, Some(1024 << 10), 128 << 10),
+            bvh_lengths_from(aligned, None, Some(1024 << 10), 128 << 10),
             (1024 << 10, 1024 << 10)
         );
-        // Fresh uninitialized dynamic build/scratch: conservative write, capped 1 MiB heat.
+        // Unaligned counter / size slot: 64 KiB cap, zero heat.
         assert_eq!(
-            bvh_lengths_from(None, None, 1536 << 10),
-            (1536 << 10, 1024 << 10)
+            bvh_lengths_from(aligned + 8, None, None, 2048 << 10),
+            (64 << 10, 0)
         );
+        // Fresh uninitialized 256B-aligned dynamic build/scratch: 512 KiB write cap, 256 KiB heat cap.
+        assert_eq!(
+            bvh_lengths_from(aligned, None, None, 1536 << 10),
+            (512 << 10, 256 << 10)
+        );
+    }
+
+    #[test]
+    fn builder_barrier_skips_disjoint_same_stage_and_catches_hazards() {
+        let written = [(100, 103), (200, 201)];
+        // Parallel independent BLAS of the same stage on disjoint pages -> skip barrier.
+        assert!(!builder_needs_barrier(
+            0x1111,
+            0x1111,
+            false,
+            &written,
+            &[(300, 302)],
+            &[(400, 401)]
+        ));
+        // Same stage touching overlapping page (e.g. shared scratch) -> barrier needed.
+        assert!(builder_needs_barrier(
+            0x1111,
+            0x1111,
+            false,
+            &written,
+            &[(102, 105)],
+            &[(400, 401)]
+        ));
+        // Switching to next builder stage -> barrier needed even on disjoint root pages.
+        assert!(builder_needs_barrier(
+            0x1111,
+            0x2222,
+            false,
+            &written,
+            &[(300, 302)],
+            &[(400, 401)]
+        ));
+        // Unknown prior write extent -> conservative barrier needed.
+        assert!(builder_needs_barrier(
+            0x1111,
+            0x1111,
+            true,
+            &[],
+            &[(300, 302)],
+            &[(400, 401)]
+        ));
     }
 
     #[test]

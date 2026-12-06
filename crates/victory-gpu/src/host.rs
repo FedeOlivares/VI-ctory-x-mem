@@ -1471,13 +1471,18 @@ pub(crate) struct HostList {
     /// recorder's ([`rec::Rec::hold`]).
     indirect_run: Mutex<Option<crate::indirect::merge::Run>>,
     /// Stages that executed in this list since the last wait covering them
-    /// (initialized to `ALL_WORK` at list start for cross-list safety).
+    /// for all consumers (initialized to `ALL_WORK` at list start for cross-list safety).
     ran: std::sync::atomic::AtomicU8,
+    /// Stages that executed since the last wait covering compute consumers.
+    ran_compute: std::sync::atomic::AtomicU8,
     /// Host occlusion query segments recorded on this list.
     queries: crate::query::OnList,
     /// Stages that may have written since the last memory barrier covering
-    /// them (not cleared by execution-only WAR barriers).
+    /// all consumers (not cleared by execution-only WAR barriers).
     dirty: std::sync::atomic::AtomicU8,
+    /// Stages that may have written since the last memory barrier covering
+    /// compute consumers.
+    dirty_compute: std::sync::atomic::AtomicU8,
     /// Whether this list recorded any copy/resolve/clear since reset (so
     /// `joint()` knows whether a compute part is strictly compute-only).
     had_copies: std::sync::atomic::AtomicBool,
@@ -2683,6 +2688,9 @@ enum Step {
     /// Work that writes host memory only, and the title memory it reads
     /// (from, to; empty for none).
     Host(Box<dyn Fn() + Send>, (usize, usize)),
+    /// Batched submission-time `memory::land` addresses for BVH builder dispatches,
+    /// coalesced so `MEMORY.lock()` is taken once per consecutive group.
+    BvhLand(Vec<u64>),
     /// Brings a texture's staging buffer up to date and uploads it on the
     /// list's prelude when changed: once per submission, whichever lists
     /// sample it, until a `Copy` or `Run` intervenes.
@@ -3420,7 +3428,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         return Some(WHY_READ);
                     }
                 },
-                Step::Refresh(..) | Step::Host(..) => {}
+                Step::Refresh(..) | Step::Host(..) | Step::BvhLand(..) => {}
             }
         }
     }
@@ -4206,8 +4214,10 @@ impl Host {
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 ran: std::sync::atomic::AtomicU8::new(crate::waits::ALL_WORK),
+                ran_compute: std::sync::atomic::AtomicU8::new(crate::waits::ALL_WORK),
                 queries: crate::query::OnList::default(),
                 dirty: std::sync::atomic::AtomicU8::new(crate::waits::ALL_WORK),
+                dirty_compute: std::sync::atomic::AtomicU8::new(crate::waits::ALL_WORK),
                 had_copies: std::sync::atomic::AtomicBool::new(false),
                 title_kind: std::sync::atomic::AtomicU8::new(0),
                 _alive: Counted::new(),
@@ -5327,7 +5337,11 @@ impl HostList {
         crate::query::reset(self);
         self.arena_uses.store(false, Ordering::Release);
         self.ran.store(crate::waits::ALL_WORK, Ordering::Relaxed);
+        self.ran_compute
+            .store(crate::waits::ALL_WORK, Ordering::Relaxed);
         self.dirty.store(crate::waits::ALL_WORK, Ordering::Relaxed);
+        self.dirty_compute
+            .store(crate::waits::ALL_WORK, Ordering::Relaxed);
         self.had_copies.store(false, Ordering::Relaxed);
         // What a list that was not closed still holds back goes with it.
         self.list.forget();
@@ -5401,37 +5415,69 @@ impl HostList {
     /// dirty caches).
     pub(crate) fn ran(&self, stages: u8) {
         self.ran.fetch_or(stages, Ordering::Relaxed);
+        self.ran_compute.fetch_or(stages, Ordering::Relaxed);
         self.dirty.fetch_or(stages, Ordering::Relaxed);
+        self.dirty_compute.fetch_or(stages, Ordering::Relaxed);
         if stages & (crate::waits::COPIES | crate::waits::CLEARS) != 0 {
             self.had_copies.store(true, Ordering::Relaxed);
         }
     }
 
     /// An execution-only WAR barrier drained `stages`: clears in-flight
-    /// execution without clearing `dirty` (caches were not flushed).
-    pub(crate) fn waited_exec(&self, stages: u8) {
-        self.ran.fetch_and(!stages, Ordering::Relaxed);
+    /// execution without clearing `dirty` (caches were not flushed). When
+    /// `compute_only_after` is true, only compute consumers are satisfied;
+    /// draw consumers still see `stages` as needing sync.
+    pub(crate) fn waited_exec_for(&self, stages: u8, compute_only_after: bool) {
+        self.ran_compute.fetch_and(!stages, Ordering::Relaxed);
+        if !compute_only_after {
+            self.ran.fetch_and(!stages, Ordering::Relaxed);
+        }
     }
 
-    /// A memory+execution barrier drained and flushed `stages`.
+    /// A memory+execution barrier drained and flushed `stages`. When
+    /// `compute_only_after` is true, only compute consumers are satisfied.
+    pub(crate) fn waited_mem_for(&self, stages: u8, compute_only_after: bool) {
+        self.ran_compute.fetch_and(!stages, Ordering::Relaxed);
+        self.dirty_compute.fetch_and(!stages, Ordering::Relaxed);
+        if !compute_only_after {
+            self.ran.fetch_and(!stages, Ordering::Relaxed);
+            self.dirty.fetch_and(!stages, Ordering::Relaxed);
+        }
+    }
+
+    /// A memory+execution barrier drained and flushed `stages` for all consumers.
     pub(crate) fn waited_mem(&self, stages: u8) {
-        self.ran.fetch_and(!stages, Ordering::Relaxed);
-        self.dirty.fetch_and(!stages, Ordering::Relaxed);
+        self.waited_mem_for(stages, false);
     }
 
     /// A full wait (`wait_for_all`) drained and flushed all work.
     #[allow(dead_code)]
     pub(crate) fn waited_all(&self) {
         self.ran.store(0, Ordering::Relaxed);
+        self.ran_compute.store(0, Ordering::Relaxed);
         self.dirty.store(0, Ordering::Relaxed);
+        self.dirty_compute.store(0, Ordering::Relaxed);
     }
 
-    /// `(ran, dirty)` stage masks since the last wait.
+    /// `(ran, dirty)` stage masks since the last wait covering all consumers.
     pub(crate) fn since_wait(&self) -> (u8, u8) {
-        (
-            self.ran.load(Ordering::Relaxed),
-            self.dirty.load(Ordering::Relaxed),
-        )
+        self.since_wait_for(false)
+    }
+
+    /// `(ran, dirty)` stage masks since the last wait covering compute
+    /// consumers (`compute_only_after = true`) or all consumers (`false`).
+    pub(crate) fn since_wait_for(&self, compute_only_after: bool) -> (u8, u8) {
+        if compute_only_after {
+            (
+                self.ran_compute.load(Ordering::Relaxed),
+                self.dirty_compute.load(Ordering::Relaxed),
+            )
+        } else {
+            (
+                self.ran.load(Ordering::Relaxed),
+                self.dirty.load(Ordering::Relaxed),
+            )
+        }
     }
 
     /// Notes the title list type this host list records for (0 direct, 2 compute).
@@ -6174,12 +6220,17 @@ impl HostList {
     }
 
     /// Schedules the directory and any new by-address copies in the same
-    /// order as individual refreshes. The directory and existing entries
-    /// stay the same as the by-address table grows.
+    /// order as individual refreshes. In-place unified memory copies only
+    /// need lifetime retention (`hold_placed`) — their pages are requested
+    /// once per frame in `memory.rs`, avoiding per-list 472+ MB bitmap scans
+    /// and bogus residency heat. Empty fallback arenas (`!has_arena_pages`)
+    /// are skipped until a fallback page actually lands in one.
     pub(crate) fn refresh_address_copies(
         &self,
         directory: &std::sync::Arc<crate::shadow::Shadow>,
         copies: &[std::sync::Arc<crate::shadow::Shadow>],
+        arenas: &[(usize, usize)],
+        has_arena_pages: bool,
     ) {
         let mut deferred = self.deferred();
         let first = deferred.address_copies.unwrap_or(0);
@@ -6187,7 +6238,14 @@ impl HostList {
             let (start, len) = directory.span();
             deferred.refresh(directory, start as usize, len as usize);
         }
-        for shadow in &copies[first..] {
+        for (i, shadow) in copies.iter().enumerate().skip(first) {
+            if shadow.in_place() {
+                deferred.hold_placed(shadow.clone());
+                continue;
+            }
+            if !has_arena_pages && arenas.iter().any(|&(n, _)| n == i) {
+                continue;
+            }
             let (start, len) = shadow.span();
             deferred.refresh(shadow, start as usize, len as usize);
         }
@@ -6675,6 +6733,18 @@ impl HostList {
             .push(Step::Host(Box::new(work), (0, 0)));
     }
 
+    /// Defers a BVH builder `memory::land(at)` call to submission time,
+    /// coalescing consecutive addresses into a single `Step::BvhLand` batch so
+    /// `MEMORY.lock()` is acquired once instead of once per address.
+    pub(crate) fn defer_bvh_land(&self, at: u64) {
+        let mut deferred = self.deferred();
+        if let Some(Step::BvhLand(addrs)) = deferred.copies.last_mut() {
+            addrs.push(at);
+        } else {
+            deferred.copies.push(Step::BvhLand(vec![at]));
+        }
+    }
+
     /// As [`HostList::defer_host`], for work that reads `len` bytes of title
     /// memory at `from`.
     pub(crate) fn defer_host_read(
@@ -6829,6 +6899,18 @@ impl HostList {
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
                     }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        add(C::Runs, 1);
+                        add(C::RunUs, started.elapsed().as_micros() as u64);
+                    }
+                    continue;
+                }
+                Step::BvhLand(addrs) => {
+                    #[cfg(feature = "diagnostics")]
+                    let started = crate::clock::Instant::now();
+                    let _step = crate::timeline::span("a step of ours");
+                    crate::memory::land_batch(addrs);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);

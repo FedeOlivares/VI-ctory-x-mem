@@ -150,6 +150,9 @@ fn following_cell(page: u64) -> Option<u64> {
 
 const WALKED: usize = 1 << 14;
 const WALKED_FOR: u64 = 900;
+/// Frames before a walked address with no valid BVH header (freed BLAS or
+/// scratch/temp buffer) stops being heated in Pool 15.
+const WALKED_UNINIT_FOR: u64 = 60;
 
 pub(crate) fn in_place() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -469,6 +472,10 @@ impl Memory {
         if !shadow.offset(shadow.span().0).is_multiple_of(4) {
             return None;
         }
+        if shadow.in_place() {
+            let (start, len) = shadow.span();
+            crate::um::lazy::want(start as usize, len as usize, crate::um::lazy::Who::Buffer);
+        }
         self.copies.push(shadow);
         let n = self.copies.len() - 1;
         self.numbers.insert(key, n);
@@ -768,6 +775,11 @@ impl Memory {
     }
 
     fn walks(&mut self, address: u64, built: bool) {
+        // BVH structures are always 256-byte aligned; skip counters/size slots
+        // so they never heat 256 KiB of neighboring Pool 15 pages.
+        if address & 0xFF != 0 {
+            return;
+        }
         let frame = self.frame;
         if let Some(walked) = self.walked.get_mut(&address) {
             walked.frame = frame;
@@ -777,7 +789,7 @@ impl Memory {
         if self.walked.len() >= WALKED {
             return;
         }
-        let len = VIEW;
+        let len = self.structure_len(address).unwrap_or(VIEW);
         crate::um::heat(address, len, crate::um::Reader::Structure);
         self.walked.insert(address, Walked { len, frame, built });
         self.walked_order.push(address);
@@ -799,8 +811,13 @@ impl Memory {
                         if walked.built {
                             walked.frame = frame;
                         }
+                        walked.frame + WALKED_FOR >= frame
+                    } else {
+                        // No valid BVH header (freed/unmapped BLAS or scratch):
+                        // expire promptly instead of heating 256 KiB of reused
+                        // Pool 15 textures for 900 frames (~38 s).
+                        walked.frame + WALKED_UNINIT_FOR >= frame
                     }
-                    walked.frame + WALKED_FOR >= frame
                 }
                 None => false,
             };
@@ -944,7 +961,7 @@ impl Memory {
     /// The bytes of a packed structure title memory has at `address` by now,
     /// and its first two dwords.
     fn packed_at(&self, address: u64) -> Option<(u64, u64)> {
-        if address & 0xFF != 0 {
+        if address & 0xFF != 0 || !crate::texture::gpu_mapped(address as *const u8, 8) {
             return None;
         }
         let mut header = [0u8; 8];
@@ -1389,7 +1406,12 @@ impl Memory {
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
     fn bring_up(&self, list: &HostList) {
-        list.refresh_address_copies(&self.directory.1, &self.copies);
+        list.refresh_address_copies(
+            &self.directory.1,
+            &self.copies,
+            &self.arenas,
+            !self.pages.is_empty(),
+        );
     }
 
     /// Every ten seconds or so, what was used.
@@ -1548,14 +1570,34 @@ fn fill(entry: *mut u32, n: usize, offset: u64) {
 
 /// Reads a single 8-byte BVH header at `address` and returns
 /// `(packed_bytes, structure_bytes)` in one `copy_mapped` call.
+/// Checks `texture::gpu_mapped` first so lazy-unmapped pages skip faulting
+/// through `copy_mapped` -> `read_pieces`.
 pub(crate) fn bvh_header_bytes(address: u64) -> (Option<u64>, Option<u64>) {
-    if address & 0xFF != 0 || !crate::um::covers(address, 8) {
+    if address & 0xFF != 0
+        || !crate::um::covers(address, 8)
+        || !crate::texture::gpu_mapped(address as *const u8, 8)
+    {
         return (None, None);
     }
     let mut header = [0u8; 8];
     crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
     let raw = u64::from_le_bytes(header);
     (packed_len(raw), structure_len_from_header(raw))
+}
+
+/// Submission-time batched landing for all loose BVH builder addresses recorded
+/// on a command list, taking `MEMORY.lock()` once for the whole batch.
+pub(crate) fn land_batch(addresses: &[u64]) {
+    if addresses.is_empty() {
+        return;
+    }
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_mut() else {
+        return;
+    };
+    for &at in addresses {
+        m.land(at);
+    }
 }
 
 /// Byte length of any version-6 BVH structure (packed or unpacked) at
@@ -1755,6 +1797,12 @@ pub(crate) fn ready(
         m.frame = frame;
         m.refused.clear();
         m.named.fill(0);
+        for shadow in &m.copies {
+            if shadow.in_place() {
+                let (start, len) = shadow.span();
+                crate::um::lazy::want(start as usize, len as usize, crate::um::lazy::Who::Buffer);
+            }
+        }
         let timed = crate::texture::action_memory::on().then(crate::clock::Instant::now);
         m.take_faults();
         if let Some(at) = timed {
@@ -1867,11 +1915,7 @@ pub(crate) fn ready(
                 }
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
             }
-            list.defer_host(move || {
-                if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    m.land(at);
-                }
-            });
+            list.defer_bvh_land(at);
             m.bring_up(list);
         }
         if builds
