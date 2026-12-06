@@ -77,6 +77,22 @@ The user plays; the agent arms, marks and analyses.
 
 Output of `run.sh shaders`, `warm` and `play` goes to a file. Take the exit code and the summary lines from it with `tail`, `grep` or `awk`; only figures reach the context.
 
+### Automated benchmark routes (`VICTORY_BENCH_ROUTE`)
+
+Unattended, reproducible benchmarks use `VICTORY_BENCH=nort|rt`, `VICTORY_BENCH_ROUTE=downtown` (one full 2400 m lap takes ~5 min 20 s plus ~30 s warm-up skip → use `VICTORY_BENCH_MINUTES=6`; `drive` is experimental and non-comparable), and **`BENCH_NO_RESTART=1`**:
+
+```sh
+./run.sh play VICTORY_BENCH=nort VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=downtown BENCH_NO_RESTART=1 > local/run/play-bench-nort.log 2>&1
+```
+
+- **Why `BENCH_NO_RESTART=1` matters:** by default, `VICTORY_BENCH` closes the game after `VICTORY_BENCH_MINUTES`, writes `local/benchmark/<ts>-<mode>/bench_stats.txt` + `bench_results.txt` + `screenshot.png`, and then **`run.sh` automatically restarts the game into normal play**. Passing `BENCH_NO_RESTART=1` stops `run.sh` cleanly right after `bench_results.txt` is written.
+- **Standalone routes never auto-close:** running `VICTORY_BENCH_ROUTE=downtown` (or `drive`) *without* `VICTORY_BENCH=nort|rt` does not stop the game on its own — stop it explicitly once done.
+- **Closing the game reliably (scope vs. gamescope / manual launches):**
+  - Always verify no game process remains after any automated or aborted run before finishing or starting another run.
+  - When started via `./run.sh play`, Wine runs inside a transient user scope `um-play-<pid>.scope`: check `systemctl --user list-units --state=active 'um-*.scope'` and stop it with `systemctl --user stop 'um-play-*.scope'`.
+  - When started manually or wrapped in `gamescope`, the process tree, PID, or systemd unit differs from a direct `./run.sh` launch. Do not assume a single hardcoded PID or unit name: also check `pgrep -af 'victory\.exe|game_scarlett_master'` and terminate any leftover `victory.exe` process cleanly (e.g. `pkill -TERM -f 'victory\.exe run'`, waiting for it to exit so `wineserver` flushes saves cleanly before escalating to `-KILL`).
+- Arm `./tools/sample.sh` alongside automated benchmarks just like manual runs, and take the route start timestamp from the log (`bench_route:` line) for `tools/analyze.py` beside `bench_stats.txt`.
+
 The trace needs the user's sudo: `sudo ./local/perf/wine-trace.sh --check`, then `sudo ./local/perf/wine-trace.sh` before the game. It writes `local/perf/wine-trace-<UTC>.log`; its offsets are for the ntdll.so of GE-Proton11-16.
 
 ## Recording

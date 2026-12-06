@@ -3,7 +3,7 @@
 mapfile -d '' given < <(env -0)
 restart_env=()
 for kv in "${given[@]}"; do
-  case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*) ;; *) restart_env+=("$kv");; esac
+  case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|BENCH_NO_RESTART=*) ;; *) restart_env+=("$kv");; esac
 done
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 source "$root/tools/built.sh"
@@ -231,12 +231,12 @@ else
 fi
 if [ -n "$bench" ] && [ -z "$again" ]; then
   "$root/tools/bench-results.sh" "$benchdir" "$bench" "$code" "$root"
-  # Back to the user's own settings, unless the run was closed by hand.
-  if [ -f "$benchdir/bench_stats.txt" ] || (( code != 0 )); then again=1; fi
+  # Back to the user's own settings, unless the run was closed by hand or BENCH_NO_RESTART=1.
+  if [ "${BENCH_NO_RESTART:-0}" != 1 ] && { [ -f "$benchdir/bench_stats.txt" ] || (( code != 0 )); }; then again=1; fi
 fi
 if [ -n "$again" ]; then
   restart_args=()
-  for kv in "$@"; do case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*) ;; *) restart_args+=("$kv");; esac; done
+  for kv in "$@"; do case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|BENCH_NO_RESTART=*) ;; *) restart_args+=("$kv");; esac; done
   [[ $next =~ ^(rt|nort):([0-9]+)$ ]] && restart_args+=("VICTORY_BENCH=${BASH_REMATCH[1]}" "VICTORY_BENCH_MINUTES=${BASH_REMATCH[2]}")
   echo "Restarting the game..."
   # Let the old session give its memory back first: the RAM cap of the next

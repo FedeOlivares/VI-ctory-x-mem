@@ -349,6 +349,35 @@ the card was, and one line for every five seconds. That output is short
 enough to paste into an issue. The runs in this project's record are a minute
 on foot and a minute driving, measured this way.
 
+### Benchmark routes
+
+```sh
+./run.sh play VICTORY_BENCH=nort VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=downtown BENCH_NO_RESTART=1
+./run.sh play VICTORY_BENCH=rt VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=downtown BENCH_NO_RESTART=1
+./run.sh play VICTORY_BENCH_ROUTE=downtown   # watch the route without benchmark timing
+```
+
+`VICTORY_BENCH_ROUTE` moves the player along a fixed route built into VIctory
+(no mods needed, game build 1.0.2.1; credit in [THIRD-PARTY.md](THIRD-PARTY.md)).
+After a 15 s settle and streaming in the ground/car, it pauses the clock at
+12:00, holds clear sunny weather, disables wanted level, and makes the player
+invincible:
+
+- `downtown`: a noclip flight around a 2400 m square over the city (`-2600, -1000`),
+  at 30 m/s, 40 m above smoothed ground in a Dinka Blista with camera sweep.
+  One lap is about 5 min 20 s; the first 30 s are skipped from benchmark
+  figures, so use `VICTORY_BENCH_MINUTES=6` for a full lap.
+- `drive`: **experimental, not comparable across runs.** The game's AI drives a
+  Blista with traffic between fixed road points and may pick different routes.
+
+With `VICTORY_BENCH=nort|rt`, benchmark runs force `VICTORY_FRAME_INTERVAL_MS=0`
+(uncapped), press Enter automatically from 5 to 65 s, save `screenshot.png`,
+`bench_stats.txt` and `bench_results.txt` under `local/benchmark/`, and close
+the game after `VICTORY_BENCH_MINUTES`. Add `BENCH_NO_RESTART=1` for unattended
+runs so `run.sh` exits immediately instead of restarting the game with your
+normal settings. Standalone `VICTORY_BENCH_ROUTE=...` runs (without
+`VICTORY_BENCH`) do not close automatically.
+
 ### Working on the code
 
 Open questions that someone could pick up are filed as
@@ -492,7 +521,8 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_RECORD_PLACES=0`, `VICTORY_RECORD_RANGES=0` | Both on by default (`1`): textures read their slot-table places from their record (`2` for typed buffers too when ranges are off), and raw/constant buffers read their address range from their record without the host range table. Changing either changes the shader cache key |
 | `VICTORY_EARLY_DEPTH=0` | On by default: emit `ForceEarlyDepthStencil` on every pixel shader that asks for early depth without exporting depth/stencil/coverage (`0`: cell-window prepass only). Changes the shader cache key |
 | `VICTORY_CACHE_PRUNE=1` | Off by default: have `victory shaders` remove translations unused for 14+ days and `victory warm` remove older pipeline-cache key folders (keeping the newest) |
-| `VICTORY_BENCH=rt`, `VICTORY_BENCH=nort` | A benchmark run with fixed settings (4K, FSR quality, ray tracing on or off) that closes itself after `VICTORY_BENCH_MINUTES` (5); results in `local/benchmark/`. The `F1` menu's benchmark rows start the same run |
+| `VICTORY_BENCH=rt`, `VICTORY_BENCH=nort` | A benchmark run with fixed settings (4K, FSR quality, `VICTORY_FRAME_INTERVAL_MS=0`, ray tracing on or off) that closes itself after `VICTORY_BENCH_MINUTES` (5); results in `local/benchmark/`. The `F1` menu's benchmark rows start the same run. Add `BENCH_NO_RESTART=1` to exit instead of restarting into normal play |
+| `VICTORY_BENCH_ROUTE=downtown` | Fixed benchmark route (`downtown` for reproducible comparisons, or experimental `drive`); see [Benchmark routes](#benchmark-routes) |
 | `VICTORY_KEYS=1` | Log game-side keyboard events as the title reads them |
 | `VICTORY_KEYS_FILE=<file>` | Diagnostics build: holds the keys the file names, to drive a running game from a shell |
 | `VICTORY_DSP_CONVOLVE=0` | On by default: disable mono audio DSP convolutions (falls back to short pass-through / silence) to isolate DSP CPU load |
