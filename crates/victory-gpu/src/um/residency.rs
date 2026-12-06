@@ -11,16 +11,11 @@ const WHOLE: usize = 64 << 20;
 const READ: usize = 4096;
 const PROBATION: u8 = 10;
 const WARM: u8 = 2;
-/// Sustained GPU-read ticks (1.6 s) required before moving a `card_written`
-/// page whole to VRAM, so transient Pool 15 pages the CPU reads right after
-/// creation stay in RAM instead of triggering whole-up + `DOWN_TOUCHED` churn,
-/// while persistent live RT BVHs promote fast at `MOST = 384`.
-const WARM_WRITTEN: u8 = 8;
 const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
 const RUN: usize = 16;
 const WAVE: u64 = 5;
-const MOST: usize = 384;
+const MOST: usize = 128;
 const RETIRES: usize = 48;
 const VIEWS: usize = 4;
 const MOST_POOLS: usize = 255;
@@ -1167,13 +1162,9 @@ fn tick(ticks: u64) {
                 // a touch of a page on the move waits for the card's queue:
                 // 17 to 38 ms at the longest in 20 of 27 windows of 5 s with
                 // 553 such pages going up in two minutes (run
-                // `play-20261202-203523`). Require sustained GPU reads
-                // (`WARM_WRITTEN`) before moving whole, and keep struck pages
+                // `play-20261202-203523`). One the CPU came back to stays
                 // in memory.
-                if copies()
-                    && card_written(paged, index)
-                    && (flags & STRIKES != 0 || hits < WARM_WRITTEN)
-                {
+                if flags & STRIKES != 0 && copies() && card_written(paged, index) {
                     hot[HOT_WRITTEN] += 1;
                     continue;
                 }
