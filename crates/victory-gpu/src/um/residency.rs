@@ -11,16 +11,17 @@ const WHOLE: usize = 64 << 20;
 const READ: usize = 4096;
 const PROBATION: u8 = 10;
 const WARM: u8 = 2;
-/// Sustained GPU-read ticks (1.2 s) required before moving a `card_written`
-/// page whole to VRAM: filters out transient scratch/streaming pages while
-/// keeping live RT BVH promotion fast (`BATCH = 32`, `MOST = 384`).
-const WARM_WRITTEN: u8 = 6;
+/// Sustained GPU-read ticks (1.6 s) required before moving a `card_written`
+/// page whole to VRAM, so transient Pool 15 pages the CPU reads right after
+/// creation stay in RAM instead of triggering whole-up + `DOWN_TOUCHED` churn,
+/// while persistent live RT BVHs promote fast at `MOST = 384`.
+const WARM_WRITTEN: u8 = 8;
 const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
 const RUN: usize = 16;
 const WAVE: u64 = 5;
 const MOST: usize = 384;
-const RETIRES: usize = 64;
+const RETIRES: usize = 48;
 const VIEWS: usize = 4;
 const MOST_POOLS: usize = 255;
 
@@ -34,23 +35,11 @@ const STRIKES: u8 = 0xf0;
 /// stopped at 51 s and CPU-touched pages thrashed up and down forever
 /// (upstream `7910104`).
 const SETTLED: u8 = 4;
-/// Strikes after which a `card_written` page stays in RAM instead of moving
-/// whole to VRAM: 2 lets one-shot CPU-read BVH pages recover into VRAM after
-/// surviving 6 s of quiet + watch probation (`4 s` quiet + `2 s` retired),
-/// while genuinely CPU-active pages take their second strike during watch
-/// probation without ever moving to VRAM a second time.
-const WRITTEN_SETTLED: u8 = 2;
 
 /// Whether a page's accumulated CPU-touch strikes have reached [`SETTLED`],
 /// keeping it in RAM permanently.
 fn settled_strikes(flags: u8) -> bool {
     (flags & STRIKES) >> 4 >= SETTLED
-}
-
-/// Whether a `card_written` page's accumulated CPU-touch strikes have reached
-/// [`WRITTEN_SETTLED`], keeping it off whole-page VRAM moves.
-fn written_settled_strikes(flags: u8) -> bool {
-    (flags & STRIKES) >> 4 >= WRITTEN_SETTLED
 }
 
 const UP: usize = 0;
@@ -387,15 +376,15 @@ pub fn window_written(window: usize, len: usize) {
         .div_ceil(K64)
         .min(paged.pages());
     for index in first..end {
-        collapse(&paged, index, DOWN_WRITTEN);
-        // Any page written through the pool window (e.g., DirectStorage
-        // streaming a texture into Pool 15) is about to be fingerprinted and
-        // uploaded by the CPU: cool its heat and hold it off the card for one
-        // probation window whether or not it held a replica, so residency does
-        // not promote freshly-streamed texture pages whole into VRAM right
-        // before `texture::fingerprint_blank` reads them.
-        paged.hits[index].store(0, Ordering::Relaxed);
-        paged.quiet[index].store(PROBATION, Ordering::Relaxed);
+        if collapse(&paged, index, DOWN_WRITTEN) {
+            // A page written through the pool window (e.g., DirectStorage
+            // streaming into Pool 15) had its read-only replica revoked: cool
+            // down its heat and hold it off the card for one probation window
+            // so the residency mover does not immediately re-replicate it on
+            // the next tick and ping-pong under `um->lock`.
+            paged.hits[index].store(0, Ordering::Relaxed);
+            paged.quiet[index].store(PROBATION, Ordering::Relaxed);
+        }
         if let Some(cell) = paged.sums.get(index)
             && paged.flags[index].load(Ordering::Acquire) & ON_CARD != 0
             && cell.swap(0, Ordering::AcqRel) != 0
@@ -904,39 +893,19 @@ pub(super) fn touched(at: usize) {
 }
 
 pub(crate) fn read_through(at: usize, len: usize) {
-    if len < READ || !ACTIVE.load(Ordering::Relaxed) || at >= SPACE.1 {
+    if len < READ || !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    let first = at >> 16;
-    let last = (at.saturating_add(len).min(SPACE.1) - 1) >> 16;
-    let mut held: Option<(usize, Arc<Paged>)> = None;
-    for page in first..=last {
-        let Some((id, index)) = forward(page) else {
-            continue;
-        };
-        if held.as_ref().is_none_or(|(of, _)| *of != id) {
-            held = pool(id).map(|paged| (id, paged));
-        }
-        let Some((_, paged)) = &held else {
-            continue;
-        };
-        if index >= paged.pages() || paged.combined.load(Ordering::Relaxed) {
-            continue;
-        }
-        // Replicas keep their own frame in RAM so CPU window reads stay at RAM
-        // speed; only non-replica (whole-VRAM) pages or card-written RAM pages
-        // about to be promoted whole need to be pulled back / cooled so texture
-        // fingerprinting does not stall on WC VRAM or MOVING whole batches.
-        if paged.rep[index].load(Ordering::Relaxed) != 0 {
-            continue;
-        }
-        let flags = paged.flags[index].load(Ordering::Relaxed);
-        if flags & (ON_CARD | TOUCHED) == ON_CARD {
-            paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
-        } else if flags & ON_CARD == 0 && card_written(paged, index) {
-            paged.hits[index].store(0, Ordering::Relaxed);
-            paged.quiet[index].store(PROBATION, Ordering::Relaxed);
-        }
+    let Some((id, index)) = forward(at >> 16) else {
+        return;
+    };
+    let Some(paged) = pool(id).filter(|p| index < p.pages()) else {
+        return;
+    };
+    if !paged.combined.load(Ordering::Relaxed)
+        && paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD
+    {
+        paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
     }
 }
 
@@ -1199,11 +1168,11 @@ fn tick(ticks: u64) {
                 // 17 to 38 ms at the longest in 20 of 27 windows of 5 s with
                 // 553 such pages going up in two minutes (run
                 // `play-20261202-203523`). Require sustained GPU reads
-                // (`WARM_WRITTEN`) before moving whole, and keep repeatedly
-                // CPU-touched pages (`WRITTEN_SETTLED`) in memory.
+                // (`WARM_WRITTEN`) before moving whole, and keep struck pages
+                // in memory.
                 if copies()
                     && card_written(paged, index)
-                    && (written_settled_strikes(flags) || hits < WARM_WRITTEN)
+                    && (flags & STRIKES != 0 || hits < WARM_WRITTEN)
                 {
                     hot[HOT_WRITTEN] += 1;
                     continue;
@@ -1356,9 +1325,7 @@ enum MoveKind {
 }
 
 /// Whole-move pages (`Down` and `UpWhole`) whose copies are waited for
-/// together: keeping whole batches at 32 (2 MiB) bounds `touch_wait` (~31 ms),
-/// `settle` (~47 ms), `hold_window` texture stalls, and `um.state()` lock holds
-/// (~7 ms), while `COPY_BATCH = 64` batches zero-stall replicas.
+/// together: keeping whole batches at 32 bounds `touch_wait` and `settle`.
 const BATCH: usize = 32;
 
 /// Zero-stall replica promotion batch size (`UpCopy`): replicas never mark
@@ -1886,9 +1853,7 @@ pub(super) fn line() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ON_CARD, RETIRED, SETTLED, WRITTEN_SETTLED, settled_strikes, written_settled_strikes,
-    };
+    use super::{ON_CARD, RETIRED, SETTLED, settled_strikes};
 
     #[test]
     fn four_strikes_settle_a_page_in_ram() {
@@ -1898,17 +1863,6 @@ mod tests {
         for strikes in SETTLED..=15 {
             assert!(settled_strikes(strikes << 4));
             assert!(settled_strikes((strikes << 4) | RETIRED));
-        }
-    }
-
-    #[test]
-    fn two_strikes_settle_a_written_page_in_ram() {
-        for strikes in 0..WRITTEN_SETTLED {
-            assert!(!written_settled_strikes((strikes << 4) | ON_CARD | RETIRED));
-        }
-        for strikes in WRITTEN_SETTLED..=15 {
-            assert!(written_settled_strikes(strikes << 4));
-            assert!(written_settled_strikes((strikes << 4) | RETIRED));
         }
     }
 }
