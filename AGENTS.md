@@ -86,6 +86,7 @@ Unattended, reproducible benchmarks use `VICTORY_BENCH=nort|rt`, `VICTORY_BENCH_
 ```
 
 - **Why `BENCH_NO_RESTART=1` matters:** by default, `VICTORY_BENCH` closes the game after `VICTORY_BENCH_MINUTES`, writes `local/benchmark/<ts>-<mode>/bench_stats.txt` + `bench_results.txt` + `screenshot.png`, and then **`run.sh` automatically restarts the game into normal play**. Passing `BENCH_NO_RESTART=1` stops `run.sh` cleanly right after `bench_results.txt` is written.
+- **Benchmarking custom `run.conf` settings (`BENCH_USE_CONF=1`):** pass `BENCH_USE_CONF=1` alongside `VICTORY_BENCH=rt|nort` to benchmark the user's `run.conf` resolution, FSR preset, and `CONSOLE` (still uncapped `VICTORY_FRAME_INTERVAL_MS=0` and auto-closing), saving into `local/benchmark/<ts>-<mode>-conf/` and labeling `bench_results.txt` as non-PortWatch custom settings. Standard `VICTORY_BENCH=rt|nort` (without `BENCH_USE_CONF=1`) stays 4K FSR Quality.
 - **Standalone routes never auto-close:** running `VICTORY_BENCH_ROUTE=downtown` (or `drive`) *without* `VICTORY_BENCH=nort|rt` does not stop the game on its own — stop it explicitly once done.
 - **Closing the game reliably (scope vs. gamescope / manual launches):**
   - Always verify no game process remains after any automated or aborted run before finishing or starting another run.

@@ -375,8 +375,12 @@ With `VICTORY_BENCH=nort|rt`, benchmark runs force `VICTORY_FRAME_INTERVAL_MS=0`
 `bench_stats.txt` and `bench_results.txt` under `local/benchmark/`, and close
 the game after `VICTORY_BENCH_MINUTES`. Add `BENCH_NO_RESTART=1` for unattended
 runs so `run.sh` exits immediately instead of restarting the game with your
-normal settings. Standalone `VICTORY_BENCH_ROUTE=...` runs (without
-`VICTORY_BENCH`) do not close automatically.
+normal settings. Add `BENCH_USE_CONF=1` to benchmark using your `run.conf`
+resolution, FSR preset, and console settings instead of the standardized 4K FSR
+Quality PortWatch settings (results go to `local/benchmark/<ts>-<mode>-conf/`
+and are clearly labeled as custom settings, not for PortWatch 4K submission).
+Standalone `VICTORY_BENCH_ROUTE=...` runs (without `VICTORY_BENCH`) do not
+close automatically.
 
 ### Working on the code
 
@@ -521,7 +525,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_RECORD_PLACES=0`, `VICTORY_RECORD_RANGES=0` | Both on by default (`1`): textures read their slot-table places from their record (`2` for typed buffers too when ranges are off), and raw/constant buffers read their address range from their record without the host range table. Changing either changes the shader cache key |
 | `VICTORY_EARLY_DEPTH=0` | On by default: emit `ForceEarlyDepthStencil` on every pixel shader that asks for early depth without exporting depth/stencil/coverage (`0`: cell-window prepass only). Changes the shader cache key |
 | `VICTORY_CACHE_PRUNE=1` | Off by default: have `victory shaders` remove translations unused for 14+ days and `victory warm` remove older pipeline-cache key folders (keeping the newest) |
-| `VICTORY_BENCH=rt`, `VICTORY_BENCH=nort` | A benchmark run with fixed settings (4K, FSR quality, `VICTORY_FRAME_INTERVAL_MS=0`, ray tracing on or off) that closes itself after `VICTORY_BENCH_MINUTES` (5); results in `local/benchmark/`. The `F1` menu's benchmark rows start the same run. Add `BENCH_NO_RESTART=1` to exit instead of restarting into normal play |
+| `VICTORY_BENCH=rt`, `VICTORY_BENCH=nort` | A benchmark run with fixed settings (4K, FSR quality, `VICTORY_FRAME_INTERVAL_MS=0`, ray tracing on or off) that closes itself after `VICTORY_BENCH_MINUTES` (5); results in `local/benchmark/`. The `F1` menu's benchmark rows start the same run. Add `BENCH_NO_RESTART=1` to exit instead of restarting into normal play, and `BENCH_USE_CONF=1` to keep your `run.conf` resolution/FSR/console settings instead of 4K FSR quality (output in `*-conf/`, marked non-PortWatch) |
 | `VICTORY_BENCH_ROUTE=downtown` | Fixed benchmark route (`downtown` for reproducible comparisons, or experimental `drive`); see [Benchmark routes](#benchmark-routes) |
 | `VICTORY_KEYS=1` | Log game-side keyboard events as the title reads them |
 | `VICTORY_KEYS_FILE=<file>` | Diagnostics build: holds the keys the file names, to drive a running game from a shell |
