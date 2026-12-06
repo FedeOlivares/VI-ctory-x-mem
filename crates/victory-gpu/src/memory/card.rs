@@ -129,7 +129,7 @@ pub(crate) fn record(host: &crate::host::HostList, list: &ID3D12GraphicsCommandL
             if !batching || batch.push(j.dst.as_raw() as usize, j.args[0], j.args[1]) || i == 0 {
                 if let Some(list7) = precise.as_ref() {
                     let b = if i == 0 {
-                        crate::waits::after_to(crate::waits::SHADERS, crate::waits::COMPUTE)
+                        crate::waits::after(crate::waits::SHADERS)
                     } else {
                         crate::waits::COMPUTE_UAV
                     };

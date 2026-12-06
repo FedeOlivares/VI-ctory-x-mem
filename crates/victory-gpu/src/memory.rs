@@ -472,6 +472,7 @@ impl Memory {
         if shadow.in_place() {
             let (start, len) = shadow.span();
             crate::um::lazy::want(start as usize, len as usize, crate::um::lazy::Who::Buffer);
+            crate::um::heat_from(start as usize, len as usize, crate::um::Reader::Buffer);
         }
         self.copies.push(shadow);
         let n = self.copies.len() - 1;
@@ -1788,6 +1789,7 @@ pub(crate) fn ready(
             if shadow.in_place() {
                 let (start, len) = shadow.span();
                 crate::um::lazy::want(start as usize, len as usize, crate::um::lazy::Who::Buffer);
+                crate::um::heat_from(start as usize, len as usize, crate::um::Reader::Buffer);
             }
         }
         let timed = crate::texture::action_memory::on().then(crate::clock::Instant::now);

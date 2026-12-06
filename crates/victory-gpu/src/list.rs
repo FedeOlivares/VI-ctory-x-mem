@@ -2687,60 +2687,22 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                 asked.finals(),
             );
         }
-        if precise.is_some() && asked.stages() == 0 && !asked.has_non_shader_before() {
+        if precise.is_some() && asked.stages() == 0 {
             return;
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         match precise {
             Some(precise) => {
-                let after_stages = asked.after_stages();
-                let narrow_after = after_stages != crate::waits::SHADERS;
-                let (ran, dirty) = list.since_wait_for(after_stages);
+                let (ran, dirty) = list.since_wait();
                 let ask_exec = asked.stages();
                 let ask_writes = asked.writes();
                 let need_mem = ask_writes & dirty;
                 let need_exec = ask_exec & ran;
-                let non_shader = asked.has_non_shader_before();
                 with_state(this, |_, state| {
-                    state.group_synced(
-                        asked.stages(),
-                        if non_shader {
-                            ask_writes | need_mem
-                        } else {
-                            need_mem
-                        },
-                        asked.finals(),
-                        after_stages,
-                    )
+                    state.group_synced(asked.stages(), need_mem, asked.finals())
                 });
-                if non_shader {
-                    let stages = need_mem | need_exec;
-                    crate::waits::count_opt(crate::waits::OPT_NON_SHADER);
-                    if narrow_after {
-                        crate::waits::count_opt(crate::waits::OPT_NARROW_AFTER);
-                    }
-                    unsafe {
-                        crate::waits::record(
-                            precise,
-                            &crate::waits::after_non_shader(
-                                stages,
-                                asked.before_copy(),
-                                asked.before_clear(),
-                                after_stages,
-                                asked.after_other(),
-                            ),
-                        )
-                    };
-                    let mut cleared = stages;
-                    if asked.before_copy() {
-                        cleared |= crate::waits::COPIES;
-                    }
-                    if asked.before_clear() {
-                        cleared |= crate::waits::CLEARS;
-                    }
-                    list.waited_mem_for(cleared, after_stages);
-                } else if need_mem == 0 && need_exec == 0 {
+                if need_mem == 0 && need_exec == 0 {
                     // Nothing in the requested stages ran or left dirty caches.
                     crate::waits::count_opt(crate::waits::OPT_SKIPPED);
                 } else if need_mem == 0 {
@@ -2748,16 +2710,8 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                     // barrier without L0/L1/L2 flush or invalidation. Keep
                     // `dirty` intact for any subsequent RAW barrier.
                     crate::waits::count_opt(crate::waits::OPT_WAR);
-                    if narrow_after {
-                        crate::waits::count_opt(crate::waits::OPT_NARROW_AFTER);
-                    }
-                    unsafe {
-                        crate::waits::record(
-                            precise,
-                            &crate::waits::after_war_to(need_exec, after_stages),
-                        )
-                    };
-                    list.waited_exec_for(need_exec, after_stages);
+                    unsafe { crate::waits::record(precise, &crate::waits::after_war(need_exec)) };
+                    list.waited_exec(need_exec);
                 } else {
                     let stages = need_mem | need_exec;
                     crate::waits::count_opt(if stages != ask_exec {
@@ -2765,16 +2719,8 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                     } else {
                         crate::waits::OPT_RAW
                     });
-                    if narrow_after {
-                        crate::waits::count_opt(crate::waits::OPT_NARROW_AFTER);
-                    }
-                    unsafe {
-                        crate::waits::record(
-                            precise,
-                            &crate::waits::after_to(stages, after_stages),
-                        )
-                    };
-                    list.waited_mem_for(stages, after_stages);
+                    unsafe { crate::waits::record(precise, &crate::waits::after(stages)) };
+                    list.waited_mem(stages);
                 }
             }
             None => {

@@ -6169,27 +6169,11 @@ impl State {
 
     /// A title barrier group waits for `stages`; `writes` are the stages with a
     /// real RAW/WAW memory barrier; `finals` if it names indirect arguments
-    /// final ([`crate::waits::Asked::finals`]); `after_stages` are the consumer
-    /// stages targeted by the barrier's `SyncAfter`.
-    pub(crate) fn group_synced(
-        &mut self,
-        stages: u8,
-        writes: u8,
-        finals: bool,
-        after_stages: u8,
-    ) {
+    /// final ([`crate::waits::Asked::finals`]).
+    pub(crate) fn group_synced(&mut self, stages: u8, writes: u8, finals: bool) {
         use crate::indirect::batch;
         if writes & crate::waits::COMPUTE != 0 {
-            let level = if after_stages == crate::waits::SHADERS {
-                2
-            } else if after_stages & crate::waits::COMPUTE != 0 {
-                1
-            } else {
-                0
-            };
-            if level > 0 {
-                self.clear_builder_hazards(level);
-            }
+            self.clear_builder_hazards(2);
         }
         if self.batch.as_ref().is_some_and(|b| b.wrote & stages != 0) {
             let ends = finals || !batch::final_only();
@@ -7374,14 +7358,9 @@ fn emit_compute_uav_barrier(list: &HostList, all_shading: bool) {
         };
         // SAFETY: an open command list with Enhanced Barriers supported.
         unsafe { crate::waits::record(&list7, barrier) };
-        list.waited_mem_for(
-            crate::waits::COMPUTE,
-            if all_shading {
-                crate::waits::SHADERS
-            } else {
-                crate::waits::COMPUTE
-            },
-        );
+        if all_shading {
+            list.waited_mem(crate::waits::COMPUTE);
+        }
         return;
     }
     let barrier = D3D12_RESOURCE_BARRIER {

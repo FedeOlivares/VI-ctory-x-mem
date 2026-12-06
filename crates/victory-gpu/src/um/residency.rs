@@ -160,6 +160,29 @@ fn card_written(paged: &Paged, index: usize) -> bool {
     })
 }
 
+/// Coalesces `(pool_window, page_index, page_bytes)` entries into contiguous
+/// `[pool_window, byte_offset, byte_len]` runs for one batched
+/// `um.collapse_runs()` driver call.
+fn coalesce_collapse_runs(pages: &mut [(u64, usize, u64)]) -> Vec<[u64; 3]> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
+    pages.sort_unstable_by_key(|&(win, idx, _)| (win, idx));
+    let mut runs: Vec<[u64; 3]> = Vec::new();
+    for &(win, idx, bytes) in pages.iter() {
+        let off = (idx * K64) as u64;
+        if let Some(last) = runs.last_mut()
+            && last[0] == win
+            && last[1] + last[2] == off
+        {
+            last[2] += bytes;
+        } else {
+            runs.push([win, off, bytes]);
+        }
+    }
+    runs
+}
+
 /// Takes the copy on the card from page `index`, if it has one or is being
 /// given one: the card reads the page's own frame from its next submission
 /// on. Nothing is copied or waited for. Counted as `why`.
@@ -186,6 +209,43 @@ fn collapse(paged: &Paged, index: usize, why: usize) -> bool {
     true
 }
 
+/// Claims replicas on `indices` of `paged` and collapses all of them in a
+/// single batched `um.collapse_runs()` call (one `um->lock` acquisition instead
+/// of one per 64 KiB page). Returns the page indices that had a replica.
+fn collapse_pages(
+    paged: &Paged,
+    indices: impl IntoIterator<Item = usize>,
+    why: usize,
+) -> Vec<usize> {
+    let mut taken: Vec<usize> = Vec::new();
+    let mut raw: Vec<(u64, usize, u64)> = Vec::new();
+    for index in indices {
+        if paged
+            .rep
+            .get(index)
+            .is_some_and(|rep| rep.swap(0, Ordering::AcqRel) != 0)
+        {
+            taken.push(index);
+            raw.push((paged.window as u64, index, paged.page_bytes(index)));
+        }
+    }
+    if taken.is_empty() {
+        return taken;
+    }
+    if let Some(um) = get() {
+        let runs = coalesce_collapse_runs(&mut raw);
+        um.collapse_runs(&runs);
+    }
+    for &index in &taken {
+        for view in paged.views_of(index) {
+            bit(&COPIED, view >> 16, false);
+        }
+        placed(paged, index, false);
+    }
+    count(why, taken.len() as u64);
+    taken
+}
+
 /// The card is about to write the title memory of `ranges` (start, end), in
 /// place: called before the submission that does is sent. Pages there that
 /// have a copy on the card lose it, so the write lands in their own frames,
@@ -195,6 +255,8 @@ pub(crate) fn card_writes(ranges: &[(usize, usize)]) {
         return;
     }
     let now = &WRITTEN[WRITTEN_NOW.load(Ordering::Relaxed) & 1];
+    let mut taken: Vec<(Arc<Paged>, usize)> = Vec::new();
+    let mut raw: Vec<(u64, usize, u64)> = Vec::new();
     for &(start, end) in ranges {
         if start >= end || start >= SPACE.1 {
             continue;
@@ -213,11 +275,29 @@ pub(crate) fn card_writes(ranges: &[(usize, usize)]) {
                 copied &= copied - 1;
                 if let Some((id, index)) = forward(page)
                     && let Some(paged) = pool(id).filter(|p| index < p.pages())
+                    && paged
+                        .rep
+                        .get(index)
+                        .is_some_and(|rep| rep.swap(0, Ordering::AcqRel) != 0)
                 {
-                    collapse(&paged, index, DOWN_CARD);
+                    raw.push((paged.window as u64, index, paged.page_bytes(index)));
+                    taken.push((paged, index));
                 }
             }
         }
+    }
+    if !taken.is_empty() {
+        if let Some(um) = get() {
+            let runs = coalesce_collapse_runs(&mut raw);
+            um.collapse_runs(&runs);
+        }
+        for (paged, index) in &taken {
+            for view in paged.views_of(*index) {
+                bit(&COPIED, view >> 16, false);
+            }
+            placed(paged, *index, false);
+        }
+        count(DOWN_CARD, taken.len() as u64);
     }
 }
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -370,16 +450,17 @@ pub fn window_written(window: usize, len: usize) {
     let end = (window + len.max(1) - paged.window)
         .div_ceil(K64)
         .min(paged.pages());
+    let collapsed = collapse_pages(&paged, first..end, DOWN_WRITTEN);
+    for index in collapsed {
+        // A page written through the pool window (e.g., DirectStorage
+        // streaming into Pool 15) had its read-only replica revoked: cool
+        // down its heat and hold it off the card for one probation window
+        // so the residency mover does not immediately re-replicate it on
+        // the next tick and ping-pong under `um->lock`.
+        paged.hits[index].store(0, Ordering::Relaxed);
+        paged.quiet[index].store(PROBATION, Ordering::Relaxed);
+    }
     for index in first..end {
-        if collapse(&paged, index, DOWN_WRITTEN) {
-            // A page written through the pool window (e.g., DirectStorage
-            // streaming into Pool 15) had its read-only replica revoked: cool
-            // down its heat and hold it off the card for one probation window
-            // so the residency mover does not immediately re-replicate it on
-            // the next tick and ping-pong under `um->lock`.
-            paged.hits[index].store(0, Ordering::Relaxed);
-            paged.quiet[index].store(PROBATION, Ordering::Relaxed);
-        }
         if let Some(cell) = paged.sums.get(index)
             && paged.flags[index].load(Ordering::Acquire) & ON_CARD != 0
             && cell.swap(0, Ordering::AcqRel) != 0
@@ -1395,13 +1476,22 @@ fn move_batch(
     let by_id = |id: usize| pools.iter().find(|(i, _)| *i == id).map(|(_, p)| p);
     let mut whole: Vec<(usize, usize, bool, usize)> = Vec::new();
     let mut up: Vec<(&Paged, usize, usize)> = Vec::new();
+    let mut down_rep: Vec<(&Paged, usize, usize)> = Vec::new();
+    let mut down_raw: Vec<(u64, usize, u64)> = Vec::new();
     for &(id, first, n, kind, what) in items {
         let card = !matches!(kind, MoveKind::Down);
         let Some(paged) = by_id(id) else {
             continue;
         };
         for index in first..first + n {
-            if !card && collapse(paged, index, what) {
+            if !card
+                && paged
+                    .rep
+                    .get(index)
+                    .is_some_and(|rep| rep.swap(0, Ordering::AcqRel) != 0)
+            {
+                down_rep.push((&**paged, index, what));
+                down_raw.push((paged.window as u64, index, paged.page_bytes(index)));
                 continue;
             }
             if card && copies() && !card_written(paged, index) {
@@ -1409,6 +1499,17 @@ fn move_batch(
             } else {
                 whole.push((id, index, card, what));
             }
+        }
+    }
+    if !down_rep.is_empty() {
+        let runs = coalesce_collapse_runs(&mut down_raw);
+        um.collapse_runs(&runs);
+        for (paged, index, what) in down_rep {
+            for view in paged.views_of(index) {
+                bit(&COPIED, view >> 16, false);
+            }
+            placed(paged, index, false);
+            count(what, 1);
         }
     }
     let copied = copy_up(um, &up);
