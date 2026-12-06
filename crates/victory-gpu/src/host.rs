@@ -43,9 +43,6 @@ pub(crate) struct Host {
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
-    /// Behind `submitted`: true when no non-compute direct-queue work from an
-    /// earlier joined submission remains undrained by a `wait_for_all` joint.
-    direct_drained: std::sync::atomic::AtomicBool,
     event: HANDLE,
     rtvs: ID3D12DescriptorHeap,
     rtv_size: u32,
@@ -1061,7 +1058,6 @@ fn create() -> windows::core::Result<Host> {
             queue,
             fence,
             submitted: Mutex::new(0),
-            direct_drained: std::sync::atomic::AtomicBool::new(false),
             event,
             rtvs,
             rtv_size,
@@ -1173,25 +1169,6 @@ mod tests {
             super::joined(lists(), &[1, 3], vec![10, 11]),
             [1, 10, 2, 3, 11, 4]
         );
-    }
-
-    #[test]
-    fn direct_compute_only_joints_require_drained_direct_state() {
-        use crate::waits::{COMPUTE, COPIES, DRAWS};
-        // Compute queue with no copies is always compute-only.
-        assert!(super::joint_is_compute_only(true, true, COMPUTE, false));
-        assert!(super::joint_is_compute_only(true, true, 0, false));
-        assert!(!super::joint_is_compute_only(true, false, COMPUTE, true));
-        // Direct queue running strictly compute is compute-only only when prior
-        // direct-queue draws were already drained.
-        assert!(!super::joint_is_compute_only(false, true, COMPUTE, false));
-        assert!(super::joint_is_compute_only(false, true, COMPUTE, true));
-        // Direct queue with draws, copies, or empty work must use full wait.
-        assert!(!super::joint_is_compute_only(false, true, DRAWS, true));
-        assert!(!super::joint_is_compute_only(false, true, COMPUTE | DRAWS, true));
-        assert!(!super::joint_is_compute_only(false, true, COPIES, true));
-        assert!(!super::joint_is_compute_only(false, false, COMPUTE, true));
-        assert!(!super::joint_is_compute_only(false, true, 0, true));
     }
 
     /// Three parts in one call, each copying what the one before copied,
@@ -1501,9 +1478,6 @@ pub(crate) struct HostList {
     /// Stages that may have written since the last memory barrier covering
     /// them (not cleared by execution-only WAR barriers).
     dirty: std::sync::atomic::AtomicU8,
-    /// Union of every stage ever recorded on this list since reset (plus any
-    /// prelude copies/twins/arena work), for `joint()` compute-only detection.
-    ever_ran: std::sync::atomic::AtomicU8,
     /// Whether this list recorded any copy/resolve/clear/twin/upload since reset.
     had_copies: std::sync::atomic::AtomicBool,
     /// The title command list type (0 direct, 2 compute).
@@ -1831,30 +1805,6 @@ pub(crate) static HOST_BARRIERS: [std::sync::atomic::AtomicU64; 3] =
 /// Since the last frame line: joints emitted as pure compute-only barriers
 /// (`waits::after(COMPUTE)`, no `COPY_DEST`/`RESOLVE_DEST` EOP CB/DB flush).
 static JOINTS_COMPUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Whether a joint separating the part `runs[prev..part]` from the next part
-/// can use the compute-only enhanced barrier (`waits::after(COMPUTE)`, zero
-/// CB/DB/L2/PFP flush) instead of `place::wait_for_all`:
-/// - Always safe for a title compute-queue part (`all_compute_queue`) with no
-///   copies/clears/twins/uploads (`no_copies`), since compute queues never hold
-///   prior graphics draws.
-/// - Also safe for a direct-queue part that ran strictly compute
-///   (`work == COMPUTE` and `no_copies`) once any earlier direct-queue draws
-///   have already been drained by a `wait_for_all` joint (`direct_clean`).
-fn joint_is_compute_only(
-    all_compute_queue: bool,
-    no_copies: bool,
-    work: u8,
-    direct_clean: bool,
-) -> bool {
-    if !no_copies {
-        return false;
-    }
-    if all_compute_queue {
-        return true;
-    }
-    direct_clean && work == crate::waits::COMPUTE
-}
 
 fn joint(host: &Host, pooled: &mut Vec<Pooled>, pure_compute_before: bool) -> Option<ID3D12CommandList> {
     let taken = take_prelude(host)?;
@@ -4260,7 +4210,6 @@ impl Host {
                 ran: std::sync::atomic::AtomicU8::new(crate::waits::ALL_WORK),
                 queries: crate::query::OnList::default(),
                 dirty: std::sync::atomic::AtomicU8::new(crate::waits::ALL_WORK),
-                ever_ran: std::sync::atomic::AtomicU8::new(0),
                 had_copies: std::sync::atomic::AtomicBool::new(false),
                 title_kind: std::sync::atomic::AtomicU8::new(0),
                 _alive: Counted::new(),
@@ -4872,47 +4821,23 @@ impl Host {
             let ordered = cuts.windows(2).all(|w| w[0] < w[1])
                 && cuts.first().is_some_and(|&c| c > 0)
                 && cuts.last().is_some_and(|&c| c < lists.len());
-            let mut direct_clean = self.direct_drained.load(Ordering::Relaxed);
-            let mut tail_from = 0usize;
             let joints = (one_execute() && ordered)
                 .then(|| {
                     let mut prev = 0usize;
-                    let built = parts
+                    parts
                         .iter()
                         .filter_map(|&n| firsts.get(n).map(|_| n))
                         .map(|part| {
-                            let part_lists = &runs[prev..part];
-                            let all_compute_queue =
-                                !part_lists.is_empty() && part_lists.iter().all(|l| l.title_compute());
-                            let no_copies = part_lists.iter().all(|l| !l.had_copies());
-                            let work = part_lists
-                                .iter()
-                                .fold(0u8, |acc, l| acc | l.ever_ran());
-                            let pure_compute =
-                                joint_is_compute_only(all_compute_queue, no_copies, work, direct_clean);
-                            if !pure_compute {
-                                direct_clean = true;
-                            }
+                            let pure_compute = prev < part
+                                && runs[prev..part]
+                                    .iter()
+                                    .all(|l| l.title_compute() && !l.had_copies());
                             prev = part;
                             joint(self, &mut pooled, pure_compute).map(Some)
                         })
-                        .collect::<Option<Vec<_>>>();
-                    tail_from = prev;
-                    built
+                        .collect::<Option<Vec<_>>>()
                 })
                 .flatten();
-            if joints.is_some() {
-                let tail_has_direct_non_compute = runs[tail_from..].iter().any(|l| {
-                    !l.title_compute()
-                        && (l.had_copies() || l.ever_ran() & !crate::waits::COMPUTE != 0)
-                });
-                if tail_has_direct_non_compute {
-                    direct_clean = false;
-                }
-                self.direct_drained.store(direct_clean, Ordering::Relaxed);
-            } else {
-                self.direct_drained.store(false, Ordering::Relaxed);
-            }
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 image_fence::sending(*submitted);
@@ -4978,7 +4903,6 @@ impl Host {
             return Some((submitted, sent));
         }
         submitting(2, runs.len());
-        self.direct_drained.store(false, Ordering::Relaxed);
         *submitted += 1;
         let sent_at = crate::clock::Instant::now();
         // SAFETY: closed lists; the fence and event are ours.
@@ -5406,7 +5330,6 @@ impl HostList {
         self.arena_uses.store(false, Ordering::Release);
         self.ran.store(crate::waits::ALL_WORK, Ordering::Relaxed);
         self.dirty.store(crate::waits::ALL_WORK, Ordering::Relaxed);
-        self.ever_ran.store(0, Ordering::Relaxed);
         self.had_copies.store(false, Ordering::Relaxed);
         // What a list that was not closed still holds back goes with it.
         self.list.forget();
@@ -5481,7 +5404,6 @@ impl HostList {
     pub(crate) fn ran(&self, stages: u8) {
         self.ran.fetch_or(stages, Ordering::Relaxed);
         self.dirty.fetch_or(stages, Ordering::Relaxed);
-        self.ever_ran.fetch_or(stages, Ordering::Relaxed);
         if stages & (crate::waits::COPIES | crate::waits::CLEARS) != 0 {
             self.had_copies.store(true, Ordering::Relaxed);
         }
@@ -5512,11 +5434,6 @@ impl HostList {
             self.ran.load(Ordering::Relaxed),
             self.dirty.load(Ordering::Relaxed),
         )
-    }
-
-    /// Stages recorded on this list (or its prelude) since reset.
-    pub(crate) fn ever_ran(&self) -> u8 {
-        self.ever_ran.load(Ordering::Relaxed)
     }
 
     /// Notes the title list type this host list records for (0 direct, 2 compute).
@@ -6023,11 +5940,7 @@ impl HostList {
             Vec::new()
         };
         if !syncs.is_empty() || !uploads.is_empty() {
-            self.ever_ran.fetch_or(crate::waits::COPIES, Ordering::Relaxed);
             self.had_copies.store(true, Ordering::Relaxed);
-        }
-        if !arena.is_empty() {
-            self.ever_ran.fetch_or(crate::waits::COMPUTE, Ordering::Relaxed);
         }
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && arena.is_empty() {
             return None;

@@ -150,6 +150,9 @@ fn following_cell(page: u64) -> Option<u64> {
 
 const WALKED: usize = 1 << 14;
 const WALKED_FOR: u64 = 900;
+/// Frames before a walked address with no valid BVH header (freed BLAS or
+/// scratch/temp buffer) stops being heated in Pool 15.
+const WALKED_UNINIT_FOR: u64 = 60;
 
 pub(crate) fn in_place() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -773,6 +776,11 @@ impl Memory {
     }
 
     fn walks(&mut self, address: u64, built: bool) {
+        // BVH structures are always 256-byte aligned; skip counters/size slots
+        // so they never heat 256 KiB of neighboring Pool 15 pages.
+        if address & 0xFF != 0 {
+            return;
+        }
         let frame = self.frame;
         if let Some(walked) = self.walked.get_mut(&address) {
             walked.frame = frame;
@@ -782,7 +790,7 @@ impl Memory {
         if self.walked.len() >= WALKED {
             return;
         }
-        let len = VIEW;
+        let len = self.structure_len(address).unwrap_or(VIEW);
         crate::um::heat(address, len, crate::um::Reader::Structure);
         self.walked.insert(address, Walked { len, frame, built });
         self.walked_order.push(address);
@@ -804,8 +812,13 @@ impl Memory {
                         if walked.built {
                             walked.frame = frame;
                         }
+                        walked.frame + WALKED_FOR >= frame
+                    } else {
+                        // No valid BVH header (freed/unmapped BLAS or scratch):
+                        // expire promptly instead of heating 256 KiB of reused
+                        // Pool 15 textures for 900 frames (~38 s).
+                        walked.frame + WALKED_UNINIT_FOR >= frame
                     }
-                    walked.frame + WALKED_FOR >= frame
                 }
                 None => false,
             };

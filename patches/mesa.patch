@@ -314,7 +314,7 @@ index 0000000..fbe1bd1
 +
 +#endif
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
-index ea78270..094e39e 100644
+index ea78270..5f64be9 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
 @@ -14,6 +14,7 @@
@@ -346,7 +346,7 @@ index ea78270..094e39e 100644
  
        if ((bo_flags & RADEON_FLAG_GL2_BYPASS) && ws->info.gfx_level >= GFX9)
           flags |= AMDGPU_VM_MTYPE_UC;
-@@ -348,6 +352,2485 @@ radv_amdgpu_global_bo_list_del(struct radv_amdgpu_winsys *ws, struct radv_amdgpu
+@@ -348,6 +352,2497 @@ radv_amdgpu_global_bo_list_del(struct radv_amdgpu_winsys *ws, struct radv_amdgpu
     u_rwlock_wrunlock(&ws->global_bo_list.lock);
  }
  
@@ -765,11 +765,13 @@ index ea78270..094e39e 100644
 +                           uint64_t base_va, uint64_t offset, uint64_t size, uint32_t ops)
 +{
 +   const uint32_t zero_handle = radv_amdgpu_winsys_bo(um->zero_bo)->bo_handle;
++   const uint64_t va_flags = um->flush_delay ? AMDGPU_VM_DELAY_UPDATE : 0;
 +
 +   while (size > 0) {
 +      const uint64_t within = offset % RADV_AMDGPU_UM_ZERO_SIZE;
 +      const uint64_t chunk = MIN2(size, RADV_AMDGPU_UM_ZERO_SIZE - within);
-+      int r = radv_amdgpu_bo_va_op(ws, zero_handle, within, chunk, base_va + offset, RADEON_FLAG_READ_ONLY, 0, ops);
++      int r = radv_amdgpu_bo_va_op(ws, zero_handle, within, chunk, base_va + offset, RADEON_FLAG_READ_ONLY,
++                                   va_flags, ops);
 +      if (r)
 +         return r;
 +
@@ -784,9 +786,11 @@ index ea78270..094e39e 100644
 +radv_amdgpu_um_bo_va(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_um *um, struct radv_amdgpu_winsys_bo *bo,
 +                     uint64_t bo_offset, uint64_t size, uint64_t va)
 +{
++   const uint64_t va_flags = um->flush_delay ? AMDGPU_VM_DELAY_UPDATE : 0;
++
 +   if (!bo->um_paged)
-+      return radv_amdgpu_bo_va_op(ws, bo->bo_handle, bo_offset, size, va, bo->flags & RADEON_FLAG_GL2_BYPASS, 0,
-+                                  AMDGPU_VA_OP_REPLACE);
++      return radv_amdgpu_bo_va_op(ws, bo->bo_handle, bo_offset, size, va, bo->flags & RADEON_FLAG_GL2_BYPASS,
++                                  va_flags, AMDGPU_VA_OP_REPLACE);
 +
 +   const uint64_t grain = 1ull << bo->um_grain;
 +   int result = 0;
@@ -795,7 +799,7 @@ index ea78270..094e39e 100644
 +      const uint64_t within = (bo_offset + done) & (grain - 1);
 +      const uint64_t n = MIN2(size - done, grain - within);
 +      const uint32_t handle = bo->um_page_rep[page].handle ? bo->um_page_rep[page].handle : bo->um_page_handles[page];
-+      int r = radv_amdgpu_bo_va_op(ws, handle, within, n, va + done, 0, 0, AMDGPU_VA_OP_REPLACE);
++      int r = radv_amdgpu_bo_va_op(ws, handle, within, n, va + done, 0, va_flags, AMDGPU_VA_OP_REPLACE);
 +      if (r)
 +         result = r;
 +      done += n;
@@ -1283,22 +1287,23 @@ index ea78270..094e39e 100644
 +            um->dirty[merged++] = um->dirty[i];
 +         }
 +      }
-+      /* Flush whole merged dirty ranges under um->lock with immediate GEM_VA
-+       * (never splitting a contiguous alias mid-BO, which would multiply kernel
-+       * dma_resv_lock GEM_VA ioctls; and never AMDGPU_VM_DELAY_UPDATE, which piles
-+       * SDMA VM jobs onto title GFX submits and stalls thin BO maps). Yield
-+       * um->lock between ranges once >= 16 MiB (256 pages) have been flushed. */
++      /* Flush whole merged dirty ranges under um->lock with AMDGPU_VM_DELAY_UPDATE
++       * (never splitting a contiguous alias mid-BO, while yielding um->lock between
++       * ranges after >= 4 MiB so CPU page faults never stall behind big flushes;
++       * the upcoming CS submit commits all queued PTE updates in one coalesced VM job). */
 +      uint64_t flushed = 0;
 +      uint32_t done_idx = 0;
++      um->flush_delay = true;
 +      while (done_idx < merged) {
 +         const uint64_t s = um->dirty[done_idx].start;
 +         const uint64_t e = um->dirty[done_idx].end;
 +         radv_amdgpu_um_flush_range(ws, um, s, e);
 +         flushed += (e - s);
 +         done_idx++;
-+         if (flushed >= (256ull << 16))
++         if (flushed >= (64ull << 16))
 +            break;
 +      }
++      um->flush_delay = false;
 +      const uint32_t left = merged - done_idx;
 +      if (left && done_idx)
 +         memmove(um->dirty, um->dirty + done_idx, left * sizeof(*um->dirty));
@@ -1909,7 +1914,13 @@ index ea78270..094e39e 100644
 +   unsigned batch_n = 0;
 +   unsigned count = 0;
 +   const uint64_t retire = p_atomic_read(&um->move_seq) + 1;
++   const bool prev_delay = um->flush_delay;
 +
++   /* Queue collapse GEM_VA updates with AMDGPU_VM_DELAY_UPDATE so a replica collapse
++    * does not synchronously flush all pending delayed VM updates from radv_amdgpu_um_flush
++    * inside um->lock. The next title or move CS submit runs amdgpu_vm_handle_moved before
++    * executing any shader. */
++   um->flush_delay = true;
 +   for (uint64_t page = first; page <= last; page++) {
 +      struct radv_amdgpu_um_frame *rep = &pool->um_page_rep[page];
 +      if (!rep->handle)
@@ -1932,6 +1943,7 @@ index ea78270..094e39e 100644
 +   }
 +   if (batch_n)
 +      radv_amdgpu_um_reshow_pool(ws, um, pool, batch, batch_n);
++   um->flush_delay = prev_delay;
 +   return count;
 +}
 +
@@ -2832,7 +2844,7 @@ index ea78270..094e39e 100644
  static void
  radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
  {
-@@ -355,6 +2838,11 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
+@@ -355,6 +2850,11 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
     struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
     int r;
  
@@ -2844,7 +2856,7 @@ index ea78270..094e39e 100644
     r = radv_amdgpu_virtual_bo_clear_mapping(ws, bo);
     if (r) {
        fprintf(stderr, "radv/amdgpu: Failed to clear a PRT VA region (%d).\n", r);
-@@ -377,6 +2865,8 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
+@@ -377,6 +2877,8 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
        return;
     }
  
@@ -2853,7 +2865,7 @@ index ea78270..094e39e 100644
     if (bo->cpu_map)
        munmap(bo->cpu_map, bo->base.size);
  
-@@ -567,7 +3057,9 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
+@@ -567,7 +3069,9 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
     bo->va_handle = va_handle;
  
     request.alloc_size = size;
@@ -2864,7 +2876,7 @@ index ea78270..094e39e 100644
  
     if (initial_domain & RADEON_DOMAIN_VRAM) {
        request.preferred_heap |= AMDGPU_GEM_DOMAIN_VRAM;
-@@ -815,6 +3307,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
+@@ -815,6 +3319,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
      */
     *out_bo = NULL;
  
@@ -2876,7 +2888,7 @@ index ea78270..094e39e 100644
     bo = CALLOC_STRUCT(radv_amdgpu_winsys_bo);
     if (!bo)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
-@@ -1212,7 +3709,7 @@ radv_amdgpu_winsys_bo_make_resident(struct radeon_winsys *_ws, struct radeon_win
+@@ -1212,7 +3721,7 @@ radv_amdgpu_winsys_bo_make_resident(struct radeon_winsys *_ws, struct radeon_win
     /* Do not add the BO to the global list if it's a local BO because the
      * kernel maintains a list for us.
      */
@@ -2885,7 +2897,7 @@ index ea78270..094e39e 100644
        return VK_SUCCESS;
  
     /* Do not add the BO twice to the global list if the allbos debug
-@@ -1324,6 +3821,8 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
+@@ -1324,6 +3833,8 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
     ws->base.buffer_virtual_bind = radv_amdgpu_winsys_bo_virtual_bind;
     ws->base.buffer_get_flags_from_fd = radv_amdgpu_bo_get_flags_from_fd;
     ws->base.buffer_make_resident = radv_amdgpu_winsys_bo_make_resident;
@@ -3072,7 +3084,7 @@ index 8d06821..7ded882 100644
  
     ws->chain_ib = !BITSET_TEST(debug_flags, RADV_DEBUG_NO_IB_CHAINING);
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
-index bf1236b..7f5f09c 100644
+index bf1236b..1108dc5 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
 @@ -13,6 +13,7 @@
@@ -3083,7 +3095,7 @@ index bf1236b..7f5f09c 100644
  #include "util/rwlock.h"
  #include "util/simple_mtx.h"
  #include "ac_gpu_info.h"
-@@ -37,6 +38,141 @@ struct radv_amdgpu_alloc_tracker {
+@@ -37,6 +38,142 @@ struct radv_amdgpu_alloc_tracker {
     uint32_t refcount;
  };
  
@@ -3131,6 +3143,7 @@ index bf1236b..7f5f09c 100644
 +   struct radv_amdgpu_um *next;
 +   simple_mtx_t lock;
 +   simple_mtx_t flush_lock;
++   bool flush_delay;
 +   uint32_t refcount;
 +   uintptr_t cookie;
 +   struct rb_tree aliases;
@@ -3225,7 +3238,7 @@ index bf1236b..7f5f09c 100644
  struct radv_amdgpu_winsys {
     struct radeon_winsys base;
     ac_drm_device *dev;
-@@ -53,6 +189,7 @@ struct radv_amdgpu_winsys {
+@@ -53,6 +190,7 @@ struct radv_amdgpu_winsys {
     uint64_t perftest;
  
     struct radv_amdgpu_alloc_tracker *alloc_tracker;
