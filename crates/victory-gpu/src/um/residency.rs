@@ -11,22 +11,17 @@ const WHOLE: usize = 64 << 20;
 const READ: usize = 4096;
 const PROBATION: u8 = 10;
 const WARM: u8 = 2;
-/// Sustained GPU-read ticks (`2.4 s > 2 * WRITTEN_TICKS`) required before
-/// moving a `card_written` page whole to VRAM, so one-shot unpacked static
-/// BLASes wait out the `1–2 s` `WRITTEN` window and promote as zero-stall VRAM
-/// replicas (`COPY_BATCH = 64`) instead of moving whole and causing `DOWN_TOUCHED`
-/// / `MOVING_WAIT` CPU stalls when Pool 15 pages are later reused, while
-/// continuously GPU-written dynamic TLAS/BLAS/scratch still promote whole.
-const WARM_WRITTEN: u8 = 12;
-
-fn written_page_ready(flags: u8, hits: u8, card_written: bool) -> bool {
-    !card_written || (flags & STRIKES == 0 && hits >= WARM_WRITTEN)
-}
+/// Sustained GPU-read ticks (3.2 s) required before moving a `card_written`
+/// page whole to VRAM, filtering out short-lived Pool 15 pages that get
+/// CPU-touched (`DOWN_TOUCHED` / `MOVING_WAIT` stalls) shortly after creation,
+/// while `MOST = 128` lets `runs()` prioritize the highest-`hits` persistent
+/// RT BVHs first.
+const WARM_WRITTEN: u8 = 16;
 const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
 const RUN: usize = 16;
 const WAVE: u64 = 5;
-const MOST: usize = 384;
+const MOST: usize = 128;
 const RETIRES: usize = 48;
 const VIEWS: usize = 4;
 const MOST_POOLS: usize = 255;
@@ -130,11 +125,8 @@ static WRITTEN: [[AtomicU64; PAGES / 64]; 2] =
     [const { [const { AtomicU64::new(0) }; PAGES / 64] }; 2];
 static WRITTEN_NOW: AtomicUsize = AtomicUsize::new(0);
 
-/// Ticks of a round of [`WRITTEN`]: 1 s (1–2 s window across two rounds).
-/// Continuously GPU-written dynamic TLAS/BLAS/scratch stay marked across every
-/// rotation, while one-shot unpacked static BLASes in Pool 15 clear within
-/// 1–2 s and promote as zero-stall read-only VRAM replicas (`copy_up`).
-const WRITTEN_TICKS: u64 = 5;
+/// Ticks of a round of [`WRITTEN`]: 30 s.
+const WRITTEN_TICKS: u64 = 150;
 
 /// Whether a page that goes to the card gets a copy there and keeps its own
 /// frame in memory, where the CPU and the pool window stay (on unless
@@ -157,9 +149,9 @@ fn bit(bits: &[AtomicU64; PAGES / 64], page: usize, set: bool) {
         return;
     };
     if set {
-        word.fetch_or(1 << (page % 64), Ordering::SeqCst);
+        word.fetch_or(1 << (page % 64), Ordering::Relaxed);
     } else {
-        word.fetch_and(!(1 << (page % 64)), Ordering::SeqCst);
+        word.fetch_and(!(1 << (page % 64)), Ordering::Relaxed);
     }
 }
 
@@ -171,17 +163,6 @@ fn card_written(paged: &Paged, index: usize) -> bool {
         WRITTEN
             .iter()
             .any(|round| round[page / 64].load(Ordering::Relaxed) & 1 << (page % 64) != 0)
-    })
-}
-
-/// Sequentially-consistent [`card_written`] check for Dekker ordering against
-/// [`card_writes`] inside [`copy_up`].
-fn card_written_seqcst(paged: &Paged, index: usize) -> bool {
-    paged.views_of(index).any(|view| {
-        let page = view >> 16;
-        WRITTEN
-            .iter()
-            .any(|round| round[page / 64].load(Ordering::SeqCst) & 1 << (page % 64) != 0)
     })
 }
 
@@ -219,9 +200,7 @@ pub(crate) fn card_writes(ranges: &[(usize, usize)]) {
     if !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    let now_idx = WRITTEN_NOW.load(Ordering::Relaxed) & 1;
-    let now = &WRITTEN[now_idx];
-    let prev = &WRITTEN[1 - now_idx];
+    let now = &WRITTEN[WRITTEN_NOW.load(Ordering::Relaxed) & 1];
     for &(start, end) in ranges {
         if start >= end || start >= SPACE.1 {
             continue;
@@ -231,27 +210,10 @@ pub(crate) fn card_writes(ranges: &[(usize, usize)]) {
             let low = if word == first / 64 { first % 64 } else { 0 };
             let high = if word == last / 64 { last % 64 } else { 63 };
             let mask = (u64::MAX << low) & (u64::MAX >> (63 - high));
-            let had = now[word].load(Ordering::Relaxed);
-            if had & mask != mask {
-                let was = now[word].fetch_or(mask, Ordering::SeqCst)
-                    | prev[word].load(Ordering::Relaxed);
-                // First GPU write to previously non-written pages: reset `hits`
-                // so a hot Pool 15 page reused for a one-shot BLAS unpack waits
-                // out `WRITTEN` for a zero-stall replica instead of moving whole.
-                let mut fresh = mask & !was;
-                while fresh != 0 {
-                    let page = word * 64 + fresh.trailing_zeros() as usize;
-                    fresh &= fresh - 1;
-                    if let Some((id, index)) = forward(page)
-                        && let Some(paged) = pool(id).filter(|p| index < p.pages())
-                    {
-                        paged.hits[index].store(0, Ordering::Relaxed);
-                    }
-                }
-            } else {
-                std::sync::atomic::fence(Ordering::SeqCst);
+            if now[word].load(Ordering::Relaxed) & mask != mask {
+                now[word].fetch_or(mask, Ordering::Relaxed);
             }
-            let mut copied = COPIED[word].load(Ordering::SeqCst) & mask;
+            let mut copied = COPIED[word].load(Ordering::Relaxed) & mask;
             while copied != 0 {
                 let page = word * 64 + copied.trailing_zeros() as usize;
                 copied &= copied - 1;
@@ -1209,7 +1171,10 @@ fn tick(ticks: u64) {
                 // `play-20261202-203523`). Require sustained GPU reads
                 // (`WARM_WRITTEN`) before moving whole, and keep struck pages
                 // in memory.
-                if copies() && !written_page_ready(flags, hits, card_written(paged, index)) {
+                if copies()
+                    && card_written(paged, index)
+                    && (flags & STRIKES != 0 || hits < WARM_WRITTEN)
+                {
                     hot[HOT_WRITTEN] += 1;
                     continue;
                 }
@@ -1628,30 +1593,6 @@ fn copy_up(um: &Um, pages: &[(&Paged, usize, usize)]) -> bool {
     // (As for a move: no view of these pages is made between here and the
     // look at their views below.)
     let maps = um.state();
-    // Publish `COPIED` before checking `WRITTEN` (Dekker pair with `card_writes`)
-    // so a concurrent GPU write cannot miss the replica nor can we replicate a
-    // page the card just started writing.
-    ready.retain(|&(paged, index, _)| {
-        for view in paged.views_of(index) {
-            bit(&COPIED, view >> 16, true);
-        }
-        if paged.rep[index].load(Ordering::Acquire) == 0
-            || touched_by_processor(paged, index)
-            || card_written_seqcst(paged, index)
-        {
-            paged.rep[index].store(0, Ordering::Release);
-            paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
-            for view in paged.views_of(index) {
-                bit(&COPIED, view >> 16, false);
-            }
-            return false;
-        }
-        true
-    });
-    if ready.is_empty() {
-        drop(maps);
-        return false;
-    }
     let runs = runs_of(ready.iter().map(|&(paged, index, _)| (paged, index)));
     let started = Instant::now();
     let made = um.replicate_runs(&runs);
@@ -1668,12 +1609,8 @@ fn copy_up(um: &Um, pages: &[(&Paged, usize, usize)]) -> bool {
         if !made
             || paged.rep[index].load(Ordering::Acquire) == 0
             || touched_by_processor(paged, index)
-            || card_written_seqcst(paged, index)
         {
             paged.rep[index].store(0, Ordering::Release);
-            for view in paged.views_of(index) {
-                bit(&COPIED, view >> 16, false);
-            }
             um.collapse_runs(&[[
                 paged.window as u64,
                 (index * K64) as u64,
@@ -1682,6 +1619,9 @@ fn copy_up(um: &Um, pages: &[(&Paged, usize, usize)]) -> bool {
             continue;
         }
         placed(paged, index, true);
+        for view in paged.views_of(index) {
+            bit(&COPIED, view >> 16, true);
+        }
         count(what, 1);
         count(COPIES, 1);
     }
@@ -1914,21 +1854,7 @@ pub(super) fn line() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ON_CARD, RETIRED, SETTLED, WARM_WRITTEN, WRITTEN_TICKS, settled_strikes, written_page_ready,
-    };
-
-    #[test]
-    fn written_page_waits_past_written_window_before_whole_move() {
-        // WARM_WRITTEN must exceed 2 * WRITTEN_TICKS so one-shot unpacked BLASes
-        // clear WRITTEN and promote as zero-stall replicas instead of whole.
-        assert!(u64::from(WARM_WRITTEN) > 2 * WRITTEN_TICKS);
-        assert!(written_page_ready(0, 2, false));
-        assert!(written_page_ready(0x10, 2, false));
-        assert!(!written_page_ready(0, WARM_WRITTEN - 1, true));
-        assert!(written_page_ready(0, WARM_WRITTEN, true));
-        assert!(!written_page_ready(0x10, WARM_WRITTEN, true));
-    }
+    use super::{ON_CARD, RETIRED, SETTLED, settled_strikes};
 
     #[test]
     fn four_strikes_settle_a_page_in_ram() {
