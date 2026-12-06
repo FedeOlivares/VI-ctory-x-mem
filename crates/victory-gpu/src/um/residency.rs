@@ -15,7 +15,7 @@ const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
 const RUN: usize = 16;
 const WAVE: u64 = 5;
-const MOST: usize = 128;
+const MOST: usize = 512;
 const RETIRES: usize = 48;
 const VIEWS: usize = 4;
 const MOST_POOLS: usize = 255;
@@ -117,23 +117,10 @@ static COPIED: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 6
 /// would land in the copy and never reach the page's own frame.
 static WRITTEN: [[AtomicU64; PAGES / 64]; 2] =
     [const { [const { AtomicU64::new(0) }; PAGES / 64] }; 2];
-/// Pages written for the first time inside the current 2-tick burst window
-/// (cleared every 2 ticks = 400 ms) so multi-submission one-shot static BLAS
-/// unpack/build bursts in the same frame do not look like recurring writes.
-static WRITTEN_FRESH: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
-/// Title pages written by the card again *after* their initial burst cleared
-/// (dynamic TLAS / skinned BLAS / RT scratch written across multiple frames).
-/// Rotated alongside [`WRITTEN`] every [`WRITTEN_TICKS`].
-static WRITTEN_REPEAT: [[AtomicU64; PAGES / 64]; 2] =
-    [const { [const { AtomicU64::new(0) }; PAGES / 64] }; 2];
 static WRITTEN_NOW: AtomicUsize = AtomicUsize::new(0);
 
-/// Ticks of a round of [`WRITTEN`] / [`WRITTEN_REPEAT`]: 3 s (3–6 s safety
-/// window across two rounds). One-shot unpacked static BLASes wait out this
-/// window and promote as zero-stall read-only VRAM replicas (`copy_up`), while
-/// continuously GPU-written dynamic TLAS/BLAS/scratch hit [`WRITTEN_REPEAT`]
-/// within 400 ms and promote whole immediately at normal [`WARM`].
-const WRITTEN_TICKS: u64 = 15;
+/// Ticks of a round of [`WRITTEN`]: 30 s.
+const WRITTEN_TICKS: u64 = 150;
 
 /// Whether a page that goes to the card gets a copy there and keeps its own
 /// frame in memory, where the CPU and the pool window stay (on unless
@@ -173,26 +160,6 @@ fn card_written(paged: &Paged, index: usize) -> bool {
     })
 }
 
-/// Whether the card wrote page `index` repeatedly across separate ticks
-/// (continuously updated dynamic TLAS/BLAS/scratch rather than a one-shot
-/// static BLAS unpack).
-fn card_written_repeat(paged: &Paged, index: usize) -> bool {
-    paged.views_of(index).any(|view| {
-        let page = view >> 16;
-        WRITTEN_REPEAT
-            .iter()
-            .any(|round| round[page / 64].load(Ordering::Relaxed) & 1 << (page % 64) != 0)
-    })
-}
-
-/// Whether a `card_written` page should move whole to VRAM under [`copies`]:
-/// only continuously GPU-written dynamic pages (`repeat`) that have never been
-/// CPU-struck. One-shot unpacked static BLASes wait out [`WRITTEN`] and promote
-/// as zero-stall read-only VRAM replicas (`copy_up`).
-fn written_allows_whole(flags: u8, written: bool, repeat: bool) -> bool {
-    !written || (flags & STRIKES == 0 && repeat)
-}
-
 /// Takes the copy on the card from page `index`, if it has one or is being
 /// given one: the card reads the page's own frame from its next submission
 /// on. Nothing is copied or waited for. Counted as `why`.
@@ -227,10 +194,7 @@ pub(crate) fn card_writes(ranges: &[(usize, usize)]) {
     if !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    let cur = WRITTEN_NOW.load(Ordering::Relaxed) & 1;
-    let now = &WRITTEN[cur];
-    let prev = &WRITTEN[1 - cur];
-    let rep_now = &WRITTEN_REPEAT[cur];
+    let now = &WRITTEN[WRITTEN_NOW.load(Ordering::Relaxed) & 1];
     for &(start, end) in ranges {
         if start >= end || start >= SPACE.1 {
             continue;
@@ -240,19 +204,8 @@ pub(crate) fn card_writes(ranges: &[(usize, usize)]) {
             let low = if word == first / 64 { first % 64 } else { 0 };
             let high = if word == last / 64 { last % 64 } else { 63 };
             let mask = (u64::MAX << low) & (u64::MAX >> (63 - high));
-            let already =
-                (now[word].load(Ordering::Relaxed) | prev[word].load(Ordering::Relaxed)) & mask;
-            let fresh = WRITTEN_FRESH[word].load(Ordering::Relaxed) & mask;
-            let repeated = already & !fresh;
-            if repeated != 0 && (rep_now[word].load(Ordering::Relaxed) & repeated) != repeated {
-                rep_now[word].fetch_or(repeated, Ordering::Relaxed);
-            }
             if now[word].load(Ordering::Relaxed) & mask != mask {
                 now[word].fetch_or(mask, Ordering::Relaxed);
-            }
-            let newly = mask & !already;
-            if newly != 0 && (WRITTEN_FRESH[word].load(Ordering::Relaxed) & newly) != newly {
-                WRITTEN_FRESH[word].fetch_or(newly, Ordering::Relaxed);
             }
             let mut copied = COPIED[word].load(Ordering::Relaxed) & mask;
             while copied != 0 {
@@ -1023,21 +976,9 @@ fn tick(ticks: u64) {
         .enumerate()
         .filter_map(|(id, p)| Some((id, p.clone()?)))
         .collect();
-    if ticks.is_multiple_of(2) {
-        for word in &WRITTEN_FRESH {
-            if word.load(Ordering::Relaxed) != 0 {
-                word.store(0, Ordering::Relaxed);
-            }
-        }
-    }
     if ticks.is_multiple_of(WRITTEN_TICKS) {
         let next = 1 - (WRITTEN_NOW.load(Ordering::Relaxed) & 1);
         for word in &WRITTEN[next] {
-            if word.load(Ordering::Relaxed) != 0 {
-                word.store(0, Ordering::Relaxed);
-            }
-        }
-        for word in &WRITTEN_REPEAT[next] {
             if word.load(Ordering::Relaxed) != 0 {
                 word.store(0, Ordering::Relaxed);
             }
@@ -1221,17 +1162,9 @@ fn tick(ticks: u64) {
                 // a touch of a page on the move waits for the card's queue:
                 // 17 to 38 ms at the longest in 20 of 27 windows of 5 s with
                 // 553 such pages going up in two minutes (run
-                // `play-20261202-203523`). Only continuously GPU-written pages
-                // (`card_written_repeat`) with zero CPU strikes move whole;
-                // one-shot unpacked static BLASes wait out `WRITTEN` (3-6 s)
-                // and promote as zero-stall read-only VRAM replicas (`copy_up`).
-                if copies()
-                    && !written_allows_whole(
-                        flags,
-                        card_written(paged, index),
-                        card_written_repeat(paged, index),
-                    )
-                {
+                // `play-20261202-203523`). One the CPU came back to stays
+                // in memory.
+                if flags & STRIKES != 0 && copies() && card_written(paged, index) {
                     hot[HOT_WRITTEN] += 1;
                     continue;
                 }
@@ -1382,14 +1315,15 @@ enum MoveKind {
     UpCopy,
 }
 
-/// Whole-move pages whose copies are waited for together: a first touch of one
-/// of them waits for its batch alone.
+/// Whole-demotion pages whose copies are waited for together: a first touch of
+/// one of them waits for its batch alone.
 const BATCH: usize = 32;
 
-/// Zero-stall replica pages (`copy_up`) promoted in one copy submit: replicas
-/// never mark pages `MOVING` and never block CPU touches (`reaching` collapses
-/// them immediately), so batching 64 pages halves full-GPU-draining copy submits
-/// while keeping `um.state()` / `um->lock` holds under ~8 ms.
+/// Promotion batch size (`UpCopy` and `UpWhole`): grouping 64 pages in one
+/// pure-direction copy submit cuts full-GPU-draining RADV swap submits ~3× and
+/// raises Pool 15 BVH ramp throughput from ~6 to ~20 MiB/s (`MOST = 512`) so
+/// the 1.4 GiB RT working set reaches VRAM during startup instead of taking
+/// 4–5 minutes, while keeping `um->lock` holds under ~8 ms.
 const COPY_BATCH: usize = 64;
 
 /// The time a tick gives to moves; the rest of the plan waits for the next
@@ -1421,8 +1355,8 @@ fn drain() {
                 break;
             };
             let limit = match kind {
-                MoveKind::UpCopy => COPY_BATCH,
-                MoveKind::Down | MoveKind::UpWhole => BATCH,
+                MoveKind::UpCopy | MoveKind::UpWhole => COPY_BATCH,
+                MoveKind::Down => BATCH,
             };
             let mut pages = 0;
             std::iter::from_fn(|| {
@@ -1471,18 +1405,8 @@ fn move_batch(
             if !card && collapse(paged, index, what) {
                 continue;
             }
-            if card && copies() {
-                if !card_written(paged, index) {
-                    up.push((&**paged, index, what));
-                } else if paged.combined.load(Ordering::Relaxed)
-                    || written_allows_whole(
-                        paged.flags[index].load(Ordering::Relaxed),
-                        true,
-                        card_written_repeat(paged, index),
-                    )
-                {
-                    whole.push((id, index, true, what));
-                }
+            if card && copies() && !card_written(paged, index) {
+                up.push((&**paged, index, what));
             } else {
                 whole.push((id, index, card, what));
             }
@@ -1921,7 +1845,7 @@ pub(super) fn line() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ON_CARD, RETIRED, SETTLED, settled_strikes, written_allows_whole};
+    use super::{ON_CARD, RETIRED, SETTLED, settled_strikes};
 
     #[test]
     fn four_strikes_settle_a_page_in_ram() {
@@ -1932,18 +1856,5 @@ mod tests {
             assert!(settled_strikes(strikes << 4));
             assert!(settled_strikes((strikes << 4) | RETIRED));
         }
-    }
-
-    #[test]
-    fn one_shot_written_pages_wait_while_repeated_dynamic_writes_move_whole() {
-        // Non-written page is always eligible (takes replica copy_up).
-        assert!(written_allows_whole(0, false, false));
-        assert!(written_allows_whole(1 << 4, false, false));
-        // Single-shot unpacked static BLAS (written=true, repeat=false): waits for replica.
-        assert!(!written_allows_whole(0, true, false));
-        // Continuously written dynamic TLAS/BLAS/scratch (written=true, repeat=true):
-        // moves whole immediately when unstruck, held back once CPU-struck.
-        assert!(written_allows_whole(0, true, true));
-        assert!(!written_allows_whole(1 << 4, true, true));
     }
 }
