@@ -11,11 +11,16 @@ const WHOLE: usize = 64 << 20;
 const READ: usize = 4096;
 const PROBATION: u8 = 10;
 const WARM: u8 = 2;
+/// Sustained GPU-read ticks (1.6 s) required before moving a `card_written`
+/// page whole to VRAM, so transient Pool 15 pages the CPU reads right after
+/// creation stay in RAM instead of triggering whole-up + `DOWN_TOUCHED` churn,
+/// while persistent live RT BVHs promote fast at `MOST = 384`.
+const WARM_WRITTEN: u8 = 8;
 const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
 const RUN: usize = 16;
 const WAVE: u64 = 5;
-const MOST: usize = 512;
+const MOST: usize = 384;
 const RETIRES: usize = 48;
 const VIEWS: usize = 4;
 const MOST_POOLS: usize = 255;
@@ -1162,9 +1167,13 @@ fn tick(ticks: u64) {
                 // a touch of a page on the move waits for the card's queue:
                 // 17 to 38 ms at the longest in 20 of 27 windows of 5 s with
                 // 553 such pages going up in two minutes (run
-                // `play-20261202-203523`). One the CPU came back to stays
+                // `play-20261202-203523`). Require sustained GPU reads
+                // (`WARM_WRITTEN`) before moving whole, and keep struck pages
                 // in memory.
-                if flags & STRIKES != 0 && copies() && card_written(paged, index) {
+                if copies()
+                    && card_written(paged, index)
+                    && (flags & STRIKES != 0 || hits < WARM_WRITTEN)
+                {
                     hot[HOT_WRITTEN] += 1;
                     continue;
                 }
@@ -1315,15 +1324,14 @@ enum MoveKind {
     UpCopy,
 }
 
-/// Whole-demotion pages whose copies are waited for together: a first touch of
-/// one of them waits for its batch alone.
+/// Whole-move pages (`Down` and `UpWhole`) whose copies are waited for
+/// together: keeping whole batches at 32 bounds `touch_wait` and `settle`.
 const BATCH: usize = 32;
 
-/// Promotion batch size (`UpCopy` and `UpWhole`): grouping 64 pages in one
-/// pure-direction copy submit cuts full-GPU-draining RADV swap submits ~3× and
-/// raises Pool 15 BVH ramp throughput from ~6 to ~20 MiB/s (`MOST = 512`) so
-/// the 1.4 GiB RT working set reaches VRAM during startup instead of taking
-/// 4–5 minutes, while keeping `um->lock` holds under ~8 ms.
+/// Zero-stall replica promotion batch size (`UpCopy`): replicas never mark
+/// pages `MOVING` and never block CPU touches, so 64 pages per copy submit
+/// cuts full-GPU-draining RADV swap submits in half while keeping `um->lock`
+/// holds short.
 const COPY_BATCH: usize = 64;
 
 /// The time a tick gives to moves; the rest of the plan waits for the next
@@ -1355,8 +1363,8 @@ fn drain() {
                 break;
             };
             let limit = match kind {
-                MoveKind::UpCopy | MoveKind::UpWhole => COPY_BATCH,
-                MoveKind::Down => BATCH,
+                MoveKind::UpCopy => COPY_BATCH,
+                MoveKind::Down | MoveKind::UpWhole => BATCH,
             };
             let mut pages = 0;
             std::iter::from_fn(|| {
