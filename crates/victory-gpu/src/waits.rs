@@ -14,19 +14,25 @@ pub(crate) const ALL_WORK: u8 = SHADERS | COPIES | CLEARS;
 /// Bit layout inside [`Asked`]:
 /// - bits 0..3: shader stages waited for execution (WAR or RAW)
 /// - bits 3..6: shader stages with a prior write needing cache visibility (RAW/WAW)
-/// - bit 6: `UNNAMED` (sync outside shaders: copy, resolve, clear, all)
+/// - bit 6: `UNNAMED` (sync outside shaders/copy/resolve/clear, e.g. `ALL`)
 /// - bit 7: `FINAL` (names indirect arguments final)
-/// - bit 8: `AFTER_COMPUTE` (a waiting barrier in the group targets `COMPUTE_SHADING`)
-/// - bit 9: `AFTER_OTHER` (a waiting barrier in the group targets draws, indirect, all, or none)
+/// - bits 8..11: shader stages targeted in `SyncAfter` (`COMPUTE | DRAWS_NON_PIXEL | DRAWS_PIXEL`)
+/// - bit 11: `AFTER_OTHER` (`SyncAfter` includes non-shader stages, `ALL`, or `NONE`)
+/// - bit 12: `BEFORE_COPY` (`SyncBefore` includes `COPY` or `RESOLVE`)
+/// - bit 13: `BEFORE_CLEAR` (`SyncBefore` includes `CLEAR_UNORDERED_ACCESS_VIEW`)
 const EXEC_MASK: u16 = SHADERS as u16;
 const WRITE_SHIFT: u32 = 3;
 const WRITE_MASK: u16 = (SHADERS as u16) << WRITE_SHIFT;
 const UNNAMED: u16 = 1 << 6;
 /// A barrier of the group names indirect arguments final ([`finals`]).
 const FINAL: u16 = 1 << 7;
-const AFTER_COMPUTE: u16 = 1 << 8;
-const AFTER_OTHER: u16 = 1 << 9;
-const ASKED_MASK: u16 = EXEC_MASK | WRITE_MASK | UNNAMED | FINAL | AFTER_COMPUTE | AFTER_OTHER;
+const AFTER_SHIFT: u32 = 8;
+const AFTER_MASK: u16 = (SHADERS as u16) << AFTER_SHIFT;
+const AFTER_OTHER: u16 = 1 << 11;
+const BEFORE_COPY: u16 = 1 << 12;
+const BEFORE_CLEAR: u16 = 1 << 13;
+const ASKED_MASK: u16 =
+    EXEC_MASK | WRITE_MASK | UNNAMED | FINAL | AFTER_MASK | AFTER_OTHER | BEFORE_COPY | BEFORE_CLEAR;
 
 const GLOBAL: u32 = 0;
 const TEXTURE: u32 = 1;
@@ -122,12 +128,45 @@ impl Asked {
         self.0 & UNNAMED == 0
     }
 
+    /// Shader stages targeted as `SyncAfter` (`COMPUTE | DRAWS_NON_PIXEL |
+    /// DRAWS_PIXEL`), or `SHADERS` when any barrier in the group targets a
+    /// non-shader stage (`ALL`, `DRAW`, `EXECUTE_INDIRECT`, `COPY`, `NONE`, etc.).
+    pub(crate) fn after_stages(self) -> u8 {
+        let stages = ((self.0 & AFTER_MASK) >> AFTER_SHIFT) as u8;
+        if self.0 & AFTER_OTHER != 0 || stages == 0 {
+            SHADERS
+        } else {
+            stages
+        }
+    }
+
+    /// True when any waiting barrier in the group targets non-shader stages
+    /// in `SyncAfter` (e.g., `COPY`, `EXECUTE_INDIRECT`, `DRAW`, `ALL`, `NONE`).
+    pub(crate) fn after_other(self) -> bool {
+        self.0 & AFTER_OTHER != 0
+    }
+
     /// True when every waiting barrier in the group strictly targets
-    /// `D3D12_BARRIER_SYNC_COMPUTE_SHADING` as its `SyncAfter`, so the host
-    /// barrier can emit `SyncAfter = COMPUTE_SHADING` instead of stalling
-    /// graphics shaders (`ALL_SHADING`).
+    /// `D3D12_BARRIER_SYNC_COMPUTE_SHADING` as its `SyncAfter`.
+    #[allow(dead_code)]
     pub(crate) fn compute_only_after(self) -> bool {
-        self.0 & AFTER_COMPUTE != 0 && self.0 & AFTER_OTHER == 0
+        self.after_stages() == COMPUTE
+    }
+
+    /// True when a waiting barrier in the group waits on `COPY` or `RESOLVE`.
+    pub(crate) fn before_copy(self) -> bool {
+        self.0 & BEFORE_COPY != 0
+    }
+
+    /// True when a waiting barrier in the group waits on `CLEAR_UNORDERED_ACCESS_VIEW`.
+    pub(crate) fn before_clear(self) -> bool {
+        self.0 & BEFORE_CLEAR != 0
+    }
+
+    /// True when a waiting barrier in the group waits on `COPY`, `RESOLVE`,
+    /// or `CLEAR_UNORDERED_ACCESS_VIEW` (in addition to or instead of shaders).
+    pub(crate) fn has_non_shader_before(self) -> bool {
+        self.0 & (BEFORE_COPY | BEFORE_CLEAR) != 0
     }
 }
 
@@ -160,6 +199,8 @@ fn waited(kind: u32, scope: Scope) -> u16 {
     const ALL_SHADING: u32 = 0x1000;
     const NON_PIXEL_SHADING: u32 = 0x2000;
     const SHADING: u32 = ALL_SHADING | NON_PIXEL_SHADING;
+    const COPY_SYNC: u32 = 0x200 | 0x400; // COPY | RESOLVE
+    const CLEAR_SYNC: u32 = 0x4_0000; // CLEAR_UNORDERED_ACCESS_VIEW
     const READS: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x1_0000;
     if scope.sync_before == NONE || scope.access_before == NO_ACCESS {
         return 0;
@@ -176,7 +217,7 @@ fn waited(kind: u32, scope: Scope) -> u16 {
             return 0;
         }
     }
-    if scope.sync_before & !(DRAWING | COMPUTING | SHADING) != 0 {
+    if scope.sync_before & !(DRAWING | COMPUTING | SHADING | COPY_SYNC | CLEAR_SYNC) != 0 {
         return EXEC_MASK | WRITE_MASK | UNNAMED | AFTER_OTHER;
     }
     let mut stages = 0u16;
@@ -189,20 +230,42 @@ fn waited(kind: u32, scope: Scope) -> u16 {
     if scope.sync_before & (PIXEL_DRAW | ALL_SHADING) != 0 {
         stages |= u16::from(DRAWS_PIXEL);
     }
-    // Strictly D3D12_BARRIER_SYNC_COMPUTE_SHADING (0x80) only — any other bit
-    // (including EXECUTE_INDIRECT 0x800, ALL_SHADING, NON_PIXEL_SHADING, DRAW,
-    // or NONE/ALL) conservatively routes to `AFTER_OTHER` (`ALL_SHADING`).
-    const COMPUTE_ONLY_SYNC: u32 = 0x80;
-    let after_bit = if scope.sync_after == COMPUTE_ONLY_SYNC {
-        AFTER_COMPUTE
+    let mut non_shader = 0u16;
+    if scope.sync_before & COPY_SYNC != 0 {
+        non_shader |= BEFORE_COPY;
+    }
+    if scope.sync_before & CLEAR_SYNC != 0 {
+        non_shader |= BEFORE_CLEAR;
+    }
+    // Pure shader-only `SyncAfter` bits: VERTEX_SHADING (0x8), PIXEL_SHADING
+    // (0x10), COMPUTE_SHADING (0x80), ALL_SHADING (0x1000), NON_PIXEL_SHADING
+    // (0x2000). Any other bit (DRAW, IA, DS, RT, COPY, EXECUTE_INDIRECT, ALL,
+    // or NONE) routes conservatively to `AFTER_OTHER`.
+    const VERTEX_AFTER: u32 = 0x8;
+    const PIXEL_AFTER: u32 = 0x10;
+    const COMPUTE_AFTER: u32 = 0x80;
+    const PURE_SHADER_AFTER: u32 =
+        VERTEX_AFTER | PIXEL_AFTER | COMPUTE_AFTER | ALL_SHADING | NON_PIXEL_SHADING;
+    let after_bits = if scope.sync_after != 0 && scope.sync_after & !PURE_SHADER_AFTER == 0 {
+        let mut a = 0u16;
+        if scope.sync_after & (COMPUTE_AFTER | SHADING) != 0 {
+            a |= u16::from(COMPUTE);
+        }
+        if scope.sync_after & (VERTEX_AFTER | SHADING) != 0 {
+            a |= u16::from(DRAWS_NON_PIXEL);
+        }
+        if scope.sync_after & (PIXEL_AFTER | ALL_SHADING) != 0 {
+            a |= u16::from(DRAWS_PIXEL);
+        }
+        a << AFTER_SHIFT
     } else {
         AFTER_OTHER
     };
     if before_read_only {
         // Pure WAR hazard: execution dependency only (no dirty writes).
-        stages | after_bit
+        stages | non_shader | after_bits
     } else {
-        stages | (stages << WRITE_SHIFT) | after_bit
+        stages | (stages << WRITE_SHIFT) | non_shader | after_bits
     }
 }
 
@@ -226,56 +289,143 @@ pub(crate) fn precise() -> bool {
 }
 
 #[cfg(windows)]
-fn sync_before_mask(stages: u8) -> D3D12_BARRIER_SYNC {
-    let mut before = 0;
+fn sync_stage_mask(stages: u8) -> D3D12_BARRIER_SYNC {
+    if stages & SHADERS == SHADERS {
+        return D3D12_BARRIER_SYNC_ALL_SHADING;
+    }
+    let mut mask = 0;
     if stages & COMPUTE != 0 {
-        before |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
+        mask |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
     }
     if stages & DRAWS_NON_PIXEL != 0 {
-        before |= D3D12_BARRIER_SYNC_VERTEX_SHADING.0;
+        mask |= D3D12_BARRIER_SYNC_VERTEX_SHADING.0;
     }
     if stages & DRAWS_PIXEL != 0 {
-        before |= D3D12_BARRIER_SYNC_PIXEL_SHADING.0;
+        mask |= D3D12_BARRIER_SYNC_PIXEL_SHADING.0;
     }
-    D3D12_BARRIER_SYNC(before)
+    D3D12_BARRIER_SYNC(mask)
 }
 
 #[cfg(windows)]
 pub(crate) fn after(stages: u8) -> D3D12_GLOBAL_BARRIER {
-    after_to(stages, false)
+    after_to(stages, SHADERS)
 }
 
 #[cfg(windows)]
-pub(crate) fn after_to(stages: u8, compute_only_after: bool) -> D3D12_GLOBAL_BARRIER {
+pub(crate) fn after_to(stages: u8, after_stages: u8) -> D3D12_GLOBAL_BARRIER {
     D3D12_GLOBAL_BARRIER {
-        SyncBefore: sync_before_mask(stages),
-        SyncAfter: if compute_only_after {
-            D3D12_BARRIER_SYNC_COMPUTE_SHADING
-        } else {
-            D3D12_BARRIER_SYNC_ALL_SHADING
-        },
+        SyncBefore: sync_stage_mask(stages),
+        SyncAfter: sync_stage_mask(after_stages),
         AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
     }
 }
 
-/// Execution-only WAR barrier for `stages`: waits for prior reads in `stages`
-/// to finish without flushing or invalidating L0/L1/L2 caches. On RX 7900 XT
-/// (`indirect::floor::floor_sizing`) this runs in 0.173 us for compute (vs
-/// 0.439 us RAW compute and 1.024 us with shared-WB RAM refill).
+/// Execution-only WAR barrier for `stages` targeting `after_stages`: waits for
+/// prior reads in `stages` to finish without flushing or invalidating L0/L1/L2
+/// caches. On RX 7900 XT (`indirect::floor::floor_sizing`) this runs in 0.173 us
+/// for compute (vs 0.439 us RAW compute and 1.024 us with shared-WB RAM refill).
 #[cfg(windows)]
-pub(crate) fn after_war_to(stages: u8, compute_only_after: bool) -> D3D12_GLOBAL_BARRIER {
+pub(crate) fn after_war_to(stages: u8, after_stages: u8) -> D3D12_GLOBAL_BARRIER {
     D3D12_GLOBAL_BARRIER {
-        SyncBefore: sync_before_mask(stages),
-        SyncAfter: if compute_only_after {
-            D3D12_BARRIER_SYNC_COMPUTE_SHADING
-        } else {
-            D3D12_BARRIER_SYNC_ALL_SHADING
-        },
+        SyncBefore: sync_stage_mask(stages),
+        SyncAfter: sync_stage_mask(after_stages),
         AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
         AccessAfter: D3D12_BARRIER_ACCESS_NO_ACCESS,
     }
 }
+
+/// Enhanced global barrier for title groups whose `SyncBefore` includes `COPY`,
+/// `RESOLVE`, or `CLEAR_UNORDERED_ACCESS_VIEW` (avoiding legacy `ALL_COMMANDS`
+/// `UAV_BARRIER` fallbacks and omitting `COPY_DEST` EOP CB/DB flush for pure
+/// `CLEAR_UAV` barriers).
+#[cfg(windows)]
+pub(crate) fn after_non_shader(
+    stages: u8,
+    before_copy: bool,
+    before_clear: bool,
+    after_stages: u8,
+    after_other: bool,
+) -> D3D12_GLOBAL_BARRIER {
+    let mut sync_before = sync_stage_mask(stages).0;
+    let mut access_before = if stages != 0 || before_clear {
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+    } else {
+        0
+    };
+    if before_copy {
+        sync_before |= D3D12_BARRIER_SYNC_COPY.0 | D3D12_BARRIER_SYNC_RESOLVE.0;
+        access_before |=
+            D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0;
+    }
+    if before_clear {
+        sync_before |= D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0;
+    }
+    let (sync_after, access_after) = if after_other {
+        (
+            D3D12_BARRIER_SYNC(
+                D3D12_BARRIER_SYNC_ALL_SHADING.0
+                    | D3D12_BARRIER_SYNC_INDEX_INPUT.0
+                    | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+                    | D3D12_BARRIER_SYNC_COPY.0
+                    | D3D12_BARRIER_SYNC_RESOLVE.0
+                    | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0,
+            ),
+            D3D12_BARRIER_ACCESS(
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                    | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+                    | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+                    | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                    | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
+                    | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0,
+            ),
+        )
+    } else {
+        (
+            sync_stage_mask(after_stages),
+            D3D12_BARRIER_ACCESS(
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+            ),
+        )
+    };
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(sync_before),
+        SyncAfter: sync_after,
+        AccessBefore: D3D12_BARRIER_ACCESS(access_before),
+        AccessAfter: access_after,
+    }
+}
+
+/// Compute-only joint barrier between joined parts when the preceding part ran
+/// strictly compute shaders (zero draws/copies/clears/twins/uploads): drains
+/// only `COMPUTE_SHADING` without triggering CB/DB EOP flushes, while making
+/// compute UAV writes visible to any subsequent shader, input, indirect, or
+/// copy consumer.
+#[cfg(windows)]
+pub(crate) const COMPUTE_JOINT: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
+    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+    SyncAfter: D3D12_BARRIER_SYNC(
+        D3D12_BARRIER_SYNC_ALL_SHADING.0
+            | D3D12_BARRIER_SYNC_INDEX_INPUT.0
+            | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+            | D3D12_BARRIER_SYNC_COPY.0,
+    ),
+    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    AccessAfter: D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+            | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+            | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+            | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+            | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+            | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+            | D3D12_BARRIER_ACCESS_COPY_DEST.0,
+    ),
+};
 
 #[cfg(windows)]
 pub(crate) const CLAMPED: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
@@ -326,10 +476,10 @@ pub(crate) const COMPUTE_TO_ALL_UAV: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER
 /// Release-build counters for title barrier group outcomes:
 /// `[0]` WAR execution-only, `[1]` RAW narrowed by `since_wait`, `[2]` skipped
 /// (nothing ran or dirty), `[3]` full RAW, `[4]` unnamed (legacy UAV),
-/// `[5]` emitted with compute-only `SyncAfter` (subset of WAR/narrowed/RAW).
+/// `[5]` narrowed `SyncAfter` (`< SHADERS`), `[6]` enhanced `COPY`/`RESOLVE`/`CLEAR_UAV`.
 #[cfg(windows)]
-static OPT_COUNTS: [std::sync::atomic::AtomicU64; 6] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static OPT_COUNTS: [std::sync::atomic::AtomicU64; 7] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 #[cfg(windows)]
 pub(crate) const OPT_WAR: usize = 0;
@@ -342,7 +492,9 @@ pub(crate) const OPT_RAW: usize = 3;
 #[cfg(windows)]
 pub(crate) const OPT_UNNAMED: usize = 4;
 #[cfg(windows)]
-pub(crate) const OPT_COMPUTE_AFTER: usize = 5;
+pub(crate) const OPT_NARROW_AFTER: usize = 5;
+#[cfg(windows)]
+pub(crate) const OPT_NON_SHADER: usize = 6;
 
 #[cfg(windows)]
 pub(crate) fn count_opt(kind: usize) {
@@ -354,16 +506,17 @@ pub(crate) fn opt_line(frames: f64, compute_joints: f64) {
     let c = OPT_COUNTS
         .each_ref()
         .map(|v| v.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
-    let total: f64 = c[..5].iter().sum();
+    let total: f64 = c[..5].iter().sum::<f64>() + c[OPT_NON_SHADER];
     if total > 0.0 || compute_joints > 0.0 {
         tracing::info!(
-            "title barrier groups per frame: {total:.0} (WAR exec-only {:.0}, RAW narrowed {:.0}, skipped {:.0}, full RAW {:.0}, unnamed {:.0}; compute-only after {:.0}); compute-only joints {:.1}",
+            "title barrier groups per frame: {total:.0} (WAR exec-only {:.0}, RAW narrowed {:.0}, skipped {:.0}, full RAW {:.0}, copy/clear {:.0}, unnamed {:.0}; narrow after {:.0}); compute-only joints {:.1}",
             c[OPT_WAR],
             c[OPT_NARROWED],
             c[OPT_SKIPPED],
             c[OPT_RAW],
+            c[OPT_NON_SHADER],
             c[OPT_UNNAMED],
-            c[OPT_COMPUTE_AFTER],
+            c[OPT_NARROW_AFTER],
             compute_joints
         );
     }
@@ -552,17 +705,42 @@ mod tests {
         // Compute-only SyncAfter (0x80 -> 0x80) stays compute-only through a word.
         let cc = asked(&[[0x80, 0x80, 0x10, 0x80]]);
         assert!(cc.named() && cc.compute_only_after());
+        assert_eq!(cc.after_stages(), COMPUTE);
         assert_eq!(Asked::from_word(cc.word()), cc);
         assert!(Asked::from_word(cc.word()).compute_only_after());
-        // Adding a non-compute SyncAfter barrier widens the whole group.
+        // Adding a pixel SyncAfter barrier widens to COMPUTE | DRAWS_PIXEL (not VERTEX).
         let mixed_after = asked(&[[0x80, 0x80, 0x10, 0x80], [0x80, 0x10, 0x10, 0x80]]);
         assert!(!mixed_after.compute_only_after());
+        assert_eq!(mixed_after.after_stages(), COMPUTE | DRAWS_PIXEL);
+        assert_eq!(Asked::from_word(mixed_after.word()), mixed_after);
+        // NON_PIXEL_SHADING (0x2000) in SyncAfter excludes PIXEL.
+        let to_np = asked(&[[0x80, 0x2000, 0x10, 0x80]]);
+        assert_eq!(to_np.after_stages(), COMPUTE | DRAWS_NON_PIXEL);
+        assert_eq!(Asked::from_word(to_np.word()), to_np);
+        // PIXEL_SHADING (0x10) in SyncAfter excludes COMPUTE and VERTEX.
+        let to_px = asked(&[[0x80, 0x10, 0x10, 0x80]]);
+        assert_eq!(to_px.after_stages(), DRAWS_PIXEL);
+        assert_eq!(Asked::from_word(to_px.word()), to_px);
         // Read-only no-op barrier with non-compute sync_after does not widen compute-only.
         let cc_plus_noop = asked(&[[0x80, 0x80, 0x10, 0x80], [0x10, 0x1000, 0x80, 0x80]]);
         assert!(cc_plus_noop.compute_only_after());
-        // EXECUTE_INDIRECT (0x800) or ALL (0x1) or NONE (0) is never compute-only.
-        assert!(!asked(&[[0x80, 0x800, 0x10, 0x200]]).compute_only_after());
-        assert!(!asked(&[[0x80, 0x1, 0x10, 0x10]]).compute_only_after());
-        assert!(!asked(&[[0x80, 0x0, 0x10, 0x8000_0000]]).compute_only_after());
+        // EXECUTE_INDIRECT (0x800) or ALL (0x1) or NONE (0) widens to SHADERS + after_other.
+        assert_eq!(asked(&[[0x80, 0x800, 0x10, 0x200]]).after_stages(), SHADERS);
+        assert!(asked(&[[0x80, 0x800, 0x10, 0x200]]).after_other());
+        assert_eq!(asked(&[[0x80, 0x1, 0x10, 0x10]]).after_stages(), SHADERS);
+        assert_eq!(asked(&[[0x80, 0x0, 0x10, 0x8000_0000]]).after_stages(), SHADERS);
+        // COPY (0x200) and CLEAR_UAV (0x40000) stay named instead of UNNAMED legacy UAV.
+        let clear = asked(&[[0x4_0000, 0x80, 0x10, 0x10]]);
+        assert!(clear.named() && clear.before_clear() && !clear.before_copy());
+        assert_eq!(clear.stages(), 0);
+        assert_eq!(clear.after_stages(), COMPUTE);
+        assert_eq!(Asked::from_word(clear.word()), clear);
+        let copy = asked(&[[0x200, 0x1000, 0x400, 0x80]]);
+        assert!(copy.named() && copy.before_copy() && !copy.before_clear());
+        assert_eq!(copy.after_stages(), SHADERS);
+        assert_eq!(Asked::from_word(copy.word()), copy);
+        // ALL (0x1) in SyncBefore still falls back to UNNAMED.
+        let all = asked(&[[0x1, 0x1, 0x0, 0x0]]);
+        assert!(!all.named());
     }
 }
