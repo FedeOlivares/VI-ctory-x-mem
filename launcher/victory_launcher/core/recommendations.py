@@ -70,6 +70,49 @@ class RecommendationPlan:
         return out
 
 
+def needs_ui_plane_for_scaling(
+    *,
+    output: str | None,
+    console: str | None,
+    fsr: str | None,
+    ui_plane: str | None,
+) -> bool:
+    """Return True when the configured output is below 4K and needs `VICTORY_UI_PLANE=3840x2160`.
+
+    The engine's built-in split UI plane only auto-activates at 1920x1080 without host FSR
+    on Series X; with FSR enabled, or at 1440p / 936p / 720p, leaving `VICTORY_UI_PLANE`
+    unset leaves menus and HUD oversized unless `3840x2160` is explicitly configured.
+    """
+    if (ui_plane or "").strip().lower() == "3840x2160":
+        return False
+
+    out = (output or "").strip().lower()
+    cons = (console or "").strip().lower()
+    fsr_on = (fsr or "").strip().lower() not in ("", "0", "off", "false", "none")
+
+    if not out:
+        # Series S defaults to 1920x1080; with host FSR it still needs explicit 3840x2160.
+        return cons == "series-s" and fsr_on
+
+    if out == "3840x2160":
+        return False
+    if "x" not in out:
+        return False
+    try:
+        w_str, h_str = out.split("x", 1)
+        w, h = int(w_str), int(h_str)
+    except ValueError:
+        return False
+    if w >= 3840 and h >= 2160:
+        return False
+
+    # 1080p without host FSR on Series X already uses the engine's auto split plane unless forced 0.
+    if (w, h) == (1920, 1080) and not fsr_on and cons != "series-s":
+        return (ui_plane or "").strip() == "0"
+
+    return True
+
+
 def normalize_output_resolution(detected: str, *, max_height: int = 2160) -> str:
     """Map an arbitrary display resolution (e.g. 3440x1440) to the best supported 16:9 choice."""
     if not detected or "x" not in detected:
@@ -239,6 +282,17 @@ def generate_recommendations(
         add("VICTORY_FSR", "performance", "FSR 4 Performance maximizes FPS on compact GPUs.")
         add("VICTORY_BVH_BUILDER", "0", "Ray tracing off for playable performance and VRAM safety.")
         add("VICTORY_MIP_DROP", "1", "Saves critical VRAM on ≤8 GB cards.")
+
+    # --- HUD Scaling Below 4K ---
+    if target_res != "3840x2160":
+        add(
+            "VICTORY_UI_PLANE",
+            "3840x2160",
+            (
+                f"Keeps menus and HUD scaled properly below 4K ({target_res}); "
+                "leaving Separate 4K HUD Plane unset does not activate with FSR or at 1440p."
+            ),
+        )
 
     # --- Frame Pacing ---
     add(

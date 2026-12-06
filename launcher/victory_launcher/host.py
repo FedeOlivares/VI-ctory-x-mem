@@ -22,6 +22,7 @@ from victory_launcher.core.commands import (
     git_command,
     host_access_granted,
     list_active_scopes_command,
+    open_path_command,
     parse_active_scopes,
     parse_distrobox_list,
     stop_scopes_command,
@@ -366,3 +367,28 @@ def check_clean_for_pull(repo: Path) -> tuple[bool, str]:
     if res.returncode != 0:
         return False, res.stderr.strip() or "Could not inspect git status."
     return can_safely_fast_forward(res.stdout)
+
+
+def open_directory(path: Path, *, create: bool = True) -> tuple[bool, str]:
+    """Open `path` in the host desktop file manager (creating it first if requested)."""
+    try:
+        if create:
+            path.mkdir(parents=True, exist_ok=True)
+        elif not path.is_dir():
+            return False, f"Folder does not exist: {path}"
+    except OSError as exc:
+        return False, f"Could not prepare folder {path}: {exc}"
+
+    cmd = open_path_command(path)
+    argv = cmd.to_spawn_argv(in_flatpak=in_flatpak())
+    try:
+        subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return False, f"Could not open folder in file manager: {exc}"
+    return True, str(path)

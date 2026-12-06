@@ -19,6 +19,7 @@ from victory_launcher.core.commands import (
     HostCommand,
     build_script_command,
     git_command,
+    profile_dir_path,
     run_script_command,
     setup_script_command,
 )
@@ -117,6 +118,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             on_stop=self.stop_active,
             on_choose_repo=self.prompt_choose_repo,
             on_choose_game_dir=self.prompt_choose_game_dir,
+            on_open_profile_dir=self.open_profile_dir,
             on_check_updates=self.trigger_update_check,
             on_open_update_dialog=self._open_update_dialog,
             on_open_prepare=lambda: self.select_section("prepare"),
@@ -189,6 +191,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         actions = [
             ("refresh", lambda: self.refresh_all()),
             ("choose-repo", self.prompt_choose_repo),
+            ("open-profile-dir", self.open_profile_dir),
             ("check-updates", lambda: self.trigger_update_check(silent_if_ok=False)),
             ("reload-conf", self._reload_run_conf_from_disk),
             ("toggle-play", self._toggle_play_action),
@@ -303,6 +306,18 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self.toast("That folder does not contain game_scarlett_master.exe.")
             return
         self._save_run_conf_edits({"GAME": str(path.resolve())})
+
+    def open_profile_dir(self) -> None:
+        if self._repo is None:
+            self.toast("Select your VIctory-xmem repository first.")
+            return
+        pdir = profile_dir_path(self._repo)
+        ok, detail = host.open_directory(pdir, create=True)
+        if ok:
+            self.toast("Opened saves & profile folder.")
+            self.refresh_all()
+        else:
+            self.toast(detail)
 
     # --- Refreshing Repository, run.conf, Readiness, and Cache ---
 

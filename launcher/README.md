@@ -39,7 +39,7 @@ flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher
 1. **Play, Stop & Live Logs (`Play & Status`)**
    - Starts the game with `./run.sh play` (with an optional **Run Stale Build** fallback if `victory.exe` predates `HEAD`).
    - Stops running sessions cleanly via `systemctl --user stop um-*.scope` with child termination fallback.
-   - Detects sessions started outside Xmemlauncher (polling `um-*.scope`) and streams live output or tails `local/run/last.log`.
+   - Detects sessions started outside Xmemlauncher (polling `um-*.scope`), provides a one-click **Open Folder** shortcut to the saves & profile directory (`local/data/7952987A/saves/...`), and streams live output or tails `local/run/last.log`.
 2. **Prepare & Build Workflow (`Prepare & Build`)**
    - Checks every prerequisite: `GAME=` dump folder, `deps/` drivers & prefix, `deps/fsr4/` DLLs, `victory.exe` freshness (`victory.source` vs `HEAD`), shader translations, and warmed pipelines.
    - Runs `./setup.sh`, `./setup.sh fsr4`, `./build.sh build`, `./run.sh shaders`, and `./run.sh warm` individually or in sequence with live progress output.
@@ -47,6 +47,7 @@ flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher
 3. **Plain-English Settings Editor (`Game Settings`)**
    - Parses `run.conf.default`, `presets/*.conf`, and your existing `run.conf`.
    - Scales setting cards proportionally with the window size (small, windowed, or maximized) and keeps selected values on the right side concise and un-truncated while showing full plain-English tradeoff details inside each dropdown popover.
+   - Surfaces one-click companion banners when Frame Generation needs companion settings or when running below 4K without Separate 4K HUD Plane (`3840x2160`) enabled.
    - Preserves all comments, blank lines, ordering, custom values, and unknown variables verbatim; never touches `run.conf` until you explicitly click **Save to run.conf**.
 4. **Shader & Pipeline Cache Status + Safe Pruning (`Shader & Pipeline Cache`)**
    - Shows binary build freshness, translated shader counts, `known-shaders.bin` / `known-pipelines.bin` / `native-id.bin` status, and every `native-*` pipeline cache directory with `.pso` count and disk usage.

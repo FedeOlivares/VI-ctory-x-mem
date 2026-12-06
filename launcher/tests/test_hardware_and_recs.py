@@ -13,7 +13,10 @@ from victory_launcher.core.hardware import (
     RebarStatus,
     build_hardware_profile,
 )
-from victory_launcher.core.recommendations import generate_recommendations
+from victory_launcher.core.recommendations import (
+    generate_recommendations,
+    needs_ui_plane_for_scaling,
+)
 from victory_launcher.core.run_conf import RunConfDocument
 
 _CPU_7800X3D = "\n\n".join(
@@ -81,6 +84,7 @@ class HardwareAndRecommendationTests(unittest.TestCase):
         self.assertEqual(rec_map["CONSOLE"], "series-x")
         self.assertEqual(rec_map["VICTORY_OUTPUT"], "2560x1440")
         self.assertEqual(rec_map["VICTORY_FSR"], "quality")
+        self.assertEqual(rec_map["VICTORY_UI_PLANE"], "3840x2160")
         self.assertEqual(rec_map["VICTORY_BVH_BUILDER"], "0")
         # 7800X3D + RDNA 3 benefits from cross-queue join, so it should NOT be forced off.
         self.assertNotIn("VICTORY_CROSS_QUEUE_JOIN", rec_map)
@@ -175,6 +179,40 @@ class HardwareAndRecommendationTests(unittest.TestCase):
         self.assertEqual(profile.gpu.vendor, GpuVendor.NVIDIA)
         plan = generate_recommendations(profile)
         self.assertTrue(any(a.severity == "error" and "NVIDIA" in a.title for a in plan.advisories))
+
+    def test_4k_display_does_not_recommend_ui_plane_and_scaling_helper(self) -> None:
+        cards = [
+            DrmCardInfo(
+                card_name="card1",
+                vendor_id="0x1002",
+                device_id="0x744c",
+                vram_total_bytes=21458059264,
+                vis_vram_total_bytes=21458059264,
+                boot_vga=True,
+            )
+        ]
+        profile_4k = build_hardware_profile(
+            cards=cards,
+            connected_modes=["3840x2160"],
+            cpuinfo_text=_CPU_7800X3D,
+            meminfo_text="MemTotal:       31917772 kB\n",
+            vulkaninfo_text=_VULKAN_7900XT,
+        )
+        plan_4k = generate_recommendations(profile_4k)
+        rec_map_4k = {r.key: r.recommended for r in plan_4k.recommendations}
+        self.assertEqual(rec_map_4k["VICTORY_OUTPUT"], "3840x2160")
+        self.assertNotIn("VICTORY_UI_PLANE", rec_map_4k)
+
+        # Below 4K without explicit 3840x2160 needs the separate HUD plane.
+        self.assertTrue(needs_ui_plane_for_scaling(output="2560x1440", console="series-x", fsr="", ui_plane=None))
+        self.assertTrue(needs_ui_plane_for_scaling(output="2560x1440", console="series-x", fsr="quality", ui_plane=None))
+        self.assertTrue(needs_ui_plane_for_scaling(output="1920x1080", console="series-x", fsr="quality", ui_plane=None))
+        self.assertTrue(needs_ui_plane_for_scaling(output="1280x720", console="series-x", fsr="", ui_plane=None))
+        self.assertTrue(needs_ui_plane_for_scaling(output="1920x1080", console="series-x", fsr="", ui_plane="0"))
+        # Already set to 3840x2160, or native 4K output, or 1080p without FSR on Series X -> no warning.
+        self.assertFalse(needs_ui_plane_for_scaling(output="2560x1440", console="series-x", fsr="quality", ui_plane="3840x2160"))
+        self.assertFalse(needs_ui_plane_for_scaling(output="3840x2160", console="series-x", fsr="quality", ui_plane=None))
+        self.assertFalse(needs_ui_plane_for_scaling(output="1920x1080", console="series-x", fsr="", ui_plane=None))
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gdk, Gtk
 
+from victory_launcher.core.commands import profile_dir_path
 from victory_launcher.core.readiness import ReadinessReport, StepStatus
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.updates import UpdateState, UpdateStatus
@@ -39,6 +40,7 @@ class DashboardPage(Gtk.Box):
         on_stop: Callable[[], None],
         on_choose_repo: Callable[[], None],
         on_choose_game_dir: Callable[[], None],
+        on_open_profile_dir: Callable[[], None],
         on_check_updates: Callable[[], None],
         on_open_update_dialog: Callable[[], None],
         on_open_prepare: Callable[[], None],
@@ -122,6 +124,20 @@ class DashboardPage(Gtk.Box):
         game_btn.connect("clicked", lambda _b: on_choose_game_dir())
         self._game_row.add_suffix(game_btn)
         repo_group.add(self._game_row)
+
+        self._profile_dir_row = make_action_row(
+            "Saves & Profile Folder",
+            "Select your VIctory-xmem repository first",
+        )
+        self._profile_dir_row.set_subtitle_selectable(True)
+        self._open_profile_btn = Gtk.Button(label="Open Folder", valign=Gtk.Align.CENTER)
+        self._open_profile_btn.set_tooltip_text(
+            "Open the game's saves and profile settings directory in your file manager"
+        )
+        self._open_profile_btn.set_sensitive(False)
+        self._open_profile_btn.connect("clicked", lambda _b: on_open_profile_dir())
+        self._profile_dir_row.add_suffix(self._open_profile_btn)
+        repo_group.add(self._profile_dir_row)
 
         self._update_row = make_action_row("Repository Updates", "Checking…")
         update_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
@@ -252,6 +268,21 @@ class DashboardPage(Gtk.Box):
     ) -> None:
         self._readiness = readiness
         self._repo_row.set_subtitle(str(repo) if repo else "Not configured — select your VIctory-xmem folder")
+        if repo is None:
+            self._profile_dir_row.set_subtitle("Repository not configured")
+            self._open_profile_btn.set_sensitive(False)
+        else:
+            pdir = profile_dir_path(repo)
+            self._open_profile_btn.set_sensitive(True)
+            if pdir.is_dir():
+                try:
+                    entries = sum(1 for _ in pdir.iterdir())
+                except OSError:
+                    entries = 0
+                note = f" ({entries} item{'s' if entries != 1 else ''})" if entries else " (empty)"
+                self._profile_dir_row.set_subtitle(esc(f"{pdir}{note}"))
+            else:
+                self._profile_dir_row.set_subtitle(esc(f"{pdir} (will be created when opened)"))
 
         if doc is None:
             self._game_row.set_subtitle("Repository not configured")

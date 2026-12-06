@@ -300,11 +300,13 @@ _CURATED: dict[str, SettingMeta] = {
         group="Upscaling & Display",
         summary=(
             "Draws menus and HUD elements on a separate crisp 4K layer above the 3D scene. "
-            "Required when Frame Generation is enabled so UI text doesn't warp or glitch."
+            "Set to On (3840×2160) when playing below 4K (1440p, 1080p with FSR, 720p) so menus "
+            "and HUD scale properly, and whenever Frame Generation is enabled."
         ),
-        default_label="Default (Auto — on at 1080p without FSR)",
+        default_label="Default (Off — only 1080p without FSR; pick On below 4K)",
         choice_labels={
-            "3840x2160": "On — Separate 4K UI layer (3840×2160)",
+            "3840x2160": "On (3840×2160) — Separate 4K HUD layer (recommended below 4K & for Frame Gen)",
+            "0": "Force Off — Disable even at 1080p without FSR",
         },
     ),
     "VICTORY_FULLSCREEN_RES": SettingMeta(

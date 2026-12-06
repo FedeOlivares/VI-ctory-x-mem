@@ -12,6 +12,7 @@ gi.require_version("Pango", "1.0")
 
 from gi.repository import Adw, Gio, GObject, Gtk, Pango
 
+from victory_launcher.core.recommendations import needs_ui_plane_for_scaling
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.settings_catalog import (
     GROUP_DESCRIPTIONS,
@@ -155,6 +156,14 @@ class SettingsPage(Gtk.Box):
         self._fg_banner.connect("button-clicked", self._on_apply_framegen_trio)
         self.append(self._fg_banner)
 
+        self._ui_plane_banner = Adw.Banner(
+            title="Running below 4K without Separate 4K HUD Plane = On — menus and HUD may not scale properly.",
+            button_label="Enable 4K HUD",
+            revealed=False,
+        )
+        self._ui_plane_banner.connect("button-clicked", self._on_enable_ui_plane)
+        self.append(self._ui_plane_banner)
+
         # --- Proportional Scrollable Preferences Content ---
         self._scroll_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
         self._prefs_page: ResponsivePage | None = None
@@ -242,10 +251,17 @@ class SettingsPage(Gtk.Box):
         self._refresh_banners()
         self._refresh_unsaved_bar()
 
+    def _on_enable_ui_plane(self, _banner: Adw.Banner) -> None:
+        self._record_edit("VICTORY_UI_PLANE", "3840x2160")
+        self._rebuild_ui()
+        self._refresh_banners()
+        self._refresh_unsaved_bar()
+
     def _refresh_banners(self) -> None:
         if self._doc is None:
             self._attention_banner.set_revealed(False)
             self._fg_banner.set_revealed(False)
+            self._ui_plane_banner.set_revealed(False)
             return
 
         if self._doc.attention:
@@ -259,8 +275,18 @@ class SettingsPage(Gtk.Box):
         fg_val, _ = self._doc.effective_value("VICTORY_FIDELITYFX_FRAMEGEN", pending=self._pending)
         fg_dir, _ = self._doc.effective_value("VICTORY_FIDELITYFX_FRAMEGEN_DIRECT", pending=self._pending)
         ui_plane, _ = self._doc.effective_value("VICTORY_UI_PLANE", pending=self._pending)
+        output_val, _ = self._doc.effective_value("VICTORY_OUTPUT", pending=self._pending)
+        console_val, _ = self._doc.effective_value("CONSOLE", pending=self._pending)
+        fsr_val, _ = self._doc.effective_value("VICTORY_FSR", pending=self._pending)
         need_fg_hint = fg_val == "1" and (fg_dir != "1" or ui_plane != "3840x2160")
         self._fg_banner.set_revealed(need_fg_hint)
+        need_ui_hint = not need_fg_hint and needs_ui_plane_for_scaling(
+            output=output_val,
+            console=console_val,
+            fsr=fsr_val,
+            ui_plane=ui_plane,
+        )
+        self._ui_plane_banner.set_revealed(need_ui_hint)
 
     def _refresh_unsaved_bar(self) -> None:
         count = len(self._pending)

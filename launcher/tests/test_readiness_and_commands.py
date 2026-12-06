@@ -9,10 +9,13 @@ from pathlib import Path
 
 from victory_launcher.core.commands import (
     HELPER_REJECTED_ARGS,
+    PROFILE_DIR_REL,
     build_script_command,
     host_access_granted,
+    open_path_command,
     parse_active_scopes,
     parse_distrobox_list,
+    profile_dir_path,
     run_script_command,
     setup_script_command,
     stop_scopes_command,
@@ -47,6 +50,19 @@ class ReadinessAndCommandsTests(unittest.TestCase):
         )
         setup_cmd = setup_script_command(repo, ["fsr4"], distrobox_name="development", use_distrobox=False)
         self.assertEqual(setup_cmd.argv, ("bash", str(repo / "setup.sh"), "fsr4"))
+
+    def test_profile_dir_path_and_open_path_command(self) -> None:
+        repo = Path("/var/home/tim/Git/VIctory-xmem")
+        pdir = profile_dir_path(repo)
+        self.assertEqual(pdir, repo / PROFILE_DIR_REL)
+        self.assertTrue(str(pdir).endswith("local/data/7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a"))
+
+        cmd = open_path_command(pdir)
+        self.assertEqual(cmd.to_spawn_argv(in_flatpak=False), ["xdg-open", str(pdir)])
+        self.assertEqual(
+            cmd.to_spawn_argv(in_flatpak=True),
+            ["flatpak-spawn", "--host", "--", "xdg-open", str(pdir)],
+        )
 
     def test_scope_and_distrobox_parsers_and_host_probe(self) -> None:
         scopes_out = (

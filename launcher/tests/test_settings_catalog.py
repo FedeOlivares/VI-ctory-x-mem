@@ -48,6 +48,11 @@ class SettingsCatalogTests(unittest.TestCase):
         grouped = group_display_settings(display)
         self.assertEqual(sum(len(items) for _, items in grouped), len(display))
 
+        ui_plane = next(item for item in display if item.key == "VICTORY_UI_PLANE")
+        self.assertEqual(ui_plane.short_label_for(None), "Default (Off)")
+        self.assertNotIn("Auto", ui_plane.label_for(None))
+        self.assertEqual(ui_plane.short_label_for("3840x2160"), "On (3840×2160)")
+
     def test_unknown_future_setting_falls_back_gracefully(self) -> None:
         future = SettingDef(
             name="VICTORY_BRAND_NEW_SWITCH",

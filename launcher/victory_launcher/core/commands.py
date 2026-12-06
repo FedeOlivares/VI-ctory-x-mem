@@ -168,3 +168,19 @@ def parse_distrobox_list(output: str) -> list[str]:
 def git_command(repo: Path, *args: str) -> HostCommand:
     """Build a read-only or explicit git command scoped to `repo`."""
     return HostCommand(argv=("git", "-C", str(repo), *args), cwd=repo)
+
+
+# Relative path of the Xbox title's saves & profile settings folder inside a checkout.
+PROFILE_DIR_REL = Path(
+    "local/data/7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a"
+)
+
+
+def profile_dir_path(repo: Path) -> Path:
+    """Return the saves & profile directory path for `repo`."""
+    return repo / PROFILE_DIR_REL
+
+
+def open_path_command(path: Path) -> HostCommand:
+    """Build a host command to open a local folder or file in the desktop file manager."""
+    return HostCommand(argv=("xdg-open", str(path)))
