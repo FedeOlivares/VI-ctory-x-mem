@@ -4291,3 +4291,35 @@ Reading:
 - **What did not beat RT Baseline yet & why:**
   - Overall `gpu_wait_ms` (`20.33 ms`, Walk `20.14 ms`) stayed `~1.5–2.1 ms` higher than RT Baseline (`18.19 ms`, Walk `18.65 ms`) — and Walk `norm@9500` stayed `38.08 ms` vs `34.07 ms` (`8–10k` bucket `25.5` vs `29.9 fps`, while `10–12k` was `24.8` vs `25.8 fps`) — even though `Pool 15` VRAM recovered to `504 MB` and GPU power climbed `+33.6 W` (`153.3 → 186.9 W`).
   - Contributing factors to inspect offline next: (1) different route / heavier scene load from the on-screen controller (`+1,190` more draws/f overall, `+732` Walk, `+1,440` Drive, plus `mclk 817 → 791 MHz`); (2) whether Tier 1's `builder_dirty` global UAV barriers in `draw.rs` + `batch = None` flush (`clamp_batches 124.7 → 141.5/f`) or Tier 2's `bvh_hardware` IR (`card_result` / `box32` tail / canonical VA in `intersect.rs`) added GPU execution cycles on RDNA 3 (checkable offline with `isa_probe` on real RT shaders before vs. after `f22cbe6`) `[inference]`; (3) `watch: card_wrote` rose to `18.21/f` and `kept_on` rose `+1,343` (vs `+146` Base / `+176` T1) `[inference]`.
+
+### Imported: Automated benchmark routes (`origin/main` PR #554, branch `feat/bench-routes`)
+
+Imported upstream PR #554 (`8c77cca`: `2d1a3ec` + `24abbb2`, cherry-picked with `-x` as `372864c` and `8e5ecf3`; zero shader/pipeline changes, keeping active cache `3b7ee3e07b4550ad` intact):
+- **Taken:** `crates/victory-loader/src/bench_route.rs` + `lib.rs`, `crates/victory-core/src/bench.rs`, `crates/victory-gpu/src/bench.rs`, `apps/victory/src/run.rs`, `tools/bench-results.sh`, `THIRD-PARTY.md`, and `run.sh` (`VICTORY_BENCH_ROUTE=downtown|drive` validation, `VICTORY_FRAME_INTERVAL_MS=0` uncapped benchmarks, keeping this fork's `VICTORY_FSR=quality` instead of upstream's `VICTORY_FSR_4K`). Skipped upstream-only `docs/SETTINGS.md` (settings live in `README.md` here).
+- **Fork additions (`c91d5af`, `2560504`):**
+  - Added `BENCH_NO_RESTART=1` in `run.sh` so unattended automated runs exit right after `tools/bench-results.sh` instead of auto-restarting into normal play; documented automated benchmark invocation and process-closing rules (both `um-play-*.scope` and `gamescope` / manual PID checks) in `AGENTS.md` and `README.md`.
+  - Fixed a cold-load failure caught in our first 6-minute `downtown` run (`20261206-011812-nort`): holding the player at `HOLD_Z = 300 m` over sea-level `(-2600, -1000, z=3.9 m)` timed out after 60 s (`failed_after_setup`, and on `rt` the spawn script also snapped the player back to `(-2352.7, -5522.4, 7.0)` right after the first teleport). Added `HOLD_STEP_INTERVAL = 5 s` re-teleport and `next_hold_z()` step-down (`300 -> 150 -> 80 -> 45 m`) in both `FlyGround` and `DriveGround`, loading ground collision in `0.18–0.35 s` after stepping down to `150 m`.
+
+Offline verification (`2560504`, `victory.source = 80f28b9263ded5aa`, `0` warnings): `victory-core` **39/39**, `victory-loader` **97/97** (all 10 `bench_route` unit tests passing), `victory-gpu` **413 passed / exact 6 known failures**, `launcher/tests` **32/32**.
+
+#### Measured automated runs — 6-minute `downtown` lap (`2560504`, 4K `3840×2160` FSR 4 Quality, `VICTORY_FRAME_INTERVAL_MS=0`, local desktop `mclk 1,249 MHz`, `30 s` warm-up skipped → `330 s` measured)
+
+Both runs executed unattended via `./run.sh play VICTORY_BENCH=nort|rt VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=downtown BENCH_NO_RESTART=1 MUTE=1` with `./tools/sample.sh`, completed **lap 1 at 320 s**, saved 4K `screenshot.png` + `bench_stats.txt` + `bench_results.txt`, and closed cleanly with zero leftover scopes or processes.
+
+| Metric | **`nort` (`20261206-013849-nort`, RT OFF)** | **`rt` (`20261206-014616-rt`, RT ON)** |
+|---|---:|---:|
+| **Log / samples / go (route + 30 s)** | `play-bench-nort-downtown-6m.log` / `samples-20261206-013851.csv` / `00:40:02Z` | `play-bench-rt-downtown-6m.log` / `samples-20261206-014617.csv` / `00:47:28Z` |
+| **Route status / ground load** | `route=downtown`, `ran`, `lap 1 at 320 s` (`z=3.9` at `5.2 s`, `hold_z=150`) | `route=downtown`, `ran`, `lap 1 at 320 s` (`z=3.9` at `5.4 s`, `hold_z=150`) |
+| **`bench_stats.txt` avg / 1% low / low–high (frames)** | **`30.4 fps`** / `15.5` / `18.0–49.8 fps` (`10,025` f / `330 s`) | **`24.0 fps`** / `11.5` / `13.9–43.5 fps` (`7,908` f / `330 s`) |
+| **`analyze.py` fps mean / med / worst-10%** | `30.0` / `30.8` / `24.6 fps` (`64` × 5 s windows) | `23.6` / `22.9` / `17.5 fps` (`65` × 5 s windows) |
+| **`frame_ms` / `gpu_wait` / `prep` / `copy` (draws)** | `34.17` / `17.30` / `5.07` / `1.15 ms` (`6,429` draws; `160` dropped\*) | `44.38` / `22.99` / `6.99` / `1.52 ms` (`6,639` draws; `0.0` dropped) |
+| **Long frames `>=60 / >=80 / >=100 ms` (max)** | `1.45 % (145) / 0.28 % (28) / 0.12 % (12)` (`194.0 ms`) | `7.09 % (557) / 1.68 % (132) / 0.50 % (39)` (`181.8 ms`) |
+| **`page residency` (`on card` / `Pool 15` / `up` / `down CPU` / `DOWN_CARD`)** | `192 → 206 MB` / `164 MB` / `+18,552` / `+985` / `+0` (`+24.5 s`, `5,424 MB` free) | `204 → 612 MB` / `573 MB` / `+33,254` / `+4,416` / `+0` (`+60.1 s`, `4,205 MB` free) |
+| **RADV moves (`p/c`, `settle`, `GEM_VA`, `cta` lock med / max hold)** | `19,176 p / 788 c` (`24.3 p/c`), `20.9 s`, `82,483`, `18.9 ms/10s` (max `70.8 ms`) | `38,886 p / 2,789 c` (`13.9 p/c`), `53.5 s`, `185,458`, `35.6 ms/10s` (max `123.0 ms`) |
+| **`picked_textures` touch / settle / move / `pp[2]`** | `0.00` (`max 36.1`) / `42.23` / `11.39` / `1.84 ms` | `36.33` (`max 79.8`) / `62.87` / `12.30` / `16.19 ms` |
+| **`written_to_shown` (`> 50 ms` wins)** | `83.02 ms` (`18`/65w; high-speed 30 m/s aerial sweep) | `91.75 ms` (`17`/65w) |
+| **Peak VRAM / RAM (`bench_stats.txt`) & `sysfs`** | `13.1 GB` / `4.5 GB`; `mclk 1,249 (med) / sclk 2,676 / 96.2 % busy (98.2 % card) / 208.6 W` | `14.2 GB` / `4.9 GB`; `mclk 1,249 (med) / sclk 2,661 / 96.0 % busy (97.9 % card) / 192.2 W` |
+| **Errors / refused / copies `>= 1 s` / gaps `> 1.4 s`** | `0 / 0 / 0 / 0` (`max gap 1.117 s`, `53` first-use PSO misses\*) | `0 / 0 / 0 / 0` (`max gap 1.117 s`, `12` first-use PSO misses) |
+
+\*In `nort`, `53` first-use `USER_QUAD_MASK` / RT-off PSOs compiled asynchronously on disk during the first lap (now cached on `3b7ee3e07b4550ad`, explaining `160` transient dropped draws/f vs. `0.0` in `rt` `[inference]`).
+- **Verdict:** Automated `VICTORY_BENCH_ROUTE=downtown` works end-to-end on this machine after the `hold_z` step-down fix, giving reproducible 4K FSR-Quality RT-off (`30.4 fps`) and RT-on (`24.0 fps`) baselines with zero manual input and reliable auto-close via `BENCH_NO_RESTART=1`.
