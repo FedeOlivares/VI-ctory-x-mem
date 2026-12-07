@@ -197,6 +197,61 @@ installed_version() {
   flatpak info "$scope" "${APP_ID}//${branch}" 2>/dev/null | awk -F': *' '/^ *Version:/{print $2; exit}'
 }
 
+# Version declared in this checkout's launcher/victory_launcher/config.py ("" if absent).
+checkout_version() {
+  local cfg="$REPO_ROOT/launcher/victory_launcher/config.py"
+  [[ -f "$cfg" ]] || return 0
+  awk -F'["'\'']' '/^VERSION[[:space:]]*=/{print $2; exit}' "$cfg"
+}
+
+# Version packed inside a `.flatpak` single-file bundle ("" if unreadable).
+bundle_version() {
+  local bundle_path="$1"
+  [[ -f "$bundle_path" ]] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$bundle_path" <<'PY' 2>/dev/null || true
+import lzma, re, sys
+from pathlib import Path
+
+data = Path(sys.argv[1]).read_bytes()
+pos = data.find(b"\xfd7zXZ\x00")
+if pos < 0:
+    sys.exit(0)
+dec = lzma.LZMADecompressor().decompress(data[pos:])
+m = re.search(
+    rb'APP_ID\s*=\s*"io\.github\.tim_van_oudheusden\.Xmemlauncher".{0,400}?VERSION\s*=\s*"([0-9][0-9A-Za-z.\-+]*)"',
+    dec,
+    re.S,
+)
+if m:
+    print(m.group(1).decode("ascii", "ignore"))
+    sys.exit(0)
+releases = [x.decode("ascii", "ignore") for x in re.findall(rb'<release\s+version="([^"]+)"', dec)]
+if releases:
+    def key(v: str) -> tuple[int, ...]:
+        nums = re.findall(r"\d+", v.split("+", 1)[0])
+        return tuple(int(n) for n in nums[:4]) or (0,)
+    print(max(releases, key=key))
+PY
+}
+
+# Return 0 when numeric version $1 is strictly older than $2 (e.g. 0.1.0 < 0.2.0).
+version_is_older() {
+  local a="$1" b="$2"
+  [[ -n "$a" && -n "$b" ]] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$a" "$b" <<'PY'
+import re, sys
+def vt(v: str) -> tuple[int, ...]:
+    nums = re.findall(r"\d+", v.split("+", 1)[0])
+    return tuple(int(n) for n in nums[:4]) or (0,)
+sys.exit(0 if vt(sys.argv[1]) < vt(sys.argv[2]) else 1)
+PY
+    return $?
+  fi
+  [[ "$a" != "$b" && "$(printf '%s\n%s\n' "$a" "$b" | sort -V | head -n1)" == "$a" ]]
+}
+
 # What is installed before this run, so the end can say "updated from X to Y".
 PREVIOUS_VERSION=""
 detect_previous_install() {
@@ -250,8 +305,10 @@ install_from_bundle() {
     exit 1
   fi
 
-  echo "Ensuring Flathub user remote is configured (for GNOME 51 runtime)…"
-  flatpak remote-add --user --if-not-exists flathub "$FLATHUB_REPO"
+  if ! have_ref "$RUNTIME_REF"; then
+    echo "Ensuring Flathub user remote is configured (for GNOME 51 runtime)…"
+    flatpak remote-add --user --if-not-exists flathub "$FLATHUB_REPO"
+  fi
 
   cleanup_legacy_installs
 
@@ -263,10 +320,14 @@ install_from_bundle() {
   else
     echo "Installing $APP_ID from bundle…"
   fi
-  if ! flatpak install --user -y --reinstall "$bundle_path"; then
+  local install_args=(--user -y)
+  if have_ref "$RUNTIME_REF"; then
+    install_args+=(--no-deps)
+  fi
+  if ! flatpak install "${install_args[@]}" --reinstall "$bundle_path"; then
     echo "Retrying as uninstall + install…"
     flatpak uninstall --user -y "${APP_ID}//${APP_BRANCH}" >/dev/null 2>&1 || true
-    flatpak install --user -y "$bundle_path"
+    flatpak install "${install_args[@]}" "$bundle_path"
   fi
 }
 
@@ -361,6 +422,7 @@ if [[ "$MODE" == "check" ]]; then
   fi
   detect_previous_install
   echo "App:               Xmemlauncher ($APP_ID)"
+  echo "Checkout version:  $(checkout_version || true)"
   echo "Installed:         ${PREVIOUS_VERSION:-no}"
   echo "Repository:        $RECORD_REPO"
   echo "Release bundle:    ${RELEASE_BASE_URL}/${BUNDLE_NAME}"
@@ -455,8 +517,27 @@ case "$MODE" in
     ;;
   release)
     DOWNLOADED_BUNDLE=""
+    CHECKOUT_VER="$(checkout_version)"
     if download_release_bundle; then
-      install_from_bundle "$DOWNLOADED_BUNDLE"
+      BUNDLE_VER="$(bundle_version "$DOWNLOADED_BUNDLE")"
+      if [[ -n "$CHECKOUT_VER" && -n "$BUNDLE_VER" ]] && version_is_older "$BUNDLE_VER" "$CHECKOUT_VER"; then
+        echo
+        echo "Prebuilt release bundle ($RELEASE_TAG) is $BUNDLE_VER, older than this checkout ($CHECKOUT_VER)."
+        if find_builder; then
+          echo "Building $CHECKOUT_VER locally from source with ${BUILDER_CMD[*]}…"
+          build_from_source_install
+        elif [[ -n "$PREVIOUS_VERSION" ]] && ! version_is_older "$PREVIOUS_VERSION" "$BUNDLE_VER"; then
+          echo "Refusing to reinstall/downgrade $PREVIOUS_VERSION with older release bundle $BUNDLE_VER." >&2
+          echo "Wait a few minutes for the $CHECKOUT_VER release build to publish, or install flatpak-builder and run:" >&2
+          echo "  ./install-launcher.sh --from-source" >&2
+          exit 1
+        else
+          echo "Note: installing $BUNDLE_VER for now while the $CHECKOUT_VER release bundle builds; re-run ./install-launcher.sh later to update." >&2
+          install_from_bundle "$DOWNLOADED_BUNDLE"
+        fi
+      else
+        install_from_bundle "$DOWNLOADED_BUNDLE"
+      fi
     else
       echo
       echo "Could not download prebuilt release bundle from ${RELEASE_BASE_URL}/${BUNDLE_NAME}." >&2
