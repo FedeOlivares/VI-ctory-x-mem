@@ -4477,3 +4477,50 @@ Offline test verification on Stage 50 (`0` compiler warnings, `0` rewarm):
 | **4K FSR-Q non-RT** (PortWatch std, `2560504`) | `30.4 / 15.5 / 18.0 / 49.8` (`13.1 GB`) | **`32.8 / 20.8 / 23.8 / 50.3`** (`17.1 GB`, `20261207-103032-nort`) | **`+5.3 fps (+34.2%)`** | **`+2.4 fps (+7.9%)`** | `23 / 2 / 1`, `0` faults, clean PNG |
 
 **Expectation vs. measured:** Every profile met or exceeded expectations on 1% lows (`+34%` to `+62%`), averages (`+8%` to `+14%`), and worst whole seconds (`21.7`, `31.6`, `17.2`, `23.8 fps`). Peak VRAM rose `+2.4 to +4.3 GB` (well within the 20 GB card's 18.1 GB budget and the user's explicit tolerance for moderate VRAM growth in exchange for pre-warmed pools and zero `bo_create` stalls). Note that `21.0 fps` on 1440p RT was achieved cleanly without being trivial (`>= 25 fps` stretch target would require GPU-side RT shader/pass optimization beyond CPU/driver/barrier stability work `[inference]`).
+
+---
+
+## RDNA 3 `tcc_rb_non_coherent` Rainbow-Block Flicker Diagnosis & Fix (`perf/stability-benchmarks`, 2026-12-07)
+
+### Symptom & Root Cause
+During live playcheck of `0627ba6` (under `gamescope` and confirmed directly in the pre-`Present` backbuffer `&back`), severe screen-space **`8×8` / `16×16` neon green, magenta, blue, cyan, and black/white checkerboard blocks** flashed every frame across fences, grass, shadowed surfaces, and open-world ground (`374 / 89 / 139` corrupted neon pixels across 3 live frames at the user's spot; `2,435–3,164` corrupted pixels across 16 static open-world spawn frames behind the bicycle wheel and shed).
+
+Systematic component and bitmask bisection on the RX 7900 XT (Navi 31, `GFX11`, 20 TCC / 24 RB, `tcc_rb_non_coherent = true`) isolated the exact hardware root cause:
+1. **`crates/` ruled out:** Running `b2676d6`'s `victory.exe` on `0627ba6`'s Mesa + vkd3d still reproduced the exact rainbow checkerboard (`roi_neon = 3,556` over 16 open-world frames).
+2. **2×2 runtime switch matrix (`RADV_LAZY_L2_WRITEBACK` × `VICTORY_SKIP_IMAGE_HEAP_CLEAR`):**
+   - `RADV_LAZY_L2_WRITEBACK=3` + `SKIP_IMAGE_HEAP_CLEAR=1`: **`2,435`** (`79–266`/f) — severe rainbow blocks.
+   - `RADV_LAZY_L2_WRITEBACK=3` + `SKIP_IMAGE_HEAP_CLEAR=0`: **`3,164`** (`47–294`/f, `full_neon_s4 = 1,018`) — severe rainbow blocks.
+   - `RADV_LAZY_L2_WRITEBACK=2` + `SKIP_IMAGE_HEAP_CLEAR=0`: **`0`** (`0` on every frame) — spotless.
+   - `RADV_LAZY_L2_WRITEBACK=0` + `SKIP_IMAGE_HEAP_CLEAR=0`: **`0`** (`0` on every frame) — spotless.
+3. **7-bit `RADV_L2_MASK` bisection inside Mode 3 (`radv_l2_lazy_noncoherent` in `deps/mesa/src/amd/vulkan/radv_cmd_buffer.c`):**
+   - `0x02` alone (deferring `AC_BARRIER_INV_L2` into `l2_wb_pending` on `!image_is_coherent` `STORAGE` images in `radv_src_access_flush_impl`): **`2,707`** (`83–351`/f, `full_neon_s4 = 369`) — reproduced the entire bug alone.
+   - `0x3c` (`TRANSFER_WRITE` deferral + `rb_meta_dirty` + `preserve_rb_dirty` + `skip_img_rb_inv`): **`3`** (benign dark slate trim on the shed vent box, `0` corrupted blocks).
+   - `0x7d` (all of Mode 3 **except** `0x02`, both with `SKIP_IMAGE_HEAP_CLEAR=0` and `=1`): **`0`** (`full_neon_s4 = 0`, 100% spotless).
+4. **Hardware mechanism:** On GFX11, `radv_image_is_l2_coherent(device, image, range)` returns `!radv_image_is_pipe_misaligned(image, range)` (`radv_image.c:894`). Every normal L2-coherent `STORAGE` image already has `image_is_coherent == true` and skips `INV_L2` in upstream RADV. The only `STORAGE` images reaching `!image_is_coherent` are **pipe-misaligned DCC/HTILE renderable or mip-tail images** (enabled by `radv_image_compress_dcc_on_image_stores` on GFX11). Deferring `AC_BARRIER_INV_L2` on those images left stale GL2/GLM lines across `radv_handle_image_transition_separate` and non-coherent RB accesses (`AC_BARRIER_INV_L2_METADATA` alone and `AC_BARRIER_WB_L2` alone also fail when DCC is active on pipe-misaligned `STORAGE` images, whereas full `AC_BARRIER_INV_L2` is spotless).
+
+### What Changed
+1. **`patches/mesa.patch` (`src/amd/vulkan/radv_cmd_buffer.c`, exempt file — `0` rewarm):**
+   - Removed the unsound `STORAGE` image deferral branch in `radv_src_access_flush_impl` so any pipe-misaligned (`!image_is_coherent`) image always emits full `AC_BARRIER_INV_L2` immediately, matching upstream RADV.
+   - Added deferred GL2 writeback flushes (`AC_BARRIER_WB_L2`) before real CB/DB metadata operations in `radv_handle_depth_image_transition` / `radv_handle_color_image_transition` and on `VK_IMAGE_LAYOUT_UNDEFINED` transitions of renderable targets (covering placed-heap memory aliasing on `tcc_rb_non_coherent`).
+   - Kept `AC_BARRIER_WB_L2` (not `AC_BARRIER_INV_L2`) on `radv_cmd_buffer_begin_rendering` for `STORAGE` attachments with `l2_wb_pending`.
+2. **`run.sh` + `README.md` (`VICTORY_DISABLE_DCC_STORES`, default on; `0` disables):**
+   - Sets upstream Mesa's built-in GFX10–GFX11.5 drirc option `radv_disable_dcc_stores=true` by default (honoring explicit user overrides). Because `STORAGE` images on Navi 31 only become pipe-misaligned (`!image_is_coherent`) when DCC is enabled on stores, disabling DCC strictly on `STORAGE` images makes them genuinely hardware L2-coherent (eliminating `~135` full L2 invalidations/frame and cutting RB-dirty L2 invalidations `-25.6%`) while preserving DCC/HTILE on all pure render and depth targets and incurring `0` shader/pipeline recompiles (`made=0`).
+
+### Verification & Measured Runs (6-min `downtown`, 1440p `run.conf` RT)
+- **Visual verification (16-frame bursts on exact default settings, zero overrides):**
+  - Open-world spawn RT (`verify1-rt-defaults`): `0` corrupted blocks across all 16 frames (spotless).
+  - Open-world spawn non-RT (`verify2-nort-defaults`): **`0` / `0`** across all 16 frames (spotless).
+  - Mid-route downtown RT (`verify3-downtown-rt`): `0` corrupted blocks across all 16 frames (spotless).
+- **Offline test suites (`0` compiler warnings, `0` rewarm):**
+  - RADV card test (`um::tests::pages_move_between_ram_and_card_with_their_bytes`): **1/1 passed**.
+  - `victory-gpu`: **417 passed, 6 failed** (exact 6 known failures).
+  - `victory-hle`: **174 passed, 5 failed** (exact 5 known failures).
+- **Benchmark comparison (`BENCH_USE_CONF=1 VICTORY_BENCH=rt VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=downtown BENCH_NO_RESTART=1`, `330 s` measured):**
+
+| Run | Visuals | Avg | **1% Low** | Lowest | Highest | Draws/f | `fit@6500` (`gw` mean) | `4-6k / 6-8k / 8-10k` fps | `>45 / >60 / >80 / >100 ms` | RB-dirty L2 inv |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|
+| Stage 50 (`0627ba6`, `20261207-100507-rt-conf`) | Severe flicker (`0x02` bug) | `34.3` | `21.0` | `21.7` | `54.5` | `6,127` | `30.51 ms` (`16.21`) | `35.9 / 32.1 / 28.6` | `— / 17 / 3 / 1` | `63,839` |
+| Fix v1 (`20261207-123021-rt-conf`, DCC stores on + `BeginRendering INV_L2`) | **Spotless** | `32.1` | `18.5` | `21.4` | `47.7` | `6,652` | `31.49 ms` (`17.49`) | `35.2 / 30.7 / 27.0` | `352 / 38 / 4 / 2` | `59,221` |
+| **Fix v2 (`20261207-125232-rt-conf`, clean `mesa.patch` + `radv_disable_dcc_stores=true`)** | **Spotless** | **`33.5`** | **`20.5`** | **`19.6`** | **`54.3`** | **`6,315`** | **`31.11 ms` (`17.09`)** | **`37.0 / 31.1 / 28.7`** | **`202 / 27 / 9 / 2`** (`max 102.0 ms`) | **`47,471` (`-25.6%`)** |
+
+**Expectation vs. measured:** Fix v1 confirmed our expectation of spotless visuals but cost `+0.98 ms` draw-normalized (`fit@6500` `30.51 → 31.49 ms`, `1% low` `21.0 → 18.5`) — more than the `<= 0.6 ms` expected — because `~135` pipe-misaligned DCC `STORAGE` barriers/frame plus `BeginRendering INV_L2` were wiping the 6 MB L2 cache cold. Fix v2 (restoring `BeginRendering WB_L2` and enabling `radv_disable_dcc_stores=true`) recovered **`+2.0 fps` on 1% low (`18.5 → 20.5`)**, **`+1.4 fps` on avg (`32.1 → 33.5`)**, beat Stage 50 in both `4–6k` (`37.0` vs `35.9`) and `8–10k` (`28.7` vs `28.6`) draw bands, and cut RB-dirty L2 invalidations by `-25.6%` (`63,839 → 47,471`) with `mem_busy` rising only `6.2% → 7.1%` and `VRAM 15.4 GB`. The remaining `0.60 ms` `fit@6500` gap vs. Stage 50 (`31.11` vs `30.51 ms`, `20.5` vs `21.0` 1% low on `+188` more draws/f) is the true hardware cost of sound L2 coherency on Navi 31.

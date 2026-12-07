@@ -146,6 +146,14 @@ if [ "${VICTORY_SKIP_IMAGE_HEAP_CLEAR:-1}" != 0 ]; then
     *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}memory_allocator_skip_image_heap_clear" ;;
   esac
 fi
+# Disable DCC compression on STORAGE images (GFX10-GFX11.5 / RDNA 2-3 only):
+# on tcc_rb_non_coherent GPUs (e.g. RX 7900 XT), DCC on STORAGE images makes
+# them pipe-misaligned (`!image_is_coherent`), forcing ~135 full L2 invalidates
+# per frame. Disabling DCC strictly on STORAGE images makes them hardware
+# L2-coherent while keeping DCC/HTILE active on pure render and depth targets.
+if [ "${VICTORY_DISABLE_DCC_STORES:-1}" != 0 ] && [ -z "${radv_disable_dcc_stores:-}" ]; then
+  export radv_disable_dcc_stores=true
+fi
 if [ "$mode" = play ] && [ -n "${VICTORY_BENCH_ROUTE:-}" ]; then
   route=${VICTORY_BENCH_ROUTE}
   route=${route#"${route%%[![:space:]]*}"}
