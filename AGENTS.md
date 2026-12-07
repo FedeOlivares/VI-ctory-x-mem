@@ -1,15 +1,12 @@
 # Working in this repository
 
-Fork of lobomfz/VIctory-xmem (remote `origin`; personal fork `fork`). The work is frame rate on one machine (RX 7900 XT 20 GB, 2560x1440): stable fps, more fps, less hitching.
+Main line of `lobomfz/VIctory-xmem` (remote `origin`; personal fork `fork`). The work is frame rate and visual stability on one machine (RX 7900 XT 20 GB, 2560x1440): stable fps, more fps, less hitching.
 
-`main` (`fork/main`) is the RDNA 2/3 line, built and measured on RX 7900 XT, and publishes upstream to **`origin/rdna2-3`**. Upstream's `origin/main` is the RDNA 4 line: its changes come in by cherry-pick ("Other people's changes") or on a separate merge branch, and `main` is never merged directly with `origin/main`.
+`main` is the primary line across `origin/main` and `fork/main` (RDNA 2, 3, and 4; built and measured on RX 7900 XT). The prior RDNA 4 branch is archived on `origin/old-main`; changes from it come in only by cherry-pick ("Other people's changes").
 
 **Branch & publishing flow:**
-1. Work on a feature branch off `main` (pushed to `fork` as needed — never directly to `origin`).
-2. Once offline checks and a measured run confirm it and the user approves, fast-forward `main` onto the feature branch and push `fork main`.
-3. Publish `main` to `origin/rdna2-3` (`git push origin main:rdna2-3`) after user approval.
-
-**Upstream push rule:** On `origin` (`lobomfz/VIctory-xmem`), push **ONLY** to `rdna2-3` (after user approval). **NEVER push to `origin/main` under any circumstance** (enforced locally by `.git/hooks/pre-push`).
+1. Work on a feature branch off `main` (push to `fork` as needed; keep work-in-progress off `origin`).
+2. Once offline checks and a measured run confirm it and the user approves, fast-forward `main` onto the feature branch and push `origin main` (and `fork main` while kept in sync).
 
 ## Start here
 
@@ -108,7 +105,7 @@ The trace needs the user's sudo: `sudo ./local/perf/wine-trace.sh --check`, then
 [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/): `type(scope): description`.
 
 - Type: `feat` (new behaviour or switch), `fix`, `perf` (meant to change frame time or stalls), `refactor`, `test`, `docs`, `build` (`setup.sh`, `build.sh`, `patches/`, dependencies), `chore`, `revert`.
-- Scope: the part touched, as the code names it: `um`, `residency`, `radv`, `vkd3d`, `indirect`, `pipeline`, `texture`, `hle`, `loader`, `run`, `readme`. Leave it out when the change spans several.
+- Scope: the part touched, as the code names it: `um`, `residency`, `radv`, `vkd3d`, `indirect`, `pipeline`, `texture`, `hle`, `loader`, `launcher`, `run`, `readme`. Leave it out when the change spans several.
 - Description: lower case, imperative, no full stop, the whole subject within 72 characters: `perf(um): move a batch's pages in one copy submit`.
 - Body, after a blank line: what changed and why, and for a `perf` commit the run and its figures beside the run before.
 - A change others must act on (a renamed or removed switch, a new default, a cache key that changes) gets `!` after the type or scope and a `BREAKING CHANGE:` footer saying what to do.
@@ -116,11 +113,11 @@ The trace needs the user's sudo: `sudo ./local/perf/wine-trace.sh --check`, then
 
 ## Other people's changes
 
-Upstream (`origin/main`) and other forks are taken by choice:
+Changes from `origin/old-main`, pull requests, and other forks are taken by choice:
 
 1. List what is new and test each item alone against `main`: `git merge-tree --write-tree --merge-base=<commit>^1 main <commit>`.
 2. Decide with the user what to take, in groups, with a recommendation for each.
-3. Cherry-pick with `-x` onto a branch off `main`. Port by hand what touches code this fork rewrote (the page mover: frame swap, `docs/DESIGN-UM-PAGE-MOVES.md`).
+3. Cherry-pick with `-x` onto a branch off `main`. Port by hand what touches code rewritten here (the page mover: frame swap, `docs/DESIGN-UM-PAGE-MOVES.md`).
 4. Build, test, one measured run.
 5. Write what was taken, what was skipped and why into `docs/ARCHITECTURE-PERF.md`.
 
