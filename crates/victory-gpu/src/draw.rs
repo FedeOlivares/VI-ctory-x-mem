@@ -6299,6 +6299,9 @@ impl State {
             Some(p) => list.ran_stages(p.run_stages, p.uav_stages),
             None => list.ran(crate::waits::DRAWS),
         }
+        if !self.targets.is_empty() || (self.depth != 0 && self.depth_state != DEPTH_READ) {
+            list.ran_rb();
+        }
         #[cfg(feature = "diagnostics")]
         self.follow(list, false, "after");
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {

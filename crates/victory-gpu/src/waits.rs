@@ -20,6 +20,11 @@ pub(crate) const ALL_WORK: u8 = SHADERS | COPIES | CLEARS;
 /// - bit 11: `AFTER_ANY` (`SyncAfter` is `NONE`/release or includes non-shading stages -> `ALL_SHADING`)
 /// - bit 12: `AFTER_WRITE` (subsequent access writes, e.g. UAV/COMMON -> `AccessAfter = UNORDERED_ACCESS`)
 /// - bit 13: `NON_BUFFER` (at least one waiting barrier had `group.kind != BUFFER`, i.e. GLOBAL or TEXTURE)
+/// - bit 14: `RB_BEFORE` (non-buffer barrier waiting for prior CB/DB RenderTarget/DepthStencil writes)
+/// - bit 15: `RB_AFTER` (non-buffer barrier consumed by CB/DB RenderTarget/DepthStencil)
+/// - bit 16: `COPY_AFTER` (barrier consumed by `COPY` stage or copy access)
+/// - bit 17: `INDEX_AFTER` (barrier consumed by `INDEX_INPUT` stage or index-buffer access)
+/// - bit 18: `INDIRECT_BEFORE` (barrier waiting for prior `EXECUTE_INDIRECT` stage)
 const EXEC_MASK: u32 = SHADERS as u32;
 const WRITE_SHIFT: u32 = 3;
 const WRITE_MASK: u32 = (SHADERS as u32) << WRITE_SHIFT;
@@ -31,8 +36,24 @@ const AFTER_MASK: u32 = (SHADERS as u32) << AFTER_SHIFT;
 const AFTER_ANY: u32 = 1 << 11;
 const AFTER_WRITE: u32 = 1 << 12;
 const NON_BUFFER: u32 = 1 << 13;
-const ASKED_MASK: u32 =
-    EXEC_MASK | WRITE_MASK | UNNAMED | FINAL | AFTER_MASK | AFTER_ANY | AFTER_WRITE | NON_BUFFER;
+const RB_BEFORE: u32 = 1 << 14;
+const RB_AFTER: u32 = 1 << 15;
+const COPY_AFTER: u32 = 1 << 16;
+const INDEX_AFTER: u32 = 1 << 17;
+const INDIRECT_BEFORE: u32 = 1 << 18;
+const ASKED_MASK: u32 = EXEC_MASK
+    | WRITE_MASK
+    | UNNAMED
+    | FINAL
+    | AFTER_MASK
+    | AFTER_ANY
+    | AFTER_WRITE
+    | NON_BUFFER
+    | RB_BEFORE
+    | RB_AFTER
+    | COPY_AFTER
+    | INDEX_AFTER
+    | INDIRECT_BEFORE;
 
 const GLOBAL: u32 = 0;
 const TEXTURE: u32 = 1;
@@ -59,8 +80,19 @@ struct Scope {
 pub(crate) struct Asked(u32);
 
 impl Asked {
-    pub(crate) const ALL: Asked =
-        Asked(EXEC_MASK | WRITE_MASK | UNNAMED | AFTER_ANY | AFTER_WRITE | NON_BUFFER);
+    pub(crate) const ALL: Asked = Asked(
+        EXEC_MASK
+            | WRITE_MASK
+            | UNNAMED
+            | AFTER_ANY
+            | AFTER_WRITE
+            | NON_BUFFER
+            | RB_BEFORE
+            | RB_AFTER
+            | COPY_AFTER
+            | INDEX_AFTER
+            | INDIRECT_BEFORE,
+    );
 
     pub(crate) unsafe fn of(count: u32, groups: *const u8) -> Asked {
         if groups.is_null() || count > MOST {
@@ -171,6 +203,33 @@ impl Asked {
     pub(crate) fn has_non_buffer(self) -> bool {
         self.0 & (NON_BUFFER | UNNAMED) != 0
     }
+
+    /// Whether a non-buffer barrier in this group waits for prior CB/DB
+    /// (`RENDER_TARGET` / `DEPTH_STENCIL_WRITE`) writes.
+    pub(crate) fn rb_before(self) -> bool {
+        self.0 & (RB_BEFORE | UNNAMED) != 0
+    }
+
+    /// Whether a non-buffer barrier in this group feeds subsequent CB/DB
+    /// (`RENDER_TARGET` / `DEPTH_STENCIL`) accesses.
+    pub(crate) fn rb_after(self) -> bool {
+        self.0 & (RB_AFTER | UNNAMED) != 0
+    }
+
+    /// Whether a barrier in this group feeds subsequent `COPY` stage/accesses.
+    pub(crate) fn copy_after(self) -> bool {
+        self.0 & (COPY_AFTER | UNNAMED) != 0
+    }
+
+    /// Whether a barrier in this group feeds subsequent `INDEX_INPUT` / index-buffer reads.
+    pub(crate) fn index_after(self) -> bool {
+        self.0 & (INDEX_AFTER | UNNAMED) != 0
+    }
+
+    /// Whether a barrier in this group waits for prior `EXECUTE_INDIRECT` work.
+    pub(crate) fn indirect_before(self) -> bool {
+        self.0 & (INDIRECT_BEFORE | UNNAMED) != 0
+    }
 }
 
 /// Whether what comes after `scope`'s barrier may read indirect arguments:
@@ -196,7 +255,7 @@ fn waited(kind: u32, scope: Scope) -> u32 {
     // COMPUTE_SHADING=0x80, RAYTRACING=0x100, EXECUTE_INDIRECT=0x800,
     // ALL_SHADING=0x1000, NON_PIXEL_SHADING=0x2000,
     // EMIT_RT_POSTBUILD_INFO=0x4000, BUILD_RT_AS=0x800000, COPY_RT_AS=0x1000000.
-    const NON_PIXEL_DRAW: u32 = 0x2 | 0x4 | 0x8;
+    const NON_PIXEL_DRAW: u32 = 0x2 | 0x4 | 0x8 | 0x800;
     const PIXEL_DRAW: u32 = 0x2 | 0x10 | 0x20 | 0x40;
     const DRAWING: u32 = NON_PIXEL_DRAW | PIXEL_DRAW;
     const RAYTRACING: u32 = 0x100;
@@ -207,6 +266,17 @@ fn waited(kind: u32, scope: Scope) -> u32 {
     const NON_PIXEL_SHADING: u32 = 0x2000;
     const SHADING: u32 = ALL_SHADING | NON_PIXEL_SHADING | RAYTRACING;
     const READS: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x1_0000;
+    const RT_SYNC: u32 = 0x40;
+    const DS_SYNC: u32 = 0x20;
+    const DRAW_SYNC: u32 = 0x2;
+    const RT_ACCESS: u32 = 0x8;
+    const DS_WRITE_ACCESS: u32 = 0x20;
+    const DS_READ_ACCESS: u32 = 0x40;
+    const COPY_SYNC: u32 = 0x200;
+    const COPY_ACCESS: u32 = 0x400 | 0x2000;
+    const INDEX_SYNC: u32 = 0x4;
+    const INDEX_ACCESS: u32 = 0x2;
+    const EXECUTE_INDIRECT_SYNC: u32 = 0x800;
     if scope.sync_before == NONE || scope.access_before == NO_ACCESS {
         return 0;
     }
@@ -235,6 +305,38 @@ fn waited(kind: u32, scope: Scope) -> u32 {
     }
     if scope.sync_before & (PIXEL_DRAW | ALL_SHADING | RAYTRACING) != 0 {
         stages |= u32::from(DRAWS_PIXEL);
+    }
+    let mut extra = 0u32;
+    if scope.sync_before & EXECUTE_INDIRECT_SYNC != 0 {
+        extra |= INDIRECT_BEFORE;
+    }
+    if kind != BUFFER {
+        if !before_read_only
+            && (scope.sync_before & (RT_SYNC | DS_SYNC) != 0
+                || (scope.sync_before & DRAW_SYNC != 0
+                    && (scope.access_before == 0
+                        || scope.access_before & (RT_ACCESS | DS_WRITE_ACCESS) != 0)))
+        {
+            extra |= RB_BEFORE;
+        }
+        if scope.sync_after & (RT_SYNC | DS_SYNC) != 0
+            || (scope.sync_after & DRAW_SYNC != 0
+                && (scope.access_after == 0
+                    || (scope.access_after != NO_ACCESS
+                        && scope.access_after & (RT_ACCESS | DS_WRITE_ACCESS | DS_READ_ACCESS) != 0)))
+        {
+            extra |= RB_AFTER;
+        }
+    }
+    if scope.sync_after & COPY_SYNC != 0
+        || (scope.access_after != NO_ACCESS && scope.access_after & COPY_ACCESS != 0)
+    {
+        extra |= COPY_AFTER;
+    }
+    if scope.sync_after & INDEX_SYNC != 0
+        || (scope.access_after != NO_ACCESS && scope.access_after & INDEX_ACCESS != 0)
+    {
+        extra |= INDEX_AFTER;
     }
     let mut after = 0u32;
     if !after_read_only {
@@ -267,14 +369,14 @@ fn waited(kind: u32, scope: Scope) -> u32 {
     }
     if before_read_only {
         // Pure WAR hazard: execution dependency only (no dirty writes).
-        stages | after
+        stages | after | extra
     } else if after_read_only {
         // Pure RAW hazard: only prior writing stages (`dirty`) matter; read-only
         // stages in `ran` have no RAR hazard with subsequent read-only accesses.
-        (stages << WRITE_SHIFT) | after
+        (stages << WRITE_SHIFT) | after | extra
     } else {
         // RAW + WAR + WAW (e.g. UAV -> UAV or COMMON).
-        stages | (stages << WRITE_SHIFT) | after
+        stages | (stages << WRITE_SHIFT) | after | extra
     }
 }
 
@@ -339,15 +441,91 @@ pub(crate) fn after_scoped(before: u8, after: u8, after_writes: bool) -> D3D12_G
     }
 }
 
-/// Execution-only WAR barrier for `stages`: waits for prior reads in `stages`
-/// to finish without flushing or invalidating L0/L1/L2 caches. On RX 7900 XT
-/// (`indirect::floor::floor_sizing`) this runs in 0.173 us for compute (vs
-/// 0.439 us RAW compute and 1.024 us with shared-WB RAM refill).
+/// Memory+execution barrier for a title `barrier_groups` call, preserving
+/// CB/DB (`RENDER_TARGET` / `DEPTH_STENCIL`), PFP (`EXECUTE_INDIRECT` /
+/// `INDEX_INPUT`), and `COPY` sync/access scopes alongside shader UAV scopes.
 #[cfg(windows)]
-pub(crate) fn after_war_scoped(before: u8, after: u8) -> D3D12_GLOBAL_BARRIER {
+pub(crate) fn after_barrier(
+    before: u8,
+    after: u8,
+    after_writes: bool,
+    asked: Asked,
+    flush_rb: bool,
+) -> D3D12_GLOBAL_BARRIER {
+    let mut sync_before = sync_before_mask(before).0;
+    let mut access_before = if before != 0 {
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+    } else {
+        0
+    };
+    if asked.indirect_before() {
+        sync_before |= D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0;
+    }
+    if flush_rb {
+        sync_before |=
+            D3D12_BARRIER_SYNC_RENDER_TARGET.0 | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0;
+        access_before |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+            | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
+    }
+    let mut sync_after = sync_after_mask(after).0;
+    let mut access_after = if after_writes {
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+    } else {
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+    };
+    if asked.finals() {
+        sync_after |= D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0;
+        access_after |= D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0;
+    }
+    if asked.index_after() {
+        sync_after |= D3D12_BARRIER_SYNC_INDEX_INPUT.0;
+        access_after |= D3D12_BARRIER_ACCESS_INDEX_BUFFER.0;
+    }
+    if asked.copy_after() {
+        sync_after |= D3D12_BARRIER_SYNC_COPY.0;
+        access_after |=
+            D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0;
+    }
+    if asked.rb_after() {
+        sync_after |=
+            D3D12_BARRIER_SYNC_RENDER_TARGET.0 | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0;
+        access_after |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+            | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+            | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
+    }
     D3D12_GLOBAL_BARRIER {
-        SyncBefore: sync_before_mask(before),
-        SyncAfter: sync_after_mask(after),
+        SyncBefore: D3D12_BARRIER_SYNC(sync_before),
+        SyncAfter: D3D12_BARRIER_SYNC(sync_after),
+        AccessBefore: D3D12_BARRIER_ACCESS(access_before),
+        AccessAfter: D3D12_BARRIER_ACCESS(access_after),
+    }
+}
+
+/// Execution-only WAR barrier for a title `barrier_groups` call, preserving
+/// `EXECUTE_INDIRECT` before and `EXECUTE_INDIRECT`/`INDEX_INPUT`/`COPY`/`RT`/`DS` after.
+#[cfg(windows)]
+pub(crate) fn after_war_barrier(before: u8, after: u8, asked: Asked) -> D3D12_GLOBAL_BARRIER {
+    let mut sync_before = sync_before_mask(before).0;
+    if asked.indirect_before() {
+        sync_before |= D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0;
+    }
+    let mut sync_after = sync_after_mask(after).0;
+    if asked.finals() {
+        sync_after |= D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0;
+    }
+    if asked.index_after() {
+        sync_after |= D3D12_BARRIER_SYNC_INDEX_INPUT.0;
+    }
+    if asked.copy_after() {
+        sync_after |= D3D12_BARRIER_SYNC_COPY.0;
+    }
+    if asked.rb_after() {
+        sync_after |=
+            D3D12_BARRIER_SYNC_RENDER_TARGET.0 | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0;
+    }
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(sync_before),
+        SyncAfter: D3D12_BARRIER_SYNC(sync_after),
         AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
         AccessAfter: D3D12_BARRIER_ACCESS_NO_ACCESS,
     }
@@ -768,5 +946,83 @@ mod tests {
         };
         let t_asked = unsafe { Asked::of(1, (&raw const t_group).cast()) };
         assert!(t_asked.has_non_buffer());
+
+        // Texture RENDER_TARGET (0x40/0x8) -> ALL_SHADING/UAV (0x1000/0x10)
+        // must carry `rb_before()` so normal RT draws without UAV stores still
+        // flush CB/DB and L2.
+        let mut rt_to_uav_bytes = [0u8; 64];
+        for (w, word) in [0x40u32, 0x1000, 0x8, 0x10].iter().enumerate() {
+            rt_to_uav_bytes[w * 4..][..4].copy_from_slice(&word.to_le_bytes());
+        }
+        let rt_to_uav_group = Group {
+            kind: TEXTURE,
+            count: 1,
+            barriers: rt_to_uav_bytes.as_ptr(),
+        };
+        let rt_to_uav = unsafe { Asked::of(1, (&raw const rt_to_uav_group).cast()) };
+        assert!(rt_to_uav.rb_before());
+        assert!(!rt_to_uav.rb_after());
+        assert!(rt_to_uav.has_non_buffer());
+        assert_eq!(Asked::from_word(rt_to_uav.word()), rt_to_uav);
+
+        // Texture ALL_SHADING/UAV (0x1000/0x10) -> RENDER_TARGET (0x40/0x8)
+        // must carry `rb_after()` so RADV sees COLOR_ATTACHMENT_WRITE and flushes GL2.
+        let mut uav_to_rt_bytes = [0u8; 64];
+        for (w, word) in [0x1000u32, 0x40, 0x10, 0x8].iter().enumerate() {
+            uav_to_rt_bytes[w * 4..][..4].copy_from_slice(&word.to_le_bytes());
+        }
+        let uav_to_rt_group = Group {
+            kind: TEXTURE,
+            count: 1,
+            barriers: uav_to_rt_bytes.as_ptr(),
+        };
+        let uav_to_rt = unsafe { Asked::of(1, (&raw const uav_to_rt_group).cast()) };
+        assert!(!uav_to_rt.rb_before());
+        assert!(uav_to_rt.rb_after());
+        assert!(uav_to_rt.has_non_buffer());
+        assert_eq!(Asked::from_word(uav_to_rt.word()), uav_to_rt);
+
+        // Buffer EXECUTE_INDIRECT/INDIRECT_ARGUMENT -> ALL_SHADING/UAV (WAR)
+        // must cover both COMPUTE and DRAWS_NON_PIXEL plus `indirect_before()`.
+        let ind_war = asked(&[[0x800, 0x1000, 0x200, 0x10]]);
+        assert!(ind_war.indirect_before());
+        assert_eq!(ind_war.writes(), 0);
+        assert_eq!(ind_war.war(), COMPUTE | DRAWS_NON_PIXEL);
+        assert_eq!(Asked::from_word(ind_war.word()), ind_war);
+
+        // Buffer ALL_SHADING/SRV -> COPY/COPY_DEST (WAR) must carry `copy_after()`.
+        let srv_to_copy = asked(&[[0x1000, 0x200, 0x80, 0x400]]);
+        assert!(srv_to_copy.copy_after());
+        assert_eq!(srv_to_copy.writes(), 0);
+        assert_eq!(srv_to_copy.war(), SHADERS);
+        assert_eq!(Asked::from_word(srv_to_copy.word()), srv_to_copy);
+
+        // Buffer ALL_SHADING/UAV -> INDEX_INPUT/INDEX_BUFFER must carry `index_after()`.
+        let uav_to_idx = asked(&[[0x1000, 0x4, 0x10, 0x2]]);
+        assert!(uav_to_idx.index_after());
+        assert_eq!(Asked::from_word(uav_to_idx.word()), uav_to_idx);
+
+        #[cfg(windows)]
+        {
+            let b = after_barrier(0, SHADERS, true, rt_to_uav, true);
+            assert!(b.SyncBefore.contains(D3D12_BARRIER_SYNC_RENDER_TARGET));
+            assert!(b.SyncBefore.contains(D3D12_BARRIER_SYNC_DEPTH_STENCIL));
+            assert!(b.AccessBefore.contains(D3D12_BARRIER_ACCESS_RENDER_TARGET));
+            assert!(b.AccessBefore.contains(D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE));
+
+            let b = after_barrier(SHADERS, SHADERS, true, uav_to_rt, false);
+            assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_RENDER_TARGET));
+            assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_RENDER_TARGET));
+
+            let b = after_barrier(SHADERS, SHADERS, true, finals, false);
+            assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_EXECUTE_INDIRECT));
+            assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT));
+
+            let b = after_war_barrier(COMPUTE | DRAWS_NON_PIXEL, SHADERS, ind_war);
+            assert!(b.SyncBefore.contains(D3D12_BARRIER_SYNC_EXECUTE_INDIRECT));
+
+            let b = after_war_barrier(SHADERS, SHADERS, srv_to_copy);
+            assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_COPY));
+        }
     }
 }

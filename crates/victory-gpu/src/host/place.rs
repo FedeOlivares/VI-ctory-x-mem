@@ -647,7 +647,7 @@ impl HostList {
             self.ran(crate::waits::COMPUTE);
             // SAFETY: open list.
             unsafe { wait_after_compute_copy(host, &self.list, &to.buffer) };
-            self.waited_mem(crate::waits::COMPUTE);
+            self.waited_buf_mem_for(crate::waits::COMPUTE, crate::waits::SHADERS);
             STATS[4].fetch_add(1, Ordering::Relaxed);
             PlaceCopy::Compute
         } else {

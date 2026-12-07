@@ -1517,6 +1517,10 @@ pub(crate) struct HostList {
     /// barriers so an intervening `BUFFER`-only barrier never suppresses a later
     /// `TEXTURE`/`GLOBAL` barrier from marking `l2_wb_pending` for non-coherent RBs.
     tex_dirty: std::sync::atomic::AtomicU32,
+    /// Whether CB/DB (`RENDER_TARGET` / `DEPTH_STENCIL`) writes may be unflushed
+    /// on this list since the last `RB_BEFORE` flush (initialized true at reset
+    /// since an earlier list on the queue may have rendered to an attachment).
+    rb_dirty: std::sync::atomic::AtomicBool,
     /// Whether this list recorded any copy/resolve/clear/twin/upload since reset.
     had_copies: std::sync::atomic::AtomicBool,
     /// Whether this list recorded any graphics draw/clear/resolve since reset.
@@ -1899,17 +1903,12 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, before: JointBefo
     let precise = crate::waits::precise()
         .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
         .flatten();
-    if !before.draws && !before.copies {
-        if let Some(precise) = precise {
+    if let Some(precise) = precise {
+        if !before.draws && !before.copies {
             JOINTS_COMPUTE.fetch_add(1, Ordering::Relaxed);
-            // SAFETY: open command list; precise global barrier.
-            unsafe {
-                crate::waits::record(&precise, &crate::waits::after(crate::waits::COMPUTE));
-            }
-            return;
+        } else {
+            HOST_BARRIERS[0].fetch_add(1, Ordering::Relaxed);
         }
-    } else if let Some(precise) = precise {
-        HOST_BARRIERS[0].fetch_add(1, Ordering::Relaxed);
         let mut sync_before = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
             | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
             | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
@@ -4392,6 +4391,7 @@ impl Host {
                     crate::waits::ALL_WORK,
                     crate::waits::SHADERS,
                 )),
+                rb_dirty: std::sync::atomic::AtomicBool::new(true),
                 had_copies: std::sync::atomic::AtomicBool::new(false),
                 had_draws: std::sync::atomic::AtomicBool::new(false),
                 had_indirect: std::sync::atomic::AtomicBool::new(false),
@@ -5545,6 +5545,7 @@ impl HostList {
             pack_consumers(crate::waits::ALL_WORK, crate::waits::SHADERS),
             Ordering::Relaxed,
         );
+        self.rb_dirty.store(true, Ordering::Relaxed);
         self.had_copies.store(false, Ordering::Relaxed);
         self.had_draws.store(false, Ordering::Relaxed);
         self.had_indirect.store(false, Ordering::Relaxed);
@@ -5642,6 +5643,24 @@ impl HostList {
         if (ran | dirty) & crate::waits::DRAWS != 0 {
             self.had_draws.store(true, Ordering::Relaxed);
         }
+        if (ran | dirty) & crate::waits::DRAWS_PIXEL != 0 {
+            self.rb_dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Marks that CB/DB (`RENDER_TARGET` or `DEPTH_STENCIL_WRITE`) writes ran on this list.
+    pub(crate) fn ran_rb(&self) {
+        self.rb_dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether CB/DB (`RENDER_TARGET` or `DEPTH_STENCIL_WRITE`) writes may be unflushed.
+    pub(crate) fn rb_dirty(&self) -> bool {
+        self.rb_dirty.load(Ordering::Relaxed)
+    }
+
+    /// A `RENDER_TARGET`/`DEPTH_STENCIL_WRITE` memory barrier flushed CB/DB writes.
+    pub(crate) fn waited_rb(&self) {
+        self.rb_dirty.store(false, Ordering::Relaxed);
     }
 
     /// Host-owned compute pass that writes only buffers (never storage render
@@ -5689,6 +5708,7 @@ impl HostList {
         self.ran.store(0, Ordering::Relaxed);
         self.dirty.store(0, Ordering::Relaxed);
         self.tex_dirty.store(0, Ordering::Relaxed);
+        self.rb_dirty.store(false, Ordering::Relaxed);
     }
 
     /// `(ran, dirty)` stage masks since the last wait covering any stage in `consumers`.

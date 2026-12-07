@@ -1,5 +1,5 @@
 diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
-index 6abb751..271f6ae 100644
+index 6abb751..77a4ed7 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.c
 +++ b/src/amd/vulkan/radv_cmd_buffer.c
 @@ -68,7 +68,7 @@ typedef enum {
@@ -855,7 +855,7 @@ index 6abb751..271f6ae 100644
  
     if (cmd_buffer->state.render.active)
        radv_mark_noncoherent_rb(cmd_buffer);
-@@ -16592,39 +17030,139 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16592,39 +17030,153 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
     radv_describe_barrier_start(cmd_buffer, reason);
     radv_suspend_conditional_rendering(cmd_buffer);
  
@@ -875,6 +875,16 @@ index 6abb751..271f6ae 100644
 +   const VkAccessFlags2 pure_shader_access =
 +      pure_shader_read_access | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
 +      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
++   const VkPipelineStageFlags2 rb_dst_stages =
++      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
++      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
++      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
++      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
++      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++   const VkAccessFlags2 rb_dst_access =
++      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
++      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
++      VK_ACCESS_2_MEMORY_READ_BIT;
 +
     for (uint32_t dep_idx = 0; dep_idx < dep_count; dep_idx++) {
        const VkDependencyInfo *dep_info = &dep_infos[dep_idx];
@@ -892,7 +902,9 @@ index 6abb751..271f6ae 100644
 +         const bool pure_shader_read =
 +            src3 == 0 && barrier->srcStageMask != 0 && barrier->srcAccessMask != 0 &&
 +            (barrier->srcStageMask & ~pure_shader_stages) == 0 &&
-+            (barrier->srcAccessMask & ~pure_shader_read_access) == 0;
++            (barrier->srcAccessMask & ~pure_shader_read_access) == 0 &&
++            (barrier->dstStageMask & rb_dst_stages) == 0 &&
++            (barrier->dstAccessMask & rb_dst_access) == 0;
           src_stage_mask |= barrier->srcStageMask;
 -         src_flush_bits |= radv_get_src_access_flush(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask, NULL,
 -                                                     NULL, barrier->pNext);
@@ -943,7 +955,9 @@ index 6abb751..271f6ae 100644
 +         const bool pure_shader_read =
 +            src3 == 0 && barrier->srcStageMask != 0 && barrier->srcAccessMask != 0 &&
 +            (barrier->srcStageMask & ~pure_shader_stages) == 0 &&
-+            (barrier->srcAccessMask & ~pure_shader_read_access) == 0;
++            (barrier->srcAccessMask & ~pure_shader_read_access) == 0 &&
++            (barrier->dstStageMask & rb_dst_stages) == 0 &&
++            (barrier->dstAccessMask & rb_dst_access) == 0;
           src_stage_mask |= barrier->srcStageMask;
 -         src_flush_bits |= radv_get_src_access_flush(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask, NULL,
 -                                                     NULL, barrier->pNext);
@@ -1007,7 +1021,7 @@ index 6abb751..271f6ae 100644
        }
  
        has_image_transitions |= dep_info->imageMemoryBarrierCount > 0;
-@@ -16632,6 +17170,8 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16632,6 +17184,8 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
        const VkMemoryRangeBarriersInfoKHR *mem_barriers_info =
           vk_find_struct_const(dep_info->pNext, MEMORY_RANGE_BARRIERS_INFO_KHR);
        if (mem_barriers_info) {
@@ -1016,7 +1030,7 @@ index 6abb751..271f6ae 100644
           for (uint32_t i = 0; i < mem_barriers_info->memoryRangeBarrierCount; i++) {
              const VkMemoryRangeBarrierKHR *barrier = &mem_barriers_info->pMemoryRangeBarriers[i];
  
-@@ -16639,21 +17179,42 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16639,21 +17193,42 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
              src_flush_bits |= radv_get_src_access_flush(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask, NULL,
                                                          NULL, barrier->pNext);
              dst_stage_mask |= barrier->dstStageMask;
@@ -1062,7 +1076,7 @@ index 6abb751..271f6ae 100644
  
     bool inside_meta_op = cmd_buffer->state.meta.inside_meta_op;
     if (!inside_meta_op)
-@@ -16702,8 +17263,44 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16702,8 +17277,47 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
              dst_stencil_layout = vk_image_layout_stencil_only(dep_info->pImageMemoryBarriers[i].newLayout);
           }
  
@@ -1079,7 +1093,10 @@ index 6abb751..271f6ae 100644
 +            src3 == 0 && barrier->srcStageMask != 0 && barrier->srcAccessMask != 0 &&
 +            (barrier->srcStageMask & ~pure_shader_stages) == 0;
 +         const bool pure_shader_read =
-+            !did_meta && pure_shader_src && (barrier->srcAccessMask & ~pure_shader_read_access) == 0;
++            !did_meta && pure_shader_src && (barrier->srcAccessMask & ~pure_shader_read_access) == 0 &&
++            (!radv_image_is_renderable(pdev, image) ||
++             ((barrier->dstStageMask & rb_dst_stages) == 0 &&
++              (barrier->dstAccessMask & rb_dst_access) == 0));
 +         enum ac_barrier_flags img_dst_flush;
 +         if (pure_shader_read) {
 +            img_dst_flush = radv_dst_access_flush_wb_only(
@@ -1109,7 +1126,7 @@ index 6abb751..271f6ae 100644
        }
     }
  
-@@ -16718,7 +17315,8 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16718,7 +17332,8 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
         * so we can't rely on it fow now.
         */
        radv_sdma_emit_nop(device, cs);

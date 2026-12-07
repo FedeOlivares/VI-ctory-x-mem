@@ -2770,14 +2770,15 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                 let ask_writes = asked.writes();
                 let need_mem = ask_writes & eff_dirty;
                 let need_war = ask_war & ran;
+                let flush_rb = asked.rb_before() && list.rb_dirty();
                 with_state(this, |_, state| {
                     state.group_synced(ask_all, need_mem, asked.finals())
                 });
-                if need_mem == 0 && need_war == 0 {
-                    // Nothing in the requested stages ran (for WAR) or left dirty UAV caches (for RAW).
+                if need_mem == 0 && !flush_rb && need_war == 0 {
+                    // Nothing in the requested stages ran (for WAR) or left dirty UAV/RB caches (for RAW).
                     crate::waits::count_opt(crate::waits::OPT_SKIPPED);
-                } else if need_mem == 0 {
-                    // Pure WAR (or no prior UAV writes in the requested stages):
+                } else if need_mem == 0 && !flush_rb {
+                    // Pure WAR (or no prior UAV/RB writes in the requested stages):
                     // execution-only barrier without L0/L1/L2 flush or invalidation.
                     // Keep `dirty` intact for any subsequent RAW barrier.
                     crate::waits::count_opt(crate::waits::OPT_WAR);
@@ -2785,7 +2786,10 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                         crate::waits::count_opt(crate::waits::OPT_NARROW_AFTER);
                     }
                     unsafe {
-                        crate::waits::record(precise, &crate::waits::after_war_scoped(need_war, after))
+                        crate::waits::record(
+                            precise,
+                            &crate::waits::after_war_barrier(need_war, after, asked),
+                        )
                     };
                     list.waited_exec_for(need_war, after);
                 } else {
@@ -2798,14 +2802,23 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                     if after != crate::waits::SHADERS {
                         crate::waits::count_opt(crate::waits::OPT_NARROW_AFTER);
                     }
-                    let barrier = crate::waits::after_scoped(stages, after, asked.after_writes());
-                    if buf_only {
+                    let barrier = crate::waits::after_barrier(
+                        stages,
+                        after,
+                        asked.after_writes(),
+                        asked,
+                        flush_rb,
+                    );
+                    if buf_only && !flush_rb && !asked.rb_after() {
                         crate::waits::count_opt(crate::waits::OPT_BUF_RAW);
                         unsafe { crate::waits::record_buffer_or_global(precise, &barrier) };
                         list.waited_buf_mem_for(stages, after);
                     } else {
                         unsafe { crate::waits::record(precise, &barrier) };
                         list.waited_mem_for(stages, after);
+                        if flush_rb {
+                            list.waited_rb();
+                        }
                     }
                 }
             }
