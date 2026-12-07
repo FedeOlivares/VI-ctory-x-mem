@@ -7,8 +7,9 @@
 #
 # Safe for both fresh clones and existing checkouts after `git pull`:
 #   - NEVER overwrites, edits, or creates `run.conf`.
-#   - Automatically removes any previous `io.github.tim_van_oudheusden.VictoryLauncher`
-#     or legacy `master`-branch install so there are no duplicate app-menu entries.
+#   - Updates an older Xmemlauncher in place (keeping its settings), whichever way it was
+#     installed: an earlier bundle, a source build, a `master`-branch build, the old
+#     `io.github.tim_van_oudheusden.VictoryLauncher` id, or a system-wide install.
 #   - Records this repository path in `~/.config/xmemlauncher/launcher.json`
 #     (migrating any prior `~/.config/victory-launcher/launcher.json` settings).
 #   - Keeps staging/download artifacts under `${XDG_CACHE_HOME:-$HOME/.cache}/xmemlauncher-flatpak/`.
@@ -190,11 +191,51 @@ download_release_bundle() {
   return 0
 }
 
+# Version of an installed Xmemlauncher ("" when none), e.g. `installed_version --user stable`.
+installed_version() {
+  local scope="$1" branch="$2"
+  flatpak info "$scope" "${APP_ID}//${branch}" 2>/dev/null | awk -F': *' '/^ *Version:/{print $2; exit}'
+}
+
+# What is installed before this run, so the end can say "updated from X to Y".
+PREVIOUS_VERSION=""
+detect_previous_install() {
+  local v
+  for ref in "--user stable" "--user master" "--system stable" "--system master"; do
+    # shellcheck disable=SC2086
+    v="$(installed_version $ref)"
+    if [[ -n "$v" ]]; then
+      PREVIOUS_VERSION="$v"
+      return 0
+    fi
+    # shellcheck disable=SC2086
+    if flatpak info ${ref% *} "${APP_ID}//${ref#* }" >/dev/null 2>&1; then
+      PREVIOUS_VERSION="(unknown version)"
+      return 0
+    fi
+  done
+  if flatpak info --user "$LEGACY_APP_ID" >/dev/null 2>&1 || flatpak info --system "$LEGACY_APP_ID" >/dev/null 2>&1; then
+    PREVIOUS_VERSION="(VictoryLauncher)"
+  fi
+}
+
 cleanup_legacy_installs() {
   if flatpak info --user "$LEGACY_APP_ID" >/dev/null 2>&1; then
     echo "Removing previous $LEGACY_APP_ID user Flatpak…"
     flatpak uninstall --user -y "$LEGACY_APP_ID" || true
   fi
+  # Older instructions installed system-wide; that copy would shadow nothing but would stay
+  # outdated in the app menu. Removing it asks for your password through polkit.
+  local sys_ref
+  for sys_ref in "$LEGACY_APP_ID" "$APP_ID"; do
+    if flatpak info --system "$sys_ref" >/dev/null 2>&1; then
+      echo "Removing older system-wide $sys_ref (you may be asked for your password)…"
+      if ! flatpak uninstall --system -y "$sys_ref"; then
+        echo "Warning: could not remove the system-wide $sys_ref. Remove it later with:" >&2
+        echo "  flatpak uninstall --system $sys_ref" >&2
+      fi
+    fi
+  done
   # Clean up any prior source build on the `master` branch so only `stable` remains.
   if flatpak info --user "${APP_ID}//master" >/dev/null 2>&1; then
     echo "Removing previous ${APP_ID}//master user Flatpak…"
@@ -212,15 +253,21 @@ install_from_bundle() {
   echo "Ensuring Flathub user remote is configured (for GNOME 51 runtime)…"
   flatpak remote-add --user --if-not-exists flathub "$FLATHUB_REPO"
 
-  # Remove any existing stable install first so updating a single-file bundle always succeeds cleanly.
-  if flatpak info --user "${APP_ID}//${APP_BRANCH}" >/dev/null 2>&1; then
-    echo "Replacing existing ${APP_ID}//${APP_BRANCH} install…"
-    flatpak uninstall --user -y "${APP_ID}//${APP_BRANCH}" >/dev/null
-  fi
   cleanup_legacy_installs
 
-  echo "Installing $APP_ID from bundle…"
-  flatpak install --user -y "$bundle_path"
+  # `--reinstall` replaces an existing install of the same ref in one step (an older bundle,
+  # a source build) and keeps the app's data. Flatpak versions without it, or an install it
+  # refuses to replace, fall back to uninstall + install.
+  if flatpak info --user "${APP_ID}//${APP_BRANCH}" >/dev/null 2>&1; then
+    echo "Updating the installed ${APP_ID}//${APP_BRANCH}…"
+  else
+    echo "Installing $APP_ID from bundle…"
+  fi
+  if ! flatpak install --user -y --reinstall "$bundle_path"; then
+    echo "Retrying as uninstall + install…"
+    flatpak uninstall --user -y "${APP_ID}//${APP_BRANCH}" >/dev/null 2>&1 || true
+    flatpak install --user -y "$bundle_path"
+  fi
 }
 
 build_from_source_install() {
@@ -283,8 +330,17 @@ PY
     gtk-update-icon-cache -q -t -f "$export_share/icons/hicolor" >/dev/null 2>&1 || true
   fi
 
+  local now_version
+  now_version="$(installed_version --user "$APP_BRANCH")"
   echo
-  echo "Xmemlauncher installed successfully!"
+  if [[ -n "$PREVIOUS_VERSION" && -n "$now_version" && "$PREVIOUS_VERSION" != "$now_version" ]]; then
+    echo "Xmemlauncher updated from $PREVIOUS_VERSION to $now_version."
+    echo "  If it is open, close and reopen it to use the new version."
+  elif [[ -n "$PREVIOUS_VERSION" ]]; then
+    echo "Xmemlauncher reinstalled${now_version:+ ($now_version)}."
+  else
+    echo "Xmemlauncher ${now_version:+$now_version }installed successfully!"
+  fi
   echo "  Repository recorded: $RECORD_REPO"
   echo "  Run from app menu:   Xmemlauncher"
   echo "  Or from terminal:    flatpak run --user $APP_ID"
@@ -303,7 +359,9 @@ if [[ "$MODE" == "check" ]]; then
   if find_builder; then
     builder_label="${BUILDER_CMD[*]}"
   fi
+  detect_previous_install
   echo "App:               Xmemlauncher ($APP_ID)"
+  echo "Installed:         ${PREVIOUS_VERSION:-no}"
   echo "Repository:        $RECORD_REPO"
   echo "Release bundle:    ${RELEASE_BASE_URL}/${BUNDLE_NAME}"
   echo "Flatpak:           $(flatpak --version)"
@@ -381,6 +439,11 @@ fi
 
 if [[ -f "$RECORD_REPO/run.conf" ]]; then
   echo "Preserving existing run.conf untouched."
+fi
+
+detect_previous_install
+if [[ -n "$PREVIOUS_VERSION" ]]; then
+  echo "Found an installed Xmemlauncher $PREVIOUS_VERSION; it will be updated."
 fi
 
 case "$MODE" in
