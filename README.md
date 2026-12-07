@@ -1,242 +1,300 @@
-# VIctory xmem for RDNA 2 & 3
+<div align="center">
 
-This runs [VIctory](https://github.com/Marvisak/VIctory) on Linux with an AMD
-graphics card. VIctory lets a PC run a game made for the Xbox Series consoles.
-This fork changes the graphics driver so that the game's memory is shared with
-the card the way the console shares it, which saves copying it back and forth
-every frame.
+<img src="docs/brand/readme-banner.svg" alt="VIctory xmem in white on black, beside the launcher's white and orange X: VIctory on Linux for AMD cards, set up and played from Xmemlauncher.">
 
-It is a fork of [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem). That
-project is developed on an RX 9070 XT (the RDNA 4 generation). This one is
-developed and measured on an RX 7900 XT (RDNA 3), so the two differ on
-purpose. It is also confirmed to work great on a 6900XT (RDNA 2). Changes from there and from other forks are picked in batches, each
-after a measured run on this card. See
-[what changed from upstream](docs/CHANGES-FROM-UPSTREAM.md).
+[Install](#install) · [Xmemlauncher](#xmemlauncher) · [Settings](#all-settings) · [Troubleshooting](#when-something-goes-wrong) ·
+[Report a bug](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/issues/new) ·
+[Open questions](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/issues?q=is%3Aissue+is%3Aopen+label%3Ainvestigate) ·
+[Changes from upstream](docs/CHANGES-FROM-UPSTREAM.md)
 
-There are no game files here. You need your own dump of the game.
+[![Xmemlauncher build](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/actions/workflows/xmemlauncher-release.yml/badge.svg?branch=main)](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/actions/workflows/xmemlauncher-release.yml)
+[![Xmemlauncher Flatpak](https://img.shields.io/badge/Xmemlauncher-Flatpak%20%C2%B7%20GNOME%2051-4A90D9?logo=flatpak&logoColor=white)](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/releases/tag/xmemlauncher-latest)
+[![AMD RDNA 2, 3 and 4](https://img.shields.io/badge/AMD-RDNA%202%20%7C%203%20%7C%204-ED1C24?logo=amd&logoColor=white)](#what-you-need)
+[![RADV from Mesa 26.3.1](https://img.shields.io/badge/RADV-Mesa%2026.3.1-AC162C?logo=vulkan&logoColor=white)](#patches)
+[![Proton](https://img.shields.io/badge/Proton-GE%20%7C%20Experimental-1A9FFF?logo=steam&logoColor=white)](#what-you-need)
+[![Rust 1.98.1](https://img.shields.io/badge/Rust-1.98.1-CE422B?logo=rust&logoColor=white)](rust-toolchain.toml)
+[![Open questions](https://img.shields.io/github/issues/Tim-van-Oudheusden/VIctory-xmem-RDNA3/investigate?label=open%20questions&color=8250DF)](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/issues?q=is%3Aissue+is%3Aopen+label%3Ainvestigate)
+[![Licence](https://img.shields.io/github/license/Tim-van-Oudheusden/VIctory-xmem-RDNA3)](LICENSE)
+[![Last commit](https://img.shields.io/github/last-commit/Tim-van-Oudheusden/VIctory-xmem-RDNA3)](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/commits/main)
 
-## What to expect
+</div>
 
-It is playable and it is not finished. On the one machine it is tested on, the
-open world runs at about 30 fps at 2560x1440. Textures arrive on time, and
-there are still short hitches while driving. Details are under
-[How it runs here](#how-it-runs-here-2026-12-02).
+## Status
 
-It has only been tested on that one machine. If you have a different AMD
-card, a report from you is worth a lot, whether it works or not. See
-[Helping out](#helping-out).
+Playable, and not finished. On the machine it is measured on, an RX 7900 XT at 2560x1440, the open world runs at
+about 30 fps and textures arrive on time. There are still short hitches while driving. The figures are under
+[How it runs here](#how-it-runs-here-2026-12-02). An RX 6900 XT (RDNA 2) runs it well too.
+
+This repository is the main line of VIctory xmem. It began as a fork of lobomfz's
+[VIctory-xmem](https://github.com/lobomfz/VIctory-xmem), which was developed on an RX 9070 XT (RDNA 4). This line is
+developed and measured on an RX 7900 XT (RDNA 3), and a change stays only after a measured run on that card. Changes
+from upstream and from other forks are picked in batches, each after such a run.
+[What changed from upstream](docs/CHANGES-FROM-UPSTREAM.md) gives the differences in broad lines.
+
+If you have another AMD card, a report is worth a lot, whether the game runs or not. See [Testing](#testing).
+
+## About
+
+[VIctory](https://github.com/Marvisak/VIctory) lets a PC run a game made for the Xbox Series consoles. VIctory xmem
+runs it on Linux with an AMD graphics card, and patches the card's driver (RADV, from Mesa) so that the game's memory
+is shared with the card the way the console shares it. That saves copying it back and forth every frame. The patched
+driver is built into your checkout and only used for this game, so nothing is installed system-wide.
+
+Xmemlauncher is the desktop app that goes with it. It shows what is still missing and runs the setup and build steps
+for you. It explains each setting in plain language and writes `run.conf` only when you save, starts and stops the
+game, and tells you when there are new commits to pull.
+
+There are no game files here. You need your own dump of the game, made from a copy you obtained lawfully; this
+project does not help you get one.
 
 ## What you need
 
 | | |
 |---|---|
-| Graphics card | An AMD card. Tested only on an RX 7900 XT with 20 GB. Other RX 7000 cards may work and are untested. For an RX 9000 card, upstream is the better starting point. This fork does not run on NVIDIA or Intel cards: the driver patch is for AMD's RADV driver. |
-| Resizable BAR | On, in the PC's firmware settings (often called "Resizable BAR" or "Above 4G decoding"). Without it the game's memory stays in RAM, which is slower. |
-| RAM | 32 GB is what it is tested with. With 16 GB it will probably not have enough; that has not been tried here. |
-| Disk | About 20 GB free: 9 GB for what gets built, and 8 GB for prepared shaders, on top of the game dump. |
-| Linux | Any recent distribution. Tested on Bazzite 45 with kernel 7.3.5. |
-| Steam with Proton | GE-Proton or Proton Experimental installed through Steam. The scripts find it by themselves. Tested with GE-Proton11-16. If no Proton is found, the system's Wine is used; that is untested here. |
+| Graphics card | An AMD card. Measured on an RX 7900 XT with 20 GB (RDNA 3) and confirmed on an RX 6900 XT (RDNA 2). Other RX 6000 and RX 7000 cards may work and are untested. RX 9000 cards (RDNA 4) are not measured here; set `VICTORY_CROSS_QUEUE_JOIN=0` on them, as the launcher suggests when it finds one. NVIDIA and Intel cards do not work, because the driver patch is for AMD's RADV driver. |
+| Resizable BAR | On, in the PC's firmware settings (often called "Resizable BAR" or "Above 4G decoding"). Without it the game's memory stays in RAM, which is slower. The launcher's Hardware & Tuning page shows whether it is on. |
+| RAM | 32 GB is what it is tested with. 16 GB is tight: the launcher notices it and suggests settings that use less memory, such as the Series S streaming heap (`VICTORY_TILE_HEAP_MB=3977`). |
+| Disk | About 20 GB free on top of the game dump: 9 GB for what gets built and 8 GB for prepared pipelines. Each update that changes the pipeline cache key adds another 8 GB folder until you prune the old one. |
+| Linux | Any recent distribution, with Flatpak for the launcher. Tested on Bazzite 45 with kernel 7.3.5. |
+| Steam with Proton | GE-Proton or Proton Experimental, installed through Steam. The scripts find it by themselves. Tested with GE-Proton11-16. Without Proton the system's Wine is used, which is untested here. |
 | The game | Your own dump, in a folder on your disk. |
 
-You do not need to install a special driver system-wide. The patched driver is
-built into this folder and only used for this game.
+## Install
 
-## Getting it running
+Everything runs from a clone of this repository. The launcher is the easy way in; the terminal way below runs the
+same steps by hand.
 
-All of this happens in a terminal. Every command is run from inside the
-folder you download in the first step.
-
-### 1. Get the code
+### With Xmemlauncher
 
 ```sh
 git clone https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3.git
 cd VIctory-xmem-RDNA3
+./install-launcher.sh
 ```
 
-### 2. Build everything
+`install-launcher.sh` downloads the launcher's Flatpak bundle from the
+[`xmemlauncher-latest` release](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/releases/tag/xmemlauncher-latest),
+checks its SHA-256 sum and installs it for your user. It needs `flatpak`, `python3`, and `curl` or `wget`, which most
+distributions have. Flatpak fetches the GNOME 51 runtime from Flathub if you do not have it yet. The script writes the
+path of your checkout to `~/.config/xmemlauncher/launcher.json` so the launcher can find it, and it does not create or
+change `run.conf`. Run it as your normal user, not with `sudo`. If you already have a checkout, pull and run
+`./install-launcher.sh` in it: the launcher reads your `run.conf` as it is.
+
+Then open Xmemlauncher from your app menu:
+
+1. On Play & Status, press Browse… next to Game Dump Folder and pick the folder of your dump, the one that holds
+   `game_scarlett_master.exe`. The launcher writes it to `run.conf` as `GAME=`.
+2. On Hardware & Tuning, read the settings it suggests for your card, processor, RAM and screen, tick the ones you
+   want and press Apply Selected. If you decline, nothing in `run.conf` changes.
+3. On Prepare & Build, press Run Missing Steps. It runs what the readiness checklist still needs, one step after
+   another: setup (the Windows SDK, the patched Mesa, vkd3d-proton and a Wine prefix), FSR 4 when your settings use
+   it, the VIctory build, shader translation and pipeline warming. The first setup takes a while.
+4. Press Play on Play & Status.
+
+The setup step will most likely stop early the first time, with a line that starts with `install first:` and names
+the programs or libraries it is missing. That is normal. Install them with your distribution's package manager and
+run the step again, until it gets through. For the driver's own libraries it also prints the package names for
+Fedora, Ubuntu and Arch.
+
+On Bazzite, Silverblue and SteamOS you cannot install packages that way. Make a [distrobox](https://distrobox.it/)
+container, install the listed packages in it, and turn on Build Inside Distrobox Container on Prepare & Build with
+that container picked. Setup and the build then run inside it. Shader translation, warming and playing always run on
+the host.
+
+### The first start
+
+The first start can take a while. If the pipelines are not prepared yet, `play` prepares them before the game opens:
+about 100,000 of them, which took ten minutes and 8 GB of disk on the test machine. A stopped run continues where it
+left off at the next start. When fewer than 20,000 pipelines are known, the game also opens once to learn them: it
+presses Enter by itself, says so in a box at the bottom left, closes, prepares them and opens again. Leave it alone
+until then.
+
+Saves, caches and logs all stay in the `local/` folder of your checkout.
+
+### Other ways to install the launcher
+
+`install-launcher.sh` has options for other cases, and `--help` lists them:
+
+| Command | What it does |
+|---|---|
+| `./install-launcher.sh --bundle <file>` | Installs a bundle you downloaded yourself, for example on a PC without internet |
+| `./install-launcher.sh --from-source` | Builds the launcher from `launcher/` with `flatpak-builder` and installs it, for work on the launcher |
+| `./install-launcher.sh --make-bundle [path]` | Builds a `.flatpak` bundle and its `.sha256` file, to copy to another PC |
+| `./install-launcher.sh --repo <path>` | Records another checkout as the one the launcher uses |
+| `./install-launcher.sh --check` | Shows what is installed and what is missing, and changes nothing |
+| `./install-launcher.sh --build-only` | Builds from source as a test, without installing |
+| `./install-launcher.sh --uninstall` | Removes the launcher. Your checkout and `run.conf` stay as they are |
+
+When the download fails and `flatpak-builder` is installed, the plain `./install-launcher.sh` builds from source
+instead.
+
+The bundle also installs without the script. Download `xmemlauncher-x86_64.flatpak` from the
+[release](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/releases/tag/xmemlauncher-latest) and run:
+
+```sh
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak install --user xmemlauncher-x86_64.flatpak
+```
+
+Installed that way, the launcher looks for your checkout in a few usual places, such as `~/VIctory-xmem-RDNA3` and
+`~/Git/VIctory-xmem-RDNA3`. If it picks none or the wrong one, set it with Change… on Play & Status. From a terminal
+it starts with `flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher`. The release has an x86_64 bundle only.
+
+### Without the launcher
+
+Run each of these from inside the checkout.
+
+Build everything:
 
 ```sh
 ./setup.sh
 ```
 
-This downloads and builds the graphics driver (Mesa), the Direct3D 12 layer
-(vkd3d-proton), a Windows toolkit and VIctory itself. Expect it to take a
-while the first time.
+This downloads and builds the graphics driver (Mesa), the Direct3D 12 layer (vkd3d-proton), a Windows toolkit and
+VIctory itself. The `install first:` loop and the distrobox advice above apply here too: on Bazzite, Silverblue and
+SteamOS, run `./setup.sh` inside the container and play outside it.
 
-It will most likely stop early and print a line starting with `install first:`
-followed by names of programs or libraries. That is normal. Install what it
-lists with your distribution's package manager and run `./setup.sh` again.
-Repeat until it runs through. For the driver's own libraries it also prints
-the package names for Fedora, Ubuntu and Arch.
-
-On a distribution where you cannot install packages the usual way (Bazzite,
-Silverblue, SteamOS), do the build inside a
-[distrobox](https://distrobox.it/) container. Create one, install the listed
-packages in it, and run `./setup.sh` from inside it. Playing still happens
-outside the container.
-
-### 3. Tell it where the game is
+Tell it where the game is:
 
 ```sh
 cp run.conf.example run.conf
 ```
 
-Open `run.conf` in a text editor and change the `GAME=` line to the folder of
-your dump. The other lines are the test machine's settings, with FSR set to
-`performance` (the measured figures below use `quality`). Change
-`VICTORY_OUTPUT` and `VICTORY_FULLSCREEN_RES` to your screen's size.
-
-If you want FSR 4 upscaling, which the example settings use, run this once:
+Open `run.conf` in a text editor and change the `GAME=` line to the folder of your dump. The other lines are the
+test machine's settings, with FSR at `performance` (the measured figures below use `quality`). Change
+`VICTORY_OUTPUT` and `VICTORY_FULLSCREEN_RES` to your screen's size. The example uses FSR 4 upscaling, which needs one
+more step (or remove the `VICTORY_FSR` line to play without it):
 
 ```sh
 ./setup.sh fsr4
 ```
 
-Or remove the `VICTORY_FSR` line from `run.conf` to play without it.
-
-### 4. Translate the game's shaders and warm it up (should only be needed once)
+Translate the game's shaders and warm the pipelines (once, and again after an update that says so):
 
 ```sh
 ./run.sh shaders
 ./run.sh warm
 ```
 
-### 5. Play
+Play:
 
 ```sh
 ./run.sh play
 ```
 
-The first start does not open the game right away. It first prepares every
-graphics pipeline from your dump: about 100,000 of them, which took ten
-minutes and 8 GB of disk on the test machine. If you stop it, the next
-`./run.sh play` continues where it left off. Later starts skip this step.
-Where fewer than 20,000 pipelines are known at a start, the game opens once
-to learn them: it presses Enter by itself, says so in a box at the bottom
-left, closes, prepares them and opens again. Leave it alone until then.
+## Xmemlauncher
 
-Saves, caches and logs all stay in the `local/` folder inside this one.
+Xmemlauncher is a GTK 4 and libadwaita app in a Flatpak (`io.github.tim_van_oudheusden.Xmemlauncher`, on the GNOME 51
+runtime). It holds no drivers and no build tools. It runs the scripts in your checkout on the host (`./run.sh`,
+`./build.sh`, `./setup.sh`, `git` and `systemctl --user`) and edits `run.conf` in place, which keeps the bundle under
+100 KB.
 
-## Desktop launcher (Xmemlauncher)
+| Page | What it does |
+|---|---|
+| Play & Status | Starts and stops the game. Shows the readiness checklist and the live log (or `local/run/last.log`), and notices a game started from a terminal or from Steam. Open Folder opens the saves. When the build is older than the checkout, Run Stale Build starts it anyway |
+| Game Settings | Lists every setting of `run.conf.default` and the presets with what it does and what it costs. Your comments, order and unknown lines stay as they are, and nothing is written until you press Save to run.conf. When frame generation is on without its companion settings, or the 4K interface plane is off below 4K, a banner turns them on in one click |
+| Prepare & Build | Runs setup, FSR 4, the build, shader translation and warming, one at a time or all missing steps in a row, on the host or in a distrobox container. Mesa, vkd3d-proton and the Wine prefix can each be rebuilt on their own |
+| Shader & Pipeline Cache | Shows the translated shaders and every pipeline cache folder with its size, and prunes old folders after a confirmation that lists them and the space they free. The active folder is never deleted, and nothing is pruned while the game or warming runs |
+| Hardware & Tuning | Reads your card and its memory, Resizable BAR, processor (X3D chips included), RAM and screen, warns about what will not work, and suggests settings to match. They go into `run.conf` only when you press Apply Selected. If you decline, it remembers that for this hardware |
 
-If you prefer a desktop UI over terminal commands, install **Xmemlauncher** (native GNOME / Libadwaita Flatpak, `io.github.tim_van_oudheusden.Xmemlauncher`):
+At start and once an hour the launcher asks the remote with `git ls-remote` whether your branch has new commits. It
+only reads. When there are new commits it offers a fast-forward pull (`git pull --ff-only`), and the checklist then
+shows what to rebuild.
 
-```sh
-./install-launcher.sh
-```
-
-Works for both fresh clones and existing checkouts after `git pull`. It downloads the prebuilt `.flatpak` bundle (~87 KB) from the [`xmemlauncher-latest` release](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/releases/tag/xmemlauncher-latest), verifies its SHA-256 checksum, installs the user Flatpak, records your checkout path in `~/.config/xmemlauncher/launcher.json`, and **never overwrites or alters an existing `run.conf`**, saves, or caches. Launch it as **Xmemlauncher** from your desktop app menu, or run:
-
-```sh
-flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher
-```
-
-Prerequisites: **`flatpak` only** (no `flatpak-builder` and no GNOME SDK — Flatpak fetches the `org.gnome.Platform//51` runtime from Flathub automatically if needed; falls back to building from source if offline and `flatpak-builder` is present). Useful flags: `--bundle <file>`, `--from-source`, `--check`, `--repo <path>`, and `--uninstall`.
-
-What Xmemlauncher does (delegating to `./run.sh`, `./build.sh`, and `./setup.sh` in your checkout without bundling drivers):
-
-- **Play, Stop & Live Logs:** start the game (`./run.sh play`, with an optional stale-build fallback), stop it cleanly via `systemctl --user`, detect runs started outside the launcher, and follow live output or `local/run/last.log`.
-- **Prepare & Build:** check every prerequisite (`GAME`, drivers, FSR 4, build freshness, shaders, pipelines) and run `./setup.sh`, `./setup.sh fsr4`, `./build.sh build`, `./run.sh shaders`, and `./run.sh warm` on the host or inside a chosen `distrobox` container (for Bazzite, Silverblue, and SteamOS).
-- **Plain-English Settings Editor:** browse and edit `run.conf` with clear explanations and tradeoffs, preserving all comments, ordering, and custom lines verbatim and writing only when you click **Save to run.conf**.
-- **Shader & Pipeline Cache Manager:** inspect translated shaders and `native-*` pipeline cache folders, and safely prune older unused caches (always protecting the active cache and refusing deletion while the game or warming is running).
-- **Opt-In Hardware Recommendations:** detects your GPU, VRAM, Resizable BAR, CPU (including X3D / 5800X3D), RAM, and display resolution and suggests tailored settings with explicit **Apply Selected** or **Decline & Keep Current** choices (declining is remembered so it never forces changes).
-- **Update Checker:** checks at startup and once every hour (`git ls-remote`, read-only) whether newer commits exist on your tracked branch, with an optional clean fast-forward pull (`git pull --ff-only`).
-
-See [launcher/README.md](launcher/README.md) for full details and Flatpak permissions.
+The Flatpak asks for two permissions that a plain desktop app does not need.
+`--talk-name=org.freedesktop.Flatpak` lets it run the scripts and `git` on the host through `flatpak-spawn --host`.
+`--filesystem=host` lets it read and write your checkout and `run.conf`, read the hardware under `/sys/class/drm` and
+`/proc`, and keep its own settings in `~/.config/xmemlauncher/`. The rest (network for the update check, Wayland with
+an X11 fallback, IPC and the GPU) is the usual set. [launcher/README.md](launcher/README.md) has more on the launcher
+and how to run its tests.
 
 ## Updating
+
+With the launcher, let it pull when it reports new commits, then run what Prepare & Build marks as missing. After most
+updates that is only the VIctory build (Rebuild VIctory on the checklist).
+
+In a terminal:
 
 ```sh
 git pull
 ./setup.sh victory
 ```
 
-If you use FSR, also run `./setup.sh fsr4` once: frame generation needs a
-file it fetches. Your `run.conf`, saves and caches stay as they are. When an
-update changes shader translation or the pipeline cache key (including the
-2026-12-06 update), re-run `./run.sh shaders` and `./run.sh warm` once (or run
-them from Xmemlauncher's **Prepare & Build** page) and optionally prune older
-pipeline cache folders on Xmemlauncher's **Shader & Pipeline Cache** page.
+If you use FSR, also run `./setup.sh fsr4` once: frame generation needs a file it fetches. Your `run.conf`, saves and
+caches stay as they are.
 
-Existing users who want the desktop launcher after `git pull` can run
-`./install-launcher.sh` right from the repository root — it reads your existing
-`run.conf` as-is and sets up **Xmemlauncher** in your app menu.
+This project marks a commit that changes shader translation or the pipeline cache key with a `!` in its subject and a
+`BREAKING CHANGE:` note that says what to run. After one, translate the shaders and warm the pipelines again
+(`./run.sh shaders` and `./run.sh warm`, or Translate Shaders and Warm Pipelines in the launcher), then prune the old
+cache folder on the Shader & Pipeline Cache page. The update of 2026-12-06 is one of them.
 
-If you forget the build, `./run.sh` does not start the old game: it stops with
-`the game is built from an older version` and what to run, in the terminal
-and as a desktop notification (KDE, GNOME, Hyprland), so that you also see it
-when you start the game from Steam or a launcher.
+To update Xmemlauncher itself, run `./install-launcher.sh` again. The release bundle is rebuilt whenever the launcher
+changes on `main`.
 
-What changes with the update of 2026-12-06 without you changing a setting:
+If you forget the build, `./run.sh` does not start the old game. It stops with
+`the game is built from an older version` and what to run, in the terminal and as a desktop notification (KDE, GNOME,
+Hyprland), so you also see it when you start the game from Steam or another launcher.
 
-- **Xmemlauncher** desktop Flatpak launcher (`./install-launcher.sh`), with
-  plain-English `run.conf` editing, build/warm status, safe pipeline cache
-  pruning, opt-in hardware recommendations, and hourly update checks.
-- **Anti-flicker & visual stability:** quad-masked pixel shaders
-  (`VICTORY_QUAD_MASK`), shader LDS bounds (`VICTORY_LDS_BOUNDS`), HDR export
-  clamping (`VICTORY_HDR_CLAMP`), far-depth occlusion stand-ins
-  (`VICTORY_OCCLUSION_FAR`), ReBAR UAV table snapshots
-  (`VICTORY_SNAPSHOT_UAV_TABLES`), and colour-only neutral texture stand-ins.
-- **Ray tracing improvements:** decoupled Pool 15 BVH writes from texture
-  stalls and universal hardware BVH64 traversal fixes across RDNA 2/3/4
-  (re-run `./run.sh shaders` and `./run.sh warm` once).
-- **Lower VRAM use & smoother streaming:** demand-promoted VRAM pools
-  (`VICTORY_DEMAND_VRAM`), sparse texture-pool compaction
-  (`VICTORY_POOL_MOVE`), zero-copy alias casting (`VICTORY_DIRECT_ALIAS`), and
-  automatic low-RAM staging reclaim (`VICTORY_STAGING_LINGER_MB`).
-- **Audio stutter fix:** off-thread Opus decoding (`VICTORY_APU_THREADS`) and
-  async DSP convolutions (`VICTORY_DSP_ASYNC`).
+### Defaults that changed
 
-What changes with the update of 2026-12-03 without you changing a setting:
+These came with recent updates and apply without a setting. Each switch named here has a row in
+[All settings](#all-settings) that says how to turn it off.
 
-- `F1` opens a settings menu. Saving in it writes to `run.conf`
-  (`VICTORY_MENU=0` turns the menu off).
-- Without a `VICTORY_FRAME_INTERVAL_MS` line the game now runs at its own
-  pace, about 30 fps in the world, where it ran uncapped. `run.conf.example`
-  has the line; `VICTORY_FRAME_INTERVAL_MS=10` is the old behaviour.
-- On the keyboard the arrow keys are the d-pad (`VICTORY_ARROWS_DPAD=0` for
-  before).
-- At `VICTORY_OUTPUT=1920x1080` without FSR the interface is drawn on a 4K
-  plane of its own (`VICTORY_UI_PLANE=0` for before).
-- Wine and vkd3d-proton no longer write to the log (`VERBOSE=1` for before).
+With the update of 2026-12-06:
+
+- Fewer flickering surfaces, from quad-masked pixel shaders (`VICTORY_QUAD_MASK`), bounded shader LDS access
+  (`VICTORY_LDS_BOUNDS`), clamped HDR exports (`VICTORY_HDR_CLAMP`), far-depth occlusion stand-ins
+  (`VICTORY_OCCLUSION_FAR`), snapshots of UAV tables in ReBAR memory (`VICTORY_SNAPSHOT_UAV_TABLES`) and colour-only
+  neutral stand-ins for textures.
+- Ray tracing writes its BVH data without waiting on texture stalls, and the hardware BVH64 traversal fixes now cover
+  RDNA 2, 3 and 4.
+- Less VRAM and smoother streaming, from demand-promoted VRAM pools (`VICTORY_DEMAND_VRAM`), compaction of sparse
+  texture blocks (`VICTORY_POOL_MOVE`), zero-copy alias casts (`VICTORY_DIRECT_ALIAS`) and staging memory that goes
+  back to the system sooner on PCs with little RAM (`VICTORY_STAGING_LINGER_MB`).
+- Less audio stutter: Opus is decoded off the game's thread (`VICTORY_APU_THREADS`) and DSP convolutions run on a
+  thread of their own (`VICTORY_DSP_ASYNC`).
+
+With the update of 2026-12-03:
+
+- `F1` opens a settings menu, and saving in it writes to `run.conf` (`VICTORY_MENU=0` turns the menu off).
+- Without a `VICTORY_FRAME_INTERVAL_MS` line the game runs at its own pace, about 30 fps in the world. It used to run
+  uncapped; `VICTORY_FRAME_INTERVAL_MS=10` brings that back, and `run.conf.example` has the line.
+- On the keyboard the arrow keys are the d-pad (`VICTORY_ARROWS_DPAD=0` for the old keys).
+- At `VICTORY_OUTPUT=1920x1080` without FSR the interface is drawn on a 4K plane of its own (`VICTORY_UI_PLANE=0` for
+  none).
+- Wine and vkd3d-proton no longer write to the log (`VERBOSE=1` brings them back).
 
 ## Saves
 
-The game saves by itself as you play. You do not have to set anything up. Its
-saves land in this folder:
+The game saves by itself as you play, and you do not have to set anything up. Its saves land in this folder, which
+Open Folder on the launcher's Play & Status page opens:
 
 ```
 local/data/7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/
 ```
 
-Only `local/data` comes with the repository, empty. The game makes the
-folders under it the first time it opens its saves, so after your first
-`./run.sh play` the whole path is there.
+Only `local/data` comes with the repository, empty. The game makes the folders under it the first time it opens its
+saves, so after your first start the whole path is there.
 
-To use a save you already have, copy it into that folder while the game is
-closed. After a first start the folder exists. Before a first start, make it
-yourself:
+To use a save you already have, copy it into that folder while the game is closed. Before a first start the folder
+does not exist yet, so make it yourself:
 
 ```sh
 mkdir -p local/data/7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a
 ```
 
-A save is several folders, each with a `~` in its name (`Player~...`,
-`SARC0000~...` and so on), and inside each a folder per version. Copy all of
-them, as they are, from the same place in the other installation. Folders
-from an older VIctory, without the `~`, are converted the next time the game
-starts.
+A save is several folders, each with a `~` in its name (`Player~...`, `SARC0000~...` and so on), and inside each a
+folder per version. Copy all of them, as they are, from the same place in the other installation. Folders from an
+older VIctory, without the `~`, are converted the next time the game starts.
 
-To back up your saves, run `./tools/backup-saves.sh`: it writes the saves and
-the game's settings to `saves-backup/` in this checkout and keeps the newest
-10 (`--help` for more). Or copy that folder somewhere else. `git pull` and
-`./setup.sh` never touch it: git ignores everything under `local/` except the
-empty `local/data` itself.
+To back up your saves, run `./tools/backup-saves.sh`: it writes the saves and the game's settings to `saves-backup/`
+in this checkout and keeps the newest 10 (`--help` for more). Or copy that folder somewhere else. `git pull` and
+`./setup.sh` never touch it, because git ignores everything under `local/` except the empty `local/data` itself.
 
 ## Settings you will probably want
 
-A setting goes in `run.conf`, one per line, or after the command for a single
-start:
+A setting goes in `run.conf`, one per line, or after the command for a single start. Game Settings in the launcher
+lists the same settings with an explanation of each.
 
 ```sh
 ./run.sh play VICTORY_FSR=balanced VICTORY_FRAME_INTERVAL_MS=33
@@ -255,11 +313,9 @@ start:
 
 Every other setting is listed under [All settings](#all-settings).
 
-`F1` in the game opens a menu with these settings: it shows what is in
-`run.conf`, writes a change there and leaves your other lines alone; most
-changes apply at the next start, which the menu offers. `F3` hides the
-performance panel. Keyboard, mouse and Sony controllers:
-[docs/CONTROLS.md](docs/CONTROLS.md).
+`F1` in the game opens a menu with these settings: it shows what is in `run.conf`, writes a change there and leaves
+your other lines alone. Most changes apply at the next start, which the menu offers. `F3` hides the performance panel.
+Keyboard, mouse and Sony controllers are covered in [docs/CONTROLS.md](docs/CONTROLS.md).
 
 ### Frame generation
 
@@ -272,48 +328,52 @@ performance panel. Keyboard, mouse and Sony controllers:
 > VICTORY_UI_PLANE=3840x2160
 > ```
 >
-> Without `VICTORY_UI_PLANE` the interface is generated along with the
-> picture and glitches badly. Without `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT`
-> the game renders about a quarter fewer frames (22 fps where 29 were, on the
-> test machine). It also needs `VICTORY_FSR` and `./setup.sh fsr4`.
+> Without `VICTORY_UI_PLANE` the interface is generated along with the picture and glitches badly. Without
+> `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT` the game renders about a quarter fewer frames (22 fps where 29 were, on the
+> test machine). It also needs `VICTORY_FSR` and `./setup.sh fsr4`. On the launcher's Game Settings page, Enable
+> Companion Settings sets the other two.
 >
 > Fast moving objects ghost even with all three. It is off by default.
 
-With direct generation the test machine showed about 58 frames a second from
-29 rendered (measured without the interface plane).
+With direct generation the test machine showed about 58 frames a second from 29 rendered (measured without the
+interface plane).
 
 ## When something goes wrong
 
 | What you see | What to do |
 |---|---|
+| `Missing dependency: flatpak` from `install-launcher.sh` | Install Flatpak with your package manager. The script prints the command for Fedora, Ubuntu and Arch |
+| `Could not download prebuilt release bundle` | Check the connection. Or download the bundle yourself and run `./install-launcher.sh --bundle <file>`, or install `flatpak-builder` and run `./install-launcher.sh --from-source` |
+| The launcher says host command access is unavailable | It lost `--talk-name=org.freedesktop.Flatpak`, usually through a permission override. `flatpak override --user --reset io.github.tim_van_oudheusden.Xmemlauncher` gives it back |
+| The launcher asks for your VIctory-xmem repository | It has no checkout recorded. Pick it with Change… on Play & Status, or run `./install-launcher.sh` from the checkout |
 | `install first: ...` | Install the listed programs or libraries, then run `./setup.sh` again |
 | `not built yet: run .../setup.sh` | The build did not finish. Run `./setup.sh` and read its last lines |
 | `no game: write GAME=...` | `run.conf` is missing or its `GAME=` line does not point at a folder |
-| `the game is built from an older version: ...` | The code is newer than the build, as after `git pull`. Run `./setup.sh victory`. `RUN_STALE=1` starts the old build anyway |
+| `the game is built from an older version: ...` | The code is newer than the build, as after `git pull`. Run `./setup.sh victory`, or Rebuild VIctory in the launcher. `RUN_STALE=1` starts the old build anyway |
 | `frame generation is not installed: ...` | `VICTORY_FIDELITYFX_FRAMEGEN=1` is set and its file is not there. Run `./setup.sh fsr4` |
 | The game does not start from Steam or a launcher and nothing shows | These messages also come as a desktop notification. Run `./run.sh play` in a terminal to read them |
 | A build step fails | The last 30 lines of that step's log are printed. The full log is `deps/<name>.log` |
 | The log says the CPU reaches too little of the card's memory | Resizable BAR is off. Turn it on in the firmware settings |
 | The game is very slow or closes | Look at the newest file in `local/run/`. `local/run/last.log` always points at it |
-| Poor frame rate on a Ryzen 5800X3D or an RDNA 4 (RX 9000) card | Set `VICTORY_CROSS_QUEUE_JOIN=0` in `run.conf` — cross-queue submission joining is on by default (`1`) and can hurt frame rate badly on those setups |
+| Poor frame rate on a Ryzen 5800X3D or an RDNA 4 (RX 9000) card | Set `VICTORY_CROSS_QUEUE_JOIN=0` in `run.conf`. Cross-queue submission joining is on by default (`1`) and can cost a lot of frame rate on those setups |
 
-If you are stuck, open an issue and attach that log file. See below for what
-else to include.
+If you are stuck, open an [issue](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/issues) and attach that log
+file. The next section says what else to include.
 
 ## Helping out
 
 ### Testing
 
-The most useful thing you can do is run it on your machine and say what
-happened. Open an
+The most useful thing you can do is run it on your machine and say what happened. Open an
 [issue](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/issues) with:
 
 - your graphics card, CPU and amount of RAM,
 - your distribution, kernel version (`uname -r`) and Proton version,
 - your `run.conf` without the `GAME=` line,
 - what you did and what you saw,
-- the log of that session from `local/run/`. It is large, so compress it
-  first.
+- the log of that session from `local/run/`. It is large, so compress it first.
+
+The launcher's Hardware & Tuning page shows your card, CPU and RAM in one place.
 
 To get frame rates out of a log without sending all of it:
 
@@ -321,33 +381,27 @@ To get frame rates out of a log without sending all of it:
 grep 'stats: frame' local/run/last.log | tail -20
 ```
 
-Each line is an average over five seconds. `fps` and `frame_ms` are what you
-would expect, and `draws` tells how busy the scene was. Frame time follows the
-scene: about 1.2 ms more for every 1,000 draws on the test machine. Two
-numbers from different places in the game therefore say little, so name the
-place.
+Each line is an average over five seconds. `fps` and `frame_ms` are what you would expect, and `draws` tells how busy
+the scene was. Frame time follows the scene: about 1.2 ms more for every 1,000 draws on the test machine. Two numbers
+from different places in the game therefore say little, so name the place.
 
-For a proper measurement there are two scripts. Start the sampler in a second
-terminal before the game; it waits for the game and records the card's load,
-power and clocks twice a second until the game closes:
+For a proper measurement there are two scripts. Start the sampler in a second terminal before the game; it waits for
+the game and records the card's load, power and clocks twice a second until the game closes:
 
 ```sh
 ./tools/sample.sh
 ```
 
-Play, and note the time when you reach the place you want to measure
-(`date -u +%Y-%m-%dT%H:%M:%S`). After you close the game, the sampler prints
-the name of its file. Give that, the log and your noted time to the second
-script:
+Play, and note the time when you reach the place you want to measure (`date -u +%Y-%m-%dT%H:%M:%S`). After you close
+the game, the sampler prints the name of its file. Give that, the log and your noted time to the second script:
 
 ```sh
 python3 tools/analyze.py local/run/last.log local/perf/samples-<time>.csv <your noted time>
 ```
 
-It prints the average frame rate and frame time from that moment on, how busy
-the card was, and one line for every five seconds. That output is short
-enough to paste into an issue. The runs in this project's record are a minute
-on foot and a minute driving, measured this way.
+It prints the average frame rate and frame time from that moment on, how busy the card was, and one line for every
+five seconds. That output is short enough to paste into an issue. The runs in this project's record are a minute on
+foot and a minute driving, measured this way.
 
 ### Benchmark routes
 
@@ -357,51 +411,49 @@ on foot and a minute driving, measured this way.
 ./run.sh play VICTORY_BENCH_ROUTE=downtown   # watch the route without benchmark timing
 ```
 
-`VICTORY_BENCH_ROUTE` moves the player along a fixed route built into VIctory
-(no mods needed, game build 1.0.2.1; credit in [THIRD-PARTY.md](THIRD-PARTY.md)).
-After a 15 s settle and streaming in the ground/car, it pauses the clock at
-12:00, holds clear sunny weather, disables wanted level, and makes the player
-invincible:
+`VICTORY_BENCH_ROUTE` moves the player along a fixed route built into VIctory (no mods needed, game build 1.0.2.1;
+credit in [THIRD-PARTY.md](THIRD-PARTY.md)). After a 15 s settle, once the ground and the car have streamed in, it
+stops the clock at 12:00, holds clear, sunny weather, turns off the wanted level and makes the player invincible:
 
-- `downtown`: a noclip flight around a 2400 m square over the city (`-2600, -1000`),
-  at 30 m/s, 40 m above smoothed ground in a Dinka Blista with camera sweep.
-  One lap is about 5 min 20 s; the first 30 s are skipped from benchmark
-  figures, so use `VICTORY_BENCH_MINUTES=6` for a full lap.
-- `drive`: **experimental, not comparable across runs.** The game's AI drives a
-  Blista with traffic between fixed road points and may pick different routes.
+- `downtown` is a noclip flight around a 2400 m square over the city (`-2600, -1000`) in a Dinka Blista with a
+  sweeping camera, at 30 m/s and 40 m above the smoothed ground. One lap takes about 5 min 20 s. The first 30 s are
+  left out of the benchmark figures, so use `VICTORY_BENCH_MINUTES=6` for a full lap.
+- `drive` is experimental and not comparable between runs. The game's AI drives a Blista through traffic between fixed
+  road points and may pick different roads each time.
 
-With `VICTORY_BENCH=nort|rt`, benchmark runs force `VICTORY_FRAME_INTERVAL_MS=0`
-(uncapped), press Enter automatically from 5 to 65 s, save `screenshot.png`,
-`bench_stats.txt` and `bench_results.txt` under `local/benchmark/`, and close
-the game after `VICTORY_BENCH_MINUTES`. Add `BENCH_NO_RESTART=1` for unattended
-runs so `run.sh` exits immediately instead of restarting the game with your
-normal settings. Add `BENCH_USE_CONF=1` to benchmark using your `run.conf`
-resolution, FSR preset, and console settings instead of the standardized 4K FSR
-Quality PortWatch settings (results go to `local/benchmark/<ts>-<mode>-conf/`
-and are clearly labeled as custom settings, not for PortWatch 4K submission).
-Standalone `VICTORY_BENCH_ROUTE=...` runs (without `VICTORY_BENCH`) do not
-close automatically.
+With `VICTORY_BENCH=nort|rt`, a benchmark run forces `VICTORY_FRAME_INTERVAL_MS=0` (uncapped), presses Enter by itself
+from 5 to 65 s, saves `screenshot.png`, `bench_stats.txt` and `bench_results.txt` under `local/benchmark/`, and closes
+the game after `VICTORY_BENCH_MINUTES`. `run.sh` then starts the game again with your normal settings, unless you add
+`BENCH_NO_RESTART=1`, which makes it exit instead; use that for unattended runs. By default a benchmark uses fixed
+settings (4K, FSR quality, the PortWatch standard). `BENCH_USE_CONF=1` keeps the resolution, FSR preset and console of
+your `run.conf` instead; those results go to `local/benchmark/<ts>-<mode>-conf/` and are marked as custom settings,
+not for a PortWatch 4K submission. A `VICTORY_BENCH_ROUTE=...` run without `VICTORY_BENCH` does not close by itself.
 
 ### Working on the code
 
 Open questions that someone could pick up are filed as
 [issues with the label `investigate`](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/issues?q=is%3Aissue+is%3Aopen+label%3Ainvestigate).
-Each starts with a short explanation in plain words and continues with what is
-known, which files to read and what result would settle it.
+Each starts with a short explanation in plain words and continues with what is known, which files to read and what
+result would settle it.
 
 Three files describe how the work is done here:
 
-- `AGENTS.md`: how a change is built, tested and measured, and how commits are
-  written. It is written for coding agents and is just as valid for people.
-- `docs/PLAN.md`: one screen of what is done, what was tried and dropped, and
-  what might be worth a look.
-- `docs/ARCHITECTURE-PERF.md`: the full record. Every change made for frame
-  rate and every measured run has a section, including the ones that failed.
+- `AGENTS.md`: how a change is built, tested and measured, and how commits are written. It is written for coding
+  agents and is just as valid for people.
+- `docs/PLAN.md`: one screen of what is done, what was tried and dropped, and what might be worth a look.
+- `docs/ARCHITECTURE-PERF.md`: the full record. Every change made for frame rate and every measured run has a
+  section, including the ones that failed.
 
-The habit this project keeps: before a run, write down what it should show.
-After it, report what it did show, also where the guess was wrong. A change
-that does not improve anything is taken out and kept as a patch in
-`docs/tried/`, so nobody builds it twice.
+The habit this project keeps: before a run, write down what it should show. After it, report what it did show, also
+where the guess was wrong. A change that does not improve anything is taken out and kept as a patch in `docs/tried/`,
+so nobody builds it twice.
+
+The launcher lives in `launcher/`. Its logic has no GTK dependency, and its tests run with the Python standard
+library:
+
+```sh
+PYTHONPATH=launcher python3 -m unittest discover -s launcher/tests -v
+```
 
 ## How it runs here (2026-12-02)
 
@@ -412,9 +464,8 @@ that does not improve anything is taken out and kept as a patch in
 | Runtime | GE-Proton11-16, Mesa 26.3.1 with the RADV patch of this repository |
 | Settings | Series X profile, 2560x1440 full screen, FSR 4 `quality`, ray tracing off, no frame cap |
 
-The figure comes from one run of two minutes in the open world, a minute on
-foot and a minute driving: 29.3 fps on average, 34.5 ms a frame at about 9,840
-draws a frame. Averages over five seconds ranged from 22.5 to 34.9 fps. The
+The figure comes from one run of two minutes in the open world, a minute on foot and a minute driving: 29.3 fps on
+average, 34.5 ms a frame at about 9,840 draws a frame. Averages over five seconds ranged from 22.5 to 34.9 fps. The
 card was busy 98.6 % of the time, and about 2.2 GB of its 20 GB stayed free.
 
 The `run.conf` behind that figure, besides `GAME`:
@@ -431,24 +482,18 @@ VICTORY_FRAME_INTERVAL_MS=10
 
 ## What has been measured on this card
 
-- A page of game memory that the card reads gets a copy on the card and keeps
-  its place in RAM (`docs/DESIGN-UM-COPIES.md`). A thread that touched such a
-  page used to wait 20 to 42 ms for it to move back. Now the longest such wait
-  in five seconds is 3 to 14 ms on average, and in many stretches there is
-  none.
-- Textures are brought up to date on a thread of their own
-  (`docs/DESIGN-TEXTURE-PASS.md`). Averaged over a session they used to appear
-  1.6 s after the game wrote them. In the measured two minutes it is now 25 to
-  45 ms. Driving costs about 1.3 ms a frame more for it.
-- Game memory that the card reads has to be on the card. With one large pool
-  kept in RAM as a trial, every frame took 6 to 7 ms longer.
-- Twelve commits from
-  [RDNA-proton-line](https://github.com/kroeeee-eeee/RDNA-proton-line), aimed at
-  the threads that record and submit a frame, took about 1 ms off a frame in
-  the one run that compared them.
-- Still open: textures arrive 60 to 300 ms late for a few seconds at a time
-  while driving, when the card fills up and copies are thrown away to make
-  room.
+- A page of game memory that the card reads gets a copy on the card and keeps its place in RAM
+  (`docs/DESIGN-UM-COPIES.md`). A thread that touched such a page used to wait 20 to 42 ms for it to move back. Now
+  the longest such wait in five seconds is 3 to 14 ms on average, and in many stretches there is none.
+- Textures are brought up to date on a thread of their own (`docs/DESIGN-TEXTURE-PASS.md`). Averaged over a session
+  they used to appear 1.6 s after the game wrote them. In the measured two minutes it is now 25 to 45 ms. Driving
+  costs about 1.3 ms a frame more for it.
+- Game memory that the card reads has to be on the card. With one large pool kept in RAM as a trial, every frame
+  took 6 to 7 ms longer.
+- Twelve commits from [RDNA-proton-line](https://github.com/kroeeee-eeee/RDNA-proton-line), aimed at the threads
+  that record and submit a frame, took about 1 ms off a frame in the one run that compared them.
+- Still open: textures arrive 60 to 300 ms late for a few seconds at a time while driving, when the card fills up and
+  copies are thrown away to make room.
 
 ## All settings
 
@@ -470,8 +515,8 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_AMBIENT_ALPHA=1` | Dust and particles indoors: their light volume is held to this multiple of the light around, so the walls' sky light does not turn them into white specks and haze (0: the title's own) |
 | `VICTORY_PAGES=1` | Enable dynamic 64 KiB page residency migration between RAM and VRAM (off by default: static 2 MiB VRAM pools `1w`/`5w` stay on VRAM via `VICTORY_STATIC_VRAM`, while disabling dynamic 64 KiB moves removes `anchor_va` GPU stalls and CPU touch waits) |
 | `VICTORY_STATIC_VRAM=0` | Keep static write-combined pools (`1w`/`5w`) as 64 KiB paged pools instead of contiguous 2 MiB-aligned VRAM allocations when card room has at least 2 GiB headroom |
-| `VICTORY_CROSS_QUEUE_JOIN=0` | On by default (`1`): joins ready submissions across console queues (Direct and Compute) into one `ExecuteCommandLists` batch. Can hurt frame rate badly on Ryzen 5800X3D and RDNA 4 (RX 9000) setups — set to `0` there to restrict joining to one queue at a time |
-| `VICTORY_CORES=fast` | CPU thread placement (`fast`, `title`, `free`). Default `fast` binds title threads to the highest-L3 / fastest core class on hybrid or dual-CCD CPUs (leaving background workers free) and passes title affinity through untouched on uniform single-CCD CPUs; `free` drops all title affinity masks; `title` maps Xbox cores 0–13 onto distinct physical cores on ≥14-core CPUs |
+| `VICTORY_CROSS_QUEUE_JOIN=0` | On by default (`1`): joins ready submissions across console queues (Direct and Compute) into one `ExecuteCommandLists` batch. Can hurt frame rate badly on Ryzen 5800X3D and RDNA 4 (RX 9000) setups; set it to `0` there to restrict joining to one queue at a time |
+| `VICTORY_CORES=fast` | CPU thread placement (`fast`, `title`, `free`). Default `fast` binds title threads to the highest-L3 / fastest core class on hybrid or dual-CCD CPUs (leaving background workers free) and passes title affinity through untouched on uniform single-CCD CPUs; `free` drops all title affinity masks; `title` maps Xbox cores 0 to 13 onto distinct physical cores on CPUs with 14 cores or more |
 | `VICTORY_SSBO_VECTORIZE=0` | Keep `robustBufferAccess2` on SSBOs/UBOs instead of relaxing them to `VK_EXT_pipeline_robustness` `ROBUST_BUFFER_ACCESS_EXT` in `vkd3d-proton` (changes the pipeline cache key; off reuses the unvectorized cache) |
 | `VICTORY_PAGES_SEEN=1` | Title memory the card was shown and the processor never touched moves to the card too. Off by default |
 | `VICTORY_PAGE_AUDIT=1` | Measurement: a page that goes to the card is summed, and summed again from the card when the processor first reaches it or it comes down; the `page touches:` line counts the pages the card changed. Touch waits are longer with it, and pages move whole (as with `VICTORY_PAGE_COPIES=0`). Off by default |
@@ -494,8 +539,8 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_QUAD_GUARD=1` | Pixel quad reads give 0 from lanes that did not run the block, for glass that flashes colored blocks. Changes the shader cache key. Off by default |
 | `VICTORY_POOL_MOVE=0` | On by default (`1`): relocate live textures out of sparse/draining 64 MiB texture blocks so fragmented heaps empty and return to the driver (`VICTORY_POOL_MOVE_MB`, default `128`, sets the pressure budget). Set to `0` to disable |
 | `VICTORY_PLACED_COPIED=1` | A GPU copy into a texture also goes into the views the title placed over it before (baked prints, tattoos, make-up). Off by default |
-| `VICTORY_DIRECT_ALIAS=0` | Disable zero-copy `R32_UINT` / `R32_TYPELESS` → `R9G9B9E5_SHAREDEXP` relaxed format casting (`CreateCommittedResource3`) and fall back to duplicate host alias textures + copies. On by default when the driver supports it |
-| `VICTORY_DEMAND_VRAM=0` | Disable demand-promoted VRAM for large write-combined unified-memory pools (`1w` at 2 MiB huge-page chunks, `5w` at 64 KiB physical pages — starting in system RAM and promoting only GPU-read pages to VRAM) and fall back to monolithic static VRAM (`VICTORY_STATIC_VRAM`). On by default |
+| `VICTORY_DIRECT_ALIAS=0` | Disable zero-copy `R32_UINT` / `R32_TYPELESS` to `R9G9B9E5_SHAREDEXP` relaxed format casting (`CreateCommittedResource3`) and fall back to duplicate host alias textures + copies. On by default when the driver supports it |
+| `VICTORY_DEMAND_VRAM=0` | Disable demand-promoted VRAM for large write-combined unified-memory pools (`1w` at 2 MiB huge-page chunks, `5w` at 64 KiB physical pages, starting in system RAM and promoting only GPU-read pages to VRAM) and fall back to monolithic static VRAM (`VICTORY_STATIC_VRAM`). On by default |
 | `NOSAM=1` | RADV keeps its command buffers and uploads in system memory (`RADV_PERFTEST=nosam`). Off by default: the picture flickers less without it |
 | `KEEP_FREE=<MiB>` | RAM left to the system when the game's memory cap is set (8192) |
 | `MUTE=1` | No sound |
@@ -558,21 +603,18 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_IMAGE_FENCE=1` | Off by default under unified memory (where RADV waits on immediate VM PTE maps at allocation time); set `=1` to wait on the full graphics fence before publishing newly allocated textures to shared descriptor heaps |
 | `VICTORY_PLACE_COMPUTE_COPY=0` | On by default: run aligned non-overlapping placed buffer copies (up to 4 MiB) on a compute copy shader instead of `CopyBufferRegion` to avoid `TRANSFER_WRITE` CB/DB EOP flushes and intermediate copy buffers (`=0` uses `CopyBufferRegion`) |
 
-To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=319`
-for the default passes (which include write-free buffer / host-table `FIXED`
-reuse) and `VICTORY_SHADER_OPT=447` to add the experimental `DOM_LOADS`
-pass. The shader cache keys include this setting. Compare the same capture
-with warm pipelines and check both the resulting image and GPU frame time.
+To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=319` for the default passes (which include
+write-free buffer / host-table `FIXED` reuse) and `VICTORY_SHADER_OPT=447` to add the experimental `DOM_LOADS` pass.
+The shader cache keys include this setting. Compare the same capture with warm pipelines and check both the resulting
+image and GPU frame time.
 
 ## Patches
 
-`patches/` holds what changes in Mesa, vkd3d-proton and Wine
-(`<name>.<submodule>.patch`: in a submodule of it). Edit under
-`deps/<name>`, rebuild with `./setup.sh <name>`, save with
-`tools/patch.sh <name>`. RADV's pipeline cache key is pinned (`RADV_BUILD_ID`
-in `setup.sh`), so a Mesa rebuild keeps the pipelines unless the Mesa version
-or the patch's compiler part changed: `./setup.sh mesa` then stops and asks
-for a new id, and the pipelines are prepared again at the next `play`.
+`patches/` holds what changes in Mesa, vkd3d-proton and Wine (`<name>.<submodule>.patch`: in a submodule of it).
+Edit under `deps/<name>`, rebuild with `./setup.sh <name>`, save with `tools/patch.sh <name>`. RADV's pipeline cache
+key is pinned (`RADV_BUILD_ID` in `setup.sh`), so a Mesa rebuild keeps the pipelines unless the Mesa version or the
+patch's compiler part changed: `./setup.sh mesa` then stops and asks for a new id, and the pipelines are prepared
+again at the next `play`.
 
 ## Credits
 
@@ -588,28 +630,26 @@ through [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX),
 [PastiiJay](https://github.com/PastiiJay/klbf-lab), Geckomacabre,
 cxy0072019-sketch and [gassy](https://codeberg.org/erry/coasting/src/branch/sex) for being a larper
 
-[VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) by lobomfz and its
-contributors, which this fork is built on. Changes cherry-picked from its pull
-requests keep their authors in the commit log.
+[VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) by lobomfz and its contributors, which this line is built on.
+Changes cherry-picked from its pull requests keep their authors in the commit log.
 
-[RDNA-proton-line](https://github.com/kroeeee-eeee/RDNA-proton-line) by
-kroeeee-eeee and
-[RDNA2-proton-cherrypick](https://codeberg.org/PRBC/RDNA2-proton-cherrypick)
-by PedroRBC, for the twelve commits taken from there. Those carry work from
-[Vertex](https://github.com/proneonn/Vertex) by proneonn,
+[RDNA-proton-line](https://github.com/kroeeee-eeee/RDNA-proton-line) by kroeeee-eeee and
+[RDNA2-proton-cherrypick](https://codeberg.org/PRBC/RDNA2-proton-cherrypick) by PedroRBC, for the twelve commits
+taken from there. Those carry work from [Vertex](https://github.com/proneonn/Vertex) by proneonn,
 [legendary](https://github.com/maakiopus/Legendary) by maakiopus,
 [dfm](https://github.com/dfmbrollins/victory-linux-nvidia),
 [VIctory-NVIDIA](https://github.com/asdaasdsaddf/VIctory-NVIDIA),
 [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) by zeex64 and
-[victory-linux-perf](https://github.com/zocram4cc/victory-linux-perf) by
-zocram4cc and AscilCH.
+[victory-linux-perf](https://github.com/zocram4cc/victory-linux-perf) by zocram4cc and AscilCH.
 
-## License
+Parts of the benchmark route follow [ViceHook](https://github.com/0x000NULL/vicehook) (MIT).
+[THIRD-PARTY.md](THIRD-PARTY.md) has its notice and the other attributions.
+
+## Licence
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
 
-Third-party code built in from source: [libdeflate](https://github.com/ebiggers/libdeflate)
-(MIT, Copyright 2016 Eric Biggers, 2024 Google LLC) through the crates `libdeflate-sys` and
-`libdeflater` (Apache-2.0), pinned to 1.26.1 in `Cargo.lock`, used by `VICTORY_DSTORAGE_LIBDEFLATE`.
-Cargo compiles its C files with `clang-cl` against the Windows SDK of `setup.sh sdk`, which the build
-uses already: no extra step.
+Third-party code built in from source: [libdeflate](https://github.com/ebiggers/libdeflate) (MIT, Copyright 2016 Eric
+Biggers, 2024 Google LLC) through the crates `libdeflate-sys` and `libdeflater` (Apache-2.0), pinned to 1.26.1 in
+`Cargo.lock`, used by `VICTORY_DSTORAGE_LIBDEFLATE`. Cargo compiles its C files with `clang-cl` against the Windows
+SDK of `setup.sh sdk`, which the build uses already, so there is no extra step.
