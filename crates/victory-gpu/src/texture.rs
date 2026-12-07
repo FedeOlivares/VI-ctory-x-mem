@@ -56,10 +56,12 @@ pub(crate) struct Staging {
     /// Mips per array slice, of the title's texture.
     mips: u32,
     /// The first of them that is read and uploaded
-    /// (`crate::resource::held_only`), the one the host copy begins at, and
-    /// the bytes of title memory read.
+    /// (`crate::resource::held_only`), the one the host copy begins at, the
+    /// sharpest title mip whose bytes are fully mapped (for `partly` uploads),
+    /// and the bytes of title memory read.
     first: u32,
     level0: u32,
+    pub(crate) valid_first: std::sync::atomic::AtomicU32,
     read: usize,
     /// Which host copy it uploads into, and what that is told to hold.
     serial: u64,
@@ -1068,6 +1070,9 @@ thread_local! {
     /// The thread records the upload of a texture picked by index, of which
     /// that many bytes were found mapped just now (`u64::MAX`: not asked).
     pub(crate) static PICKING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Sharpest fully mapped title mip level for the current `PICKING` upload
+    /// (`0`: all levels from `first` onward are valid).
+    pub(crate) static PICKING_VALID_FIRST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// A 128-bit digest of `bytes`, to tell a texture's memory changed.
@@ -1371,6 +1376,16 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     staging.used.store(crate::host::moment(), Relaxed);
     {
+        let valid = if picking.is_some() {
+            PICKING_VALID_FIRST.get()
+        } else {
+            crate::resource::partly_shown(resource)
+        };
+        staging
+            .valid_first
+            .store(valid.max(staging.first), std::sync::atomic::Ordering::Release);
+    }
+    {
         let there = match picking {
             Some(there) if there != u64::MAX => there,
             _ => mapped_bytes(staging.memory, staging.read),
@@ -1504,11 +1519,30 @@ impl GpuWritten {
         written
     }
 
+    /// Whether any copy or resolve has been recorded into this host copy.
+    pub(crate) fn any_recorded(&self) -> bool {
+        self.recorded.load(std::sync::atomic::Ordering::Acquire) != 0
+    }
+
     /// The list that recorded copies or resolves into `written`
-    /// ([`GpuWritten::record`]) is submitted.
-    pub(crate) fn submit(&self, written: u64) {
-        self.submitted
-            .fetch_or(written, std::sync::atomic::Ordering::Relaxed);
+    /// ([`GpuWritten::record`]) is submitted. Returns the sharpest subresource
+    /// mip whose tail `from..levels` is fully written across all layers on the
+    /// GPU, if any.
+    pub(crate) fn submit(&self, written: u64) -> Option<u32> {
+        let now = self
+            .submitted
+            .fetch_or(written, std::sync::atomic::Ordering::AcqRel)
+            | written;
+        if now == 0 || self.levels == 0 || self.layers == 0 || self.levels * self.layers > 64 {
+            return None;
+        }
+        let mut from = self.levels;
+        while from > 0
+            && (0..self.layers).all(|a| now & (1u64 << (a * self.levels + from - 1)) != 0)
+        {
+            from -= 1;
+        }
+        (from < self.levels).then_some(from)
     }
 
     /// Of the `count` subresources from `first` on, those that copies and
@@ -1645,11 +1679,6 @@ impl PreludeUpload {
         if ledger::on() {
             ledger::filled(&self.staging);
         }
-        // A host copy that took the place of one with fewer levels: the slots
-        // that show that one are made again once this upload has run.
-        if self.staging.first == self.staging.level0 && self.copy.grown.swap(false, Relaxed) {
-            crate::descriptor::host::levels_changed_after(self.staging.memory as u64);
-        }
         self.staging.note_held();
         let levels = self
             .staging
@@ -1671,6 +1700,22 @@ impl PreludeUpload {
             if !(0..parts).any(|i| self.sent(i, levels)) {
                 return None;
             }
+        }
+        let valid = self
+            .staging
+            .valid_first
+            .load(std::sync::atomic::Ordering::Acquire)
+            .max(self.staging.first);
+        let sharpened = self
+            .copy
+            .note_direct_upload(valid, crate::host::submissions().0);
+        // A host copy that took the place of one with fewer levels, or whose
+        // uploaded mip range sharpened (e.g. a partly-mapped texture whose
+        // sharper mips just arrived): remake slots once this submission runs.
+        if sharpened
+            || (self.staging.first == self.staging.level0 && self.copy.grown.swap(false, Relaxed))
+        {
+            crate::descriptor::host::levels_changed_after(self.staging.memory as u64);
         }
         Some((first_upload, levels))
     }
@@ -2770,6 +2815,7 @@ fn staging(
         mips,
         first,
         level0,
+        valid_first: std::sync::atomic::AtomicU32::new(first),
         read,
         serial: copy.serial,
         holds: copy.holds.clone(),
@@ -3051,7 +3097,7 @@ mod gpu_written_tests {
         assert_eq!(written.whole_from.load(Relaxed), 0);
         // Recorded, not submitted: an upload submitted now runs before it.
         assert_eq!(written.submitted_of(0, 9), 0);
-        written.submit(of_the_list);
+        assert_eq!(written.submit(of_the_list), Some(0));
         assert_eq!(written.submitted_of(0, 9), low_bits(9));
         assert!((0..9).all(|i| !part_sent(i, u32::MAX, low_bits(9))));
     }
@@ -3069,7 +3115,7 @@ mod gpu_written_tests {
             of_the_list |= written.record(Some(level));
         }
         assert_eq!(written.whole_from.load(Relaxed), 3);
-        written.submit(of_the_list);
+        assert_eq!(written.submit(of_the_list), Some(3));
         let spared = written.submitted_of(0, 12);
         assert_eq!(spared, 0xff8);
         let sent: Vec<usize> = (0..12)
@@ -3117,6 +3163,25 @@ mod gpu_written_tests {
         assert_eq!(long.recorded.load(Relaxed), 0);
         assert_eq!(long.whole_from.load(Relaxed), 9);
         assert_eq!(long.submitted_of(0, 72), 0);
+    }
+
+    #[test]
+    fn gpu_written_submit_only_reports_complete_mip_tail() {
+        let written = texture(6, 1);
+        assert!(!written.any_recorded());
+        // Copying mip 0 alone does not cover the mip tail 1..6.
+        let mip0 = written.record(Some(0));
+        assert!(written.any_recorded());
+        assert_eq!(written.submit(mip0), None);
+        // Once mips 3..6 are submitted, the sharpest complete tail starts at 3.
+        let mut tail = 0;
+        for level in 3..6 {
+            tail |= written.record(Some(level));
+        }
+        assert_eq!(written.submit(tail), Some(3));
+        // Filling the remaining gap 1..3 makes the whole texture complete from 0.
+        let gap = written.record(Some(1)) | written.record(Some(2));
+        assert_eq!(written.submit(gap), Some(0));
     }
 
     /// Past the 32nd part every part counts as changed, and one a list

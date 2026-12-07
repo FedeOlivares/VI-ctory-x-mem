@@ -7221,8 +7221,11 @@ impl HostList {
         // now: this list's own uploads, decided above, run on its prelude,
         // before its copies. (A list submitted again tells it again, which
         // changes nothing.)
+        let this_submission = submissions().0;
         for (copy, written) in &self.deferred().copied_into {
-            copy.gpu_written.submit(*written);
+            if let Some(first_sub) = copy.gpu_written.submit(*written) {
+                copy.note_direct_upload(copy.base + first_sub, this_submission);
+            }
         }
         uploads
     }

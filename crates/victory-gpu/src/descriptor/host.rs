@@ -3013,7 +3013,7 @@ impl HostHeap {
             if !self.sampler && sampler_in_views(&view, "a slot made again") {
                 continue;
             }
-            if let Some(kept) = make_descriptor(&view, self.at(slot), None, true) {
+            if let Some(kept) = make_descriptor(&view, self.at(slot), None, true, true) {
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -3079,7 +3079,9 @@ impl HostHeap {
             self.unmake(index);
             return;
         };
-        if let Some(kept) = make_descriptor(&view, self.at(index), self.twin(index), true) {
+        if let Some(kept) =
+            make_descriptor(&view, self.at(index), self.twin(index), true, false)
+        {
             self.put(index);
             self.twin_made(index, twinned(&view));
             self.keep(index, kept);
@@ -3111,7 +3113,9 @@ impl HostHeap {
                 self.unmake(slot);
                 continue;
             };
-            if let Some(kept) = make_descriptor(&view, self.at(slot), self.twin(slot), true) {
+            if let Some(kept) =
+                make_descriptor(&view, self.at(slot), self.twin(slot), true, false)
+            {
                 self.put(slot);
                 self.twin_made(slot, twinned(&view));
                 self.keep(slot, kept);
@@ -3295,6 +3299,7 @@ impl HostHeap {
             }
         }
         let mut flipped = 0;
+        let mut requeue = Vec::new();
         for f in ready {
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
@@ -3328,7 +3333,7 @@ impl HostHeap {
             if !self.sampler && sampler_in_views(&view, "a slot flipped") {
                 continue;
             }
-            if let Some(kept) = make_descriptor(&view, self.at(f.index), None, true) {
+            if let Some(kept) = make_descriptor(&view, self.at(f.index), None, true, true) {
                 #[cfg(feature = "diagnostics")]
                 note_before(
                     f.index,
@@ -3373,6 +3378,18 @@ impl HostHeap {
                 } else {
                     flipped += 1;
                 }
+            } else if needs_upload_retry(&view) {
+                // Host copy was replaced/evicted before this flip ran and its
+                // replacement has not finished uploading yet: keep the current
+                // safe descriptor and re-queue the slot for the texture pass.
+                requeue.push(f.index);
+            }
+        }
+        if !requeue.is_empty() {
+            let frame = crate::frame::current();
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for slot in requeue {
+                textures.changed(slot, frame, frame + 1);
             }
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
@@ -3838,7 +3855,7 @@ impl HostHeap {
         if self.made.get(to).unwrap_or(0) != 0 {
             return false;
         }
-        let Some(kept) = make_descriptor(&old, self.at(to), None, true) else {
+        let Some(kept) = make_descriptor(&old, self.at(to), None, true, true) else {
             return false;
         };
         self.put(to);
@@ -4247,7 +4264,7 @@ impl HostHeap {
             let kept = if skip {
                 None
             } else {
-                make_descriptor(&view, self.at(index), self.twin(index), true)
+                make_descriptor(&view, self.at(index), self.twin(index), true, false)
             };
             let kept = if kept.is_none() && !self.sampler {
                 if let Some(far) = occlusion_far_for(&view, self.at(index)) {
@@ -5603,6 +5620,7 @@ fn make_descriptor(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     shared: bool,
+    ready_only: bool,
 ) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
@@ -5621,7 +5639,29 @@ fn make_descriptor(
             let resource = *resource as crate::object::This;
             let direct_source = crate::resource::direct_alias_of(resource);
             let view_resource = direct_source.unwrap_or(resource);
-            if let Some(copy) = crate::resource::host_copy(view_resource) {
+            let copy = if ready_only
+                && direct_source.is_none()
+                && crate::resource::title_fills(view_resource)
+                && crate::resource::alias_of(view_resource).is_none()
+            {
+                crate::resource::made_copy(view_resource)
+            } else {
+                crate::resource::host_copy(view_resource)
+            };
+            if let Some(copy) = copy {
+                let uploaded = if copy.is_title_filled() {
+                    let landed = copy.landed_first_mip();
+                    if ready_only
+                        && landed.is_none()
+                        && !(!copy.gpu_written.any_recorded()
+                            && crate::texture::host_wrote(view_resource as usize))
+                    {
+                        return None;
+                    }
+                    landed
+                } else {
+                    None
+                };
                 let texture = &copy.texture;
                 let cast_r9g9b9e5 = direct_source.is_some();
                 if shared {
@@ -5721,18 +5761,21 @@ fn make_descriptor(
                     let own_mips = u32::from(unsafe { texture.GetDesc() }.MipLevels);
                     from_base(desc, copy.base, own_mips);
                 }
-                // Partly mapped placed textures (`VICTORY_PARTLY_CLAMP`): clamp
-                // `MostDetailedMip` up to the first fully mapped level so
-                // unmapped sharper levels do not read as black.
+                // Partly mapped placed textures (`VICTORY_PARTLY_CLAMP`) and
+                // host copies whose sharpest uploaded mip is coarser than
+                // `copy.base`: clamp `MostDetailedMip` up to `floor` so
+                // unmapped or unuploaded sharper levels cannot sample stale
+                // reused pool VRAM.
                 let shown = crate::resource::partly_shown(resource);
-                if shown > copy.base {
+                let floor = shown.max(uploaded.unwrap_or(0));
+                if floor > copy.base {
                     // SAFETY: a live resource.
                     let own = unsafe { texture.GetDesc() };
                     if desc.is_none() {
                         desc = default_texture_srv(&own);
                     }
                     if let Some(d) = &mut desc {
-                        clamp_from(d, shown - copy.base, u32::from(own.MipLevels));
+                        clamp_from(d, floor - copy.base, u32::from(own.MipLevels));
                     }
                 }
                 if let Some(d) = &desc
@@ -5838,10 +5881,18 @@ fn make_descriptor(
             Some(None)
         }
         View::Placed(unordered, resource, desc) => {
-            if let Some(view) = placed_texture(view) {
-                return make_descriptor(&view, at, None, shared);
-            }
             const BUFFER: u32 = 1;
+            if !*unordered
+                && resource[0] != BUFFER
+                && ready_only
+                && crate::resource::placed_title_fills(resource)
+            {
+                let view = placed_texture_existing(view)?;
+                return make_descriptor(&view, at, None, shared, true);
+            }
+            if let Some(view) = placed_texture(view) {
+                return make_descriptor(&view, at, None, shared, ready_only);
+            }
             let memory = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             if resource[0] != BUFFER && !*unordered {
                 return unmade_shader_texture(view, resource, desc, memory, at);
@@ -6310,6 +6361,61 @@ pub(crate) fn shown_copy(view: &View) -> Option<std::sync::Arc<crate::resource::
         }
         View::Shader(resource, _) => crate::resource::made_copy(*resource as crate::object::This),
         _ => None,
+    }
+}
+
+/// Like [`placed_texture`], without creating a new placed resource or calling
+/// `want_level` (used on `ready_only` paths that must never allocate or tear
+/// down a host copy while binding a descriptor).
+fn placed_texture_existing(view: &View) -> Option<PlacedView> {
+    const BUFFER: u32 = 1;
+    let View::Placed(false, resource, desc) = view else {
+        return None;
+    };
+    if resource[0] == BUFFER {
+        return None;
+    }
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let texture = crate::resource::texture_at_made(address, resource)?;
+    Some(PlacedView {
+        view: View::Shader(texture.this() as usize, desc[..10].try_into().ok()),
+        _lease: texture,
+    })
+}
+
+/// Whether `view` names a title-filled texture whose current host copy does not
+/// yet have any confirmed landed upload (so a rejected `Flip` must re-queue its
+/// slot for the texture pass instead of dropping it).
+fn needs_upload_retry(view: &View) -> bool {
+    const BUFFER: u32 = 1;
+    let resource = match view {
+        View::Placed(false, resource, desc) if resource[0] != BUFFER => {
+            if !crate::resource::placed_title_fills(resource) {
+                return false;
+            }
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let Some(placed) = crate::resource::texture_at_made(address, resource) else {
+                return true;
+            };
+            placed.this()
+        }
+        View::Shader(resource, _) => *resource as crate::object::This,
+        _ => return false,
+    };
+    if crate::resource::direct_alias_of(resource).is_some()
+        || !crate::resource::title_fills(resource)
+        || crate::resource::alias_of(resource).is_some()
+    {
+        return false;
+    }
+    match crate::resource::made_copy(resource) {
+        None => true,
+        Some(copy) => {
+            copy.is_title_filled()
+                && copy.landed_first_mip().is_none()
+                && !(!copy.gpu_written.any_recorded()
+                    && crate::texture::host_wrote(resource as usize))
+        }
     }
 }
 

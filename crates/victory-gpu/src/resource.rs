@@ -1192,6 +1192,8 @@ pub(crate) struct HostTexture {
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
+    /// Sharpest title mip confirmed uploaded into this host copy on the GPU.
+    uploaded: UploadedMips,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
@@ -1206,6 +1208,85 @@ pub(crate) struct HostTexture {
     pub(crate) casts: Vec<u32>,
     piece: Option<crate::pool::Piece>,
     leaving_alone: std::sync::atomic::AtomicBool,
+}
+
+/// Lock-free tracker for the sharpest title mip confirmed uploaded into a
+/// [`HostTexture`] on the GPU: async copy-queue completions land directly in
+/// `landed`, while direct-queue prelude/copy submissions record
+/// `(submission << 8) | (valid_first & 0xFF)` in `direct` and become landed
+/// once `crate::host::submissions().1 >= submission`.
+#[cfg(any(windows, test))]
+pub(crate) struct UploadedMips {
+    landed: std::sync::atomic::AtomicU32,
+    direct: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(any(windows, test))]
+impl UploadedMips {
+    pub(crate) fn new() -> Self {
+        Self {
+            landed: std::sync::atomic::AtomicU32::new(u32::MAX),
+            direct: std::sync::atomic::AtomicU64::new(u64::MAX),
+        }
+    }
+
+    pub(crate) fn landed_at(&self, finished: u64) -> Option<u32> {
+        use std::sync::atomic::Ordering::Acquire;
+        let mut best = self.landed.load(Acquire);
+        let direct = self.direct.load(Acquire);
+        if direct != u64::MAX && (direct >> 8) <= finished {
+            best = best.min((direct & 0xFF) as u32);
+        }
+        (best != u32::MAX).then_some(best)
+    }
+
+    pub(crate) fn note_ahead(&self, valid_first: u32) -> bool {
+        use std::sync::atomic::Ordering::AcqRel;
+        let prev = self.landed.fetch_min(valid_first, AcqRel);
+        prev != u32::MAX && valid_first < prev
+    }
+
+    pub(crate) fn note_direct_at(
+        &self,
+        valid_first: u32,
+        submission: u64,
+        finished: u64,
+    ) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let mip = valid_first.min(0xFF);
+        let packed = (submission << 8) | u64::from(mip);
+        let mut prev_direct = self.direct.load(Acquire);
+        let prev_best = loop {
+            let landed_before = self.landed.load(Acquire);
+            let direct_mip = if prev_direct == u64::MAX {
+                u32::MAX
+            } else {
+                (prev_direct & 0xFF) as u32
+            };
+            let prev_best = landed_before.min(direct_mip);
+            if prev_direct != u64::MAX {
+                let prev_sub = prev_direct >> 8;
+                if prev_sub <= finished {
+                    self.landed.fetch_min(direct_mip, AcqRel);
+                } else if mip >= direct_mip {
+                    break prev_best;
+                }
+            }
+            let next = if prev_direct != u64::MAX && (prev_direct >> 8) > finished {
+                (submission.max(prev_direct >> 8) << 8) | u64::from(mip)
+            } else {
+                packed
+            };
+            match self
+                .direct
+                .compare_exchange_weak(prev_direct, next, AcqRel, Acquire)
+            {
+                Ok(_) => break prev_best,
+                Err(actual) => prev_direct = actual,
+            }
+        };
+        prev_best != u32::MAX && mip < prev_best
+    }
 }
 
 /// What a host copy was filled with last.
@@ -4155,6 +4236,31 @@ impl HostTexture {
         self.flags
     }
 
+    pub(crate) fn is_title_filled(&self) -> bool {
+        self.filled
+    }
+
+    /// Sharpest title mip confirmed landed on the GPU in this host copy, or
+    /// `None` if no upload has completed on the GPU yet.
+    pub(crate) fn landed_first_mip(&self) -> Option<u32> {
+        self.uploaded.landed_at(crate::host::submissions().1)
+    }
+
+    /// Records that an async copy-queue upload covering title mips from
+    /// `valid_first` onward has completed on the GPU. Returns `true` when this
+    /// sharpens a copy that already had coarser mips uploaded.
+    pub(crate) fn note_ahead_upload(&self, valid_first: u32) -> bool {
+        self.uploaded.note_ahead(valid_first)
+    }
+
+    /// Records that a direct-queue upload covering title mips from
+    /// `valid_first` onward was submitted as `submission`. Returns `true` when
+    /// this sharpens a copy that already had coarser mips uploaded or pending.
+    pub(crate) fn note_direct_upload(&self, valid_first: u32, submission: u64) -> bool {
+        self.uploaded
+            .note_direct_at(valid_first, submission, crate::host::submissions().1)
+    }
+
     fn new(
         texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         state: u32,
@@ -4177,6 +4283,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            uploaded: UploadedMips::new(),
             flags,
             gpu_written: crate::texture::GpuWritten::of(&desc),
             castable_r9g9b9e5: false,
@@ -7646,5 +7753,46 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!copy_target_needs_detach(true, false, false, false));
         assert!(!copy_target_needs_detach(false, true, true, true));
         assert!(!copy_target_needs_detach(false, false, true, true));
+    }
+
+    #[test]
+    fn uploaded_mips_tracks_ahead_and_direct_submissions() {
+        let mips = UploadedMips::new();
+        assert_eq!(mips.landed_at(0), None);
+        assert_eq!(mips.landed_at(100), None);
+
+        // First direct upload (partial: mips 3..N) on submission 100 is not
+        // landed until finished >= 100, and does not count as sharpening.
+        assert!(!mips.note_direct_at(3, 100, 99));
+        assert_eq!(mips.landed_at(99), None);
+        assert_eq!(mips.landed_at(100), Some(3));
+
+        // Once submission 100 has finished (finished = 105), a sharpening
+        // upload of mip 0 on submission 106 promotes 3 into `landed` so live
+        // views stay clamped at mip 3 (never dropping back to None) until 106
+        // finishes, and reports sharpening = true so slots remake after 106.
+        assert!(mips.note_direct_at(0, 106, 105));
+        assert_eq!(mips.landed_at(105), Some(3));
+        assert_eq!(mips.landed_at(106), Some(0));
+
+        // An earlier sharper in-flight direct upload is not pushed later by a
+        // coarser direct upload submitted before it finishes.
+        let mips2 = UploadedMips::new();
+        assert!(!mips2.note_direct_at(0, 110, 109));
+        assert!(!mips2.note_direct_at(3, 111, 109));
+        assert_eq!(mips2.landed_at(109), None);
+        assert_eq!(mips2.landed_at(110), Some(0));
+
+        // Async copy-queue uploads land immediately upon fence completion and
+        // report sharpening only when tightening an already-uploaded range.
+        let mips3 = UploadedMips::new();
+        assert!(!mips3.note_ahead(4));
+        assert_eq!(mips3.landed_at(0), Some(4));
+        assert!(!mips3.note_ahead(4));
+        assert!(mips3.note_ahead(1));
+        assert_eq!(mips3.landed_at(0), Some(1));
+        assert!(mips3.note_direct_at(0, 50, 49));
+        assert_eq!(mips3.landed_at(49), Some(1));
+        assert_eq!(mips3.landed_at(50), Some(0));
     }
 }

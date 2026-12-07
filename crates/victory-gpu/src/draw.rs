@@ -4497,11 +4497,12 @@ impl State {
                     }
                 } else {
                     placed_clamp = Some((address, 0));
-                    if let Some(known) = crate::resource::placed_known(address, &resource)
-                        && crate::resource::show_whole_from(known.this(), 0)
-                    {
-                        // Whole again: remake slots so views show all levels.
-                        crate::descriptor::host::levels_changed(address);
+                    if let Some(known) = crate::resource::placed_known(address, &resource) {
+                        // Clear `shown` so the upcoming whole-texture upload can
+                        // expose mip 0, but wait to remake live slots until the
+                        // upload actually lands (`HostTexture::landed_first_mip`
+                        // keeps SRVs clamped at the previously uploaded mip).
+                        let _ = crate::resource::show_whole_from(known.this(), 0);
                     }
                 }
             }
@@ -4614,6 +4615,7 @@ impl State {
             if placed.is_some()
                 && let Some((address, target)) = placed_clamp
                 && crate::resource::show_whole_from(resource, target)
+                && target > 0
             {
                 crate::descriptor::host::levels_changed(address);
             }
@@ -4644,6 +4646,10 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            let valid_first = placed_clamp
+                .map(|(_, target)| target)
+                .unwrap_or(0)
+                .max(first);
             if !baking
                 && matches!(plan, BindlessSlotAction::CheckCpuUpload { .. })
                 && let Some((memory, desc)) = crate::resource::texture_memory(resource)
@@ -4668,13 +4674,24 @@ impl State {
                 }
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 let ahead_pending = crate::texture::ahead::pending(resource);
+                if partly.is_none()
+                    && !ahead_pending
+                    && let Some(copy) = crate::resource::made_copy(resource)
+                    && copy.is_title_filled()
+                    && copy.note_direct_upload(first, crate::host::submissions().0)
+                    && let Some((memory, _)) = crate::resource::texture_memory(resource)
+                {
+                    crate::descriptor::host::levels_changed_after(memory as u64);
+                }
+                let landed = crate::resource::made_copy(resource)
+                    .is_some_and(|copy| !copy.is_title_filled() || copy.landed_first_mip().is_some());
                 if shows_other && let Some(handle) = heap.handle(index) {
                     if ahead_pending {
                         match crate::texture::ahead::take(
                             resource,
                             first,
                             there.filter(|_| partly.is_none()).unwrap_or(u64::MAX),
-                            false,
+                            valid_first,
                         ) {
                             Some(crate::texture::ahead::Taken::New(job)) => {
                                 host.texture_slot_flip_ahead(&job, index, handle);
@@ -4683,28 +4700,52 @@ impl State {
                             Some(crate::texture::ahead::Taken::Known(job)) => {
                                 host.texture_slot_flip_ahead(&job, index, handle);
                             }
-                            Some(crate::texture::ahead::Taken::Busy) => {
+                            Some(crate::texture::ahead::Taken::Busy) | None => {
                                 host.texture_slot_later(index, write, frame, 1);
                                 continue;
                             }
-                            None => {
-                                let _ = host.mirror(index, handle, true);
-                            }
                         }
+                    } else if !landed {
+                        host.texture_slot_flip(list, index, handle);
                     } else {
                         let _ = host.mirror(index, handle, true);
                     }
                 }
                 // Its bytes are in, or on the way there in a list before.
-                if late
-                    && texture.is_some_and(crate::pool::fresh)
-                    && !crate::texture::ahead::there(resource)
-                {
-                    if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_after(list, index, handle);
+                if late {
+                    if ahead_pending {
+                        match crate::texture::ahead::take(
+                            resource,
+                            first,
+                            there.filter(|_| partly.is_none()).unwrap_or(u64::MAX),
+                            valid_first,
+                        ) {
+                            Some(crate::texture::ahead::Taken::New(job)) => {
+                                if let Some(handle) = heap.handle(index) {
+                                    host.texture_slot_show_ahead(&job, index, handle);
+                                }
+                                crate::texture::ahead::send(&job);
+                            }
+                            Some(crate::texture::ahead::Taken::Known(job)) => {
+                                if let Some(handle) = heap.handle(index) {
+                                    host.texture_slot_show_ahead(&job, index, handle);
+                                }
+                            }
+                            Some(crate::texture::ahead::Taken::Busy) | None => {
+                                host.texture_slot_later(index, write, frame, 1);
+                                continue;
+                            }
+                        }
+                    } else if !landed
+                        || (texture.is_some_and(crate::pool::fresh)
+                            && !crate::texture::ahead::there(resource))
+                    {
+                        if let Some(handle) = heap.handle(index) {
+                            host.texture_slot_show_after(list, index, handle);
+                        }
+                    } else {
+                        at_once();
                     }
-                } else {
-                    at_once();
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 if again.is_none()
@@ -4755,11 +4796,11 @@ impl State {
                 }
                 continue;
             }
-            // First upload or bindless re-upload of a COMMON-state sampled
-            // texture never touched by a direct list: on the async SDMA copy
-            // queue instead of direct-queue preludes (avoids CB blits and
-            // CB/DB EOP drains on the graphics queue).
-            let reupload = !late && !shows_other;
+            // First upload of a fresh COMMON-state sampled texture never
+            // touched by a direct list: on the async SDMA copy queue instead of
+            // direct-queue preludes (avoids CB blits and CB/DB EOP drains on
+            // the graphics queue). Already-live textures fall through to
+            // direct-queue preludes so barriers synchronize against shaders.
             let ahead = if matches!(plan, BindlessSlotAction::CheckCpuUpload { allow_ahead: true })
             {
                 phase(&mut measure, 5, || {
@@ -4767,7 +4808,7 @@ impl State {
                         resource,
                         first,
                         there.filter(|_| partly.is_none()).unwrap_or(u64::MAX),
-                        reupload,
+                        valid_first,
                     )
                 })
             } else {
@@ -4810,9 +4851,11 @@ impl State {
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING
                     .set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
+                crate::texture::PICKING_VALID_FIRST.set(valid_first);
                 let _ = crate::residency::take_staging_deferred();
                 phase(&mut measure, 6, || readable(list, sampled.kind, view));
                 crate::texture::PICKING.set(None);
+                crate::texture::PICKING_VALID_FIRST.set(0);
                 if changed.is_some() && !tabled {
                     crate::texture::track_resend(resource);
                 }
