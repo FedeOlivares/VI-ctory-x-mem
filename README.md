@@ -3,9 +3,8 @@
 <img src="docs/brand/readme-banner.svg" alt="VIctory xmem in white on black, beside the launcher's white and orange X: VIctory on Linux for AMD cards, set up and played from Xmemlauncher.">
 
 [Install](#install) · [Xmemlauncher](#xmemlauncher) · [Settings](#all-settings) · [Troubleshooting](#when-something-goes-wrong) ·
-[Report a bug](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/issues/new) ·
-[Open questions](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/issues?q=is%3Aissue+is%3Aopen+label%3Ainvestigate) ·
-[Changes from upstream](docs/CHANGES-FROM-UPSTREAM.md)
+[Report a bug](https://github.com/lobomfz/VIctory-xmem/issues/new) ·
+[Open questions](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/issues?q=is%3Aissue+is%3Aopen+label%3Ainvestigate)
 
 [![Xmemlauncher build](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/actions/workflows/xmemlauncher-release.yml/badge.svg?branch=main)](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/actions/workflows/xmemlauncher-release.yml)
 [![Xmemlauncher Flatpak](https://img.shields.io/badge/Xmemlauncher-Flatpak%20%C2%B7%20GNOME%2051-4A90D9?logo=flatpak&logoColor=white)](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/releases/tag/xmemlauncher-latest)
@@ -17,7 +16,29 @@
 [![Licence](https://img.shields.io/github/license/Tim-van-Oudheusden/VIctory-xmem-RDNA3)](LICENSE)
 [![Last commit](https://img.shields.io/github/last-commit/Tim-van-Oudheusden/VIctory-xmem-RDNA3)](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/commits/main)
 
+VIctory xmem was created by [lobomfz](https://github.com/lobomfz).<br>
+It is now developed and maintained by [Tim van Oudheusden](https://github.com/Tim-van-Oudheusden) and goldfishdev.
+
 </div>
+
+## Quick install
+
+Open a terminal in the folder you want VIctory xmem in (for example `~/Games`) and run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/main/install.sh | bash
+```
+
+> [!IMPORTANT]
+> The installer puts everything in a new `VIctory-xmem` folder **inside the folder you run it from**, and asks you to
+> confirm that folder first. If you run it from your **home folder** it warns you: most people keep it in a subfolder
+> such as `~/Games`, and builds, caches and saves need about 20 GB there.
+
+It downloads the code with `git`, installs or updates Xmemlauncher, and tells you what to do next: open Xmemlauncher
+from your app menu, and it runs the remaining steps for you. Run the same command again in the same folder to update.
+Options go after `bash -s --`: `--dir <path>` picks the folder without asking, `--yes` takes the current folder,
+`--no-launcher` only downloads the code. To read the script before running it, open
+[`install.sh`](install.sh).
 
 ## Status
 
@@ -25,13 +46,14 @@ Playable, and not finished. On the machine it is measured on, an RX 7900 XT at 2
 about 30 fps and textures arrive on time. There are still short hitches while driving. The figures are under
 [How it runs here](#how-it-runs-here-2026-12-02). An RX 6900 XT (RDNA 2) runs it well too.
 
-This repository is the main line of VIctory xmem. It began as a fork of lobomfz's
-[VIctory-xmem](https://github.com/lobomfz/VIctory-xmem), which was developed on an RX 9070 XT (RDNA 4). This line is
-developed and measured on an RX 7900 XT (RDNA 3), and a change stays only after a measured run on that card. Changes
-from upstream and from other forks are picked in batches, each after such a run.
-[What changed from upstream](docs/CHANGES-FROM-UPSTREAM.md) gives the differences in broad lines.
+VIctory xmem supports every AMD RDNA generation: RDNA 2 (RX 6000), RDNA 3 (RX 7000) and RDNA 4 (RX 9000). lobomfz
+created it on an RX 9070 XT (RDNA 4); it is now developed and measured on an RX 7900 XT (RDNA 3), and a change stays
+only after a measured run. Work from other VIctory projects is taken in batches, each after such a run.
+[docs/CHANGES-FROM-UPSTREAM.md](docs/CHANGES-FROM-UPSTREAM.md) keeps the history of how the RDNA 2 and 3 work came
+together.
 
-If you have another AMD card, a report is worth a lot, whether the game runs or not. See [Testing](#testing).
+If your card is not the one measured here, a report is worth a lot, whether the game runs or not. See
+[Testing](#testing).
 
 ## About
 
@@ -51,7 +73,7 @@ project does not help you get one.
 
 | | |
 |---|---|
-| Graphics card | An AMD card. Measured on an RX 7900 XT with 20 GB (RDNA 3) and confirmed on an RX 6900 XT (RDNA 2). Other RX 6000 and RX 7000 cards may work and are untested. RX 9000 cards (RDNA 4) are not measured here; set `VICTORY_CROSS_QUEUE_JOIN=0` on them, as the launcher suggests when it finds one. NVIDIA and Intel cards do not work, because the driver patch is for AMD's RADV driver. |
+| Graphics card | An AMD card of the RDNA 2, RDNA 3 or RDNA 4 generation (RX 6000, RX 7000 or RX 9000). Measured on an RX 7900 XT with 20 GB (RDNA 3), confirmed on an RX 6900 XT (RDNA 2), and first written for an RX 9070 XT (RDNA 4). On RX 9000 cards set `VICTORY_CROSS_QUEUE_JOIN=0`, as the launcher suggests when it finds one. NVIDIA and Intel cards do not work, because the driver patch is for AMD's RADV driver. |
 | Resizable BAR | On, in the PC's firmware settings (often called "Resizable BAR" or "Above 4G decoding"). Without it the game's memory stays in RAM, which is slower. The launcher's Hardware & Tuning page shows whether it is on. |
 | RAM | 32 GB is what it is tested with. 16 GB is tight: the launcher notices it and suggests settings that use less memory, such as the Series S streaming heap (`VICTORY_TILE_HEAP_MB=3977`). |
 | Disk | About 20 GB free on top of the game dump: 9 GB for what gets built and 8 GB for prepared pipelines. Each update that changes the pipeline cache key adds another 8 GB folder until you prune the old one. |
@@ -61,14 +83,15 @@ project does not help you get one.
 
 ## Install
 
-Everything runs from a clone of this repository. The launcher is the easy way in; the terminal way below runs the
-same steps by hand.
+Everything runs from a clone of this repository. [Quick install](#quick-install) above does the clone and the
+launcher in one command; this section does the same by hand. The launcher is the easy way in; the terminal way below
+runs the same steps by hand.
 
 ### With Xmemlauncher
 
 ```sh
-git clone https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3.git
-cd VIctory-xmem-RDNA3
+git clone https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3.git VIctory-xmem
+cd VIctory-xmem
 ./install-launcher.sh
 ```
 
@@ -79,6 +102,10 @@ distributions have. Flatpak fetches the GNOME 51 runtime from Flathub if you do 
 path of your checkout to `~/.config/xmemlauncher/launcher.json` so the launcher can find it, and it does not create or
 change `run.conf`. Run it as your normal user, not with `sudo`. If you already have a checkout, pull and run
 `./install-launcher.sh` in it: the launcher reads your `run.conf` as it is.
+
+An older Xmemlauncher is updated in place, with its settings kept, however it was installed: an earlier bundle, a
+build from source, the old `VictoryLauncher` app or a system-wide install (removing that one asks for your password).
+The launcher itself also notices when your checkout holds a newer version and offers to update with one click.
 
 Then open Xmemlauncher from your app menu:
 
@@ -92,14 +119,18 @@ Then open Xmemlauncher from your app menu:
 4. Press Play on Play & Status.
 
 The setup step will most likely stop early the first time, with a line that starts with `install first:` and names
-the programs or libraries it is missing. That is normal. Install them with your distribution's package manager and
-run the step again, until it gets through. For the driver's own libraries it also prints the package names for
-Fedora, Ubuntu and Arch.
+the programs or libraries it is missing. That is normal. Prepare & Build then shows them under Missing Programs, and
+Install installs them with your package manager (dnf, apt or pacman; the system asks for your password). Run Setup
+again afterwards. In a terminal, install them yourself and run the step again; for the driver's own libraries it also
+prints the package names for Fedora, Ubuntu and Arch.
 
-On Bazzite, Silverblue and SteamOS you cannot install packages that way. Make a [distrobox](https://distrobox.it/)
-container, install the listed packages in it, and turn on Build Inside Distrobox Container on Prepare & Build with
-that container picked. Setup and the build then run inside it. Shader translation, warming and playing always run on
-the host.
+On Bazzite, Silverblue and SteamOS you cannot install packages that way. Press Create next to Create a Build Container
+on Prepare & Build: it makes a Fedora [distrobox](https://distrobox.it/) container named `development` and turns on
+Build Inside Distrobox Container. Install then puts the missing programs inside that container. Setup and the build
+run inside it; shader translation, warming and playing always run on the host.
+
+If you have no checkout yet, Xmemlauncher can make one too: installed from the bundle alone, it offers Download
+VIctory xmem… on Play & Status, which clones the repository into a folder you pick.
 
 ### The first start
 
@@ -136,8 +167,9 @@ flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/fl
 flatpak install --user xmemlauncher-x86_64.flatpak
 ```
 
-Installed that way, the launcher looks for your checkout in a few usual places, such as `~/VIctory-xmem-RDNA3` and
-`~/Git/VIctory-xmem-RDNA3`. If it picks none or the wrong one, set it with Change… on Play & Status. From a terminal
+Installed that way, the launcher looks for your checkout in a few usual places, such as `~/VIctory-xmem` and
+`~/Git/VIctory-xmem`. If it finds none, Download VIctory xmem… on Play & Status clones one; if it picks the wrong
+one, set it with Change…. From a terminal
 it starts with `flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher`. The release has an x86_64 bundle only.
 
 ### Without the launcher
@@ -191,9 +223,10 @@ runtime). It holds no drivers and no build tools. It runs the scripts in your ch
 
 | Page | What it does |
 |---|---|
-| Play & Status | Starts and stops the game. Shows the readiness checklist and the live log (or `local/run/last.log`), and notices a game started from a terminal or from Steam. Open Folder opens the saves. When the build is older than the checkout, Run Stale Build starts it anyway |
+| Play & Status | Starts and stops the game. The red Create Diagnostic Report card collects every useful log and system detail into one file and opens a prefilled GitHub issue (see [When something goes wrong](#when-something-goes-wrong)). Shows the readiness checklist and the live log (or `local/run/last.log`), and notices a game started from a terminal or from Steam. Open Folder opens the saves. When the build is older than the checkout, Run Stale Build starts it anyway |
+| Gamescope | Runs the game inside [gamescope](https://github.com/ValveSoftware/gamescope) when switched on. Every option is a dropdown or switch: window mode, output and game resolution, refresh rate, upscaling filter (FSR 1, NIS and others) and sharpness, scaling mode, HDR, variable refresh rate, tearing, MangoHud overlay, mouse grab and backend, plus presets and a field for extra arguments. The exact command is shown as you change it. The settings live in `~/.config/xmemlauncher/launcher.json`, not in `run.conf` |
 | Game Settings | Lists every setting of `run.conf.default` and the presets with what it does and what it costs. Your comments, order and unknown lines stay as they are, and nothing is written until you press Save to run.conf. When frame generation is on without its companion settings, or the 4K interface plane is off below 4K, a banner turns them on in one click |
-| Prepare & Build | Runs setup, FSR 4, the build, shader translation and warming, one at a time or all missing steps in a row, on the host or in a distrobox container. Mesa, vkd3d-proton and the Wine prefix can each be rebuilt on their own |
+| Prepare & Build | Runs setup, FSR 4, the build, shader translation and warming, one at a time or all missing steps in a row, on the host or in a distrobox container. Installs the programs setup asks for, and creates a build container on image-based systems. Mesa, vkd3d-proton and the Wine prefix can each be rebuilt on their own |
 | Shader & Pipeline Cache | Shows the translated shaders and every pipeline cache folder with its size, and prunes old folders after a confirmation that lists them and the space they free. The active folder is never deleted, and nothing is pruned while the game or warming runs |
 | Hardware & Tuning | Reads your card and its memory, Resizable BAR, processor (X3D chips included), RAM and screen, warns about what will not work, and suggests settings to match. They go into `run.conf` only when you press Apply Selected. If you decline, it remembers that for this hardware |
 
@@ -340,6 +373,13 @@ interface plane).
 
 ## When something goes wrong
 
+The quickest way to get help: in Xmemlauncher, press **Create Diagnostic Report** (the red card on Play & Status, or
+the main menu). It writes one file to `local/diagnostics/` with the logs of the last session, your `run.conf`, the
+readiness checklist, your hardware, driver, kernel and distribution, kernel messages about the GPU and recent crashes,
+with your home folder and user name replaced. Report on GitHub then opens a
+[new issue](https://github.com/lobomfz/VIctory-xmem/issues/new) with your system details filled in; drag the file into
+it. If you would rather not post logs in public, send the file in a private message to the maintainers on Fluxer.
+
 | What you see | What to do |
 |---|---|
 | `Missing dependency: flatpak` from `install-launcher.sh` | Install Flatpak with your package manager. The script prints the command for Fedora, Ubuntu and Arch |
@@ -357,15 +397,15 @@ interface plane).
 | The game is very slow or closes | Look at the newest file in `local/run/`. `local/run/last.log` always points at it |
 | Poor frame rate on a Ryzen 5800X3D or an RDNA 4 (RX 9000) card | Set `VICTORY_CROSS_QUEUE_JOIN=0` in `run.conf`. Cross-queue submission joining is on by default (`1`) and can cost a lot of frame rate on those setups |
 
-If you are stuck, open an [issue](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/issues) and attach that log
-file. The next section says what else to include.
+If you are stuck, open an [issue](https://github.com/lobomfz/VIctory-xmem/issues) and attach the diagnostic report
+(or that log file), or send it privately to the maintainers on Fluxer. The next section says what else to include.
 
 ## Helping out
 
 ### Testing
 
-The most useful thing you can do is run it on your machine and say what happened. Open an
-[issue](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/issues) with:
+The most useful thing you can do is run it on your machine and say what happened. The launcher's diagnostic report
+holds everything below in one file. Open an [issue](https://github.com/lobomfz/VIctory-xmem/issues) with:
 
 - your graphics card, CPU and amount of RAM,
 - your distribution, kernel version (`uname -r`) and Proton version,
@@ -630,8 +670,9 @@ through [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX),
 [PastiiJay](https://github.com/PastiiJay/klbf-lab), Geckomacabre,
 cxy0072019-sketch and [gassy](https://codeberg.org/erry/coasting/src/branch/sex) for being a larper
 
-[VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) by lobomfz and its contributors, which this line is built on.
-Changes cherry-picked from its pull requests keep their authors in the commit log.
+VIctory xmem was created by [lobomfz](https://github.com/lobomfz) ([VIctory-xmem](https://github.com/lobomfz/VIctory-xmem))
+and is developed and maintained by Tim van Oudheusden and goldfishdev, with its contributors. Changes taken from pull
+requests keep their authors in the commit log.
 
 [RDNA-proton-line](https://github.com/kroeeee-eeee/RDNA-proton-line) by kroeeee-eeee and
 [RDNA2-proton-cherrypick](https://codeberg.org/PRBC/RDNA2-proton-cherrypick) by PedroRBC, for the twelve commits

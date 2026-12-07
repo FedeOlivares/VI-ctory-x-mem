@@ -64,7 +64,7 @@ class PackagingAndPolicyTests(unittest.TestCase):
         self.assertIn("<name>Xmemlauncher</name>", metainfo_txt)
 
     def test_launcher_files_comply_with_repo_asset_policy(self) -> None:
-        files = [REPO_ROOT / "install-launcher.sh"]
+        files = [REPO_ROOT / "install-launcher.sh", REPO_ROOT / "install.sh"]
         for path in LAUNCHER_ROOT.rglob("*"):
             if not path.is_file():
                 continue

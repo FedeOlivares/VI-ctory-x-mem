@@ -18,6 +18,10 @@
       pipeline cache, detects your GPU, CPU, RAM, and display for strictly opt-in setting recommendations,
       and checks hourly whether your repository checkout is up to date.
     </p>
+    <p>
+      It can run the game inside gamescope, and when something goes wrong it collects every log and
+      system detail into one diagnostic report, ready to attach to a bug report.
+    </p>
   </description>
 
   <developer id="io.github.tim_van_oudheusden">
@@ -27,7 +31,7 @@
   <launchable type="desktop-id">@APP_ID@.desktop</launchable>
 
   <url type="homepage">https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3</url>
-  <url type="bugtracker">https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/issues</url>
+  <url type="bugtracker">https://github.com/lobomfz/VIctory-xmem/issues</url>
   <url type="vcs-browser">https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3</url>
 
   <branding>
@@ -46,7 +50,12 @@
   <content_rating type="oars-1.1" />
 
   <releases>
-    <release version="@VERSION@" date="2026-12-05">
+    <release version="@VERSION@" date="2026-12-07">
+      <description>
+        <p>Run the game inside gamescope with every option as a dropdown, create a crash and diagnostic report in one click, and install the checkout, missing build programs, a build container and launcher updates from the launcher itself.</p>
+      </description>
+    </release>
+    <release version="0.1.0" date="2026-12-05">
       <description>
         <p>Initial release of Xmemlauncher as a native Libadwaita Flatpak with responsive layout and plain-English settings.</p>
       </description>

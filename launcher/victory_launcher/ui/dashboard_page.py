@@ -46,6 +46,8 @@ class DashboardPage(Gtk.Box):
         on_open_prepare: Callable[[], None],
         on_quick_step: Callable[[str], None],
         on_load_last_log: Callable[[], None],
+        on_create_report: Callable[[], None],
+        on_get_code: Callable[[], None],
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
         self._on_play = on_play
@@ -93,7 +95,15 @@ class DashboardPage(Gtk.Box):
         self._play_btn.add_css_class("suggested-action")
         self._play_btn.connect("clicked", self._on_primary_clicked)
 
+        self._get_code_btn = Gtk.Button(label="Download VIctory xmem…")
+        self._get_code_btn.set_tooltip_text("Clone the VIctory xmem repository into a folder you choose")
+        self._get_code_btn.add_css_class("pill")
+        self._get_code_btn.add_css_class("suggested-action")
+        self._get_code_btn.set_visible(False)
+        self._get_code_btn.connect("clicked", lambda _b: on_get_code())
+
         btn_box.append(self._stale_btn)
+        btn_box.append(self._get_code_btn)
         btn_box.append(self._play_btn)
 
         top_row.append(title_box)
@@ -107,6 +117,39 @@ class DashboardPage(Gtk.Box):
 
         hero_group.add(hero_card)
         self._page.add(hero_group)
+
+        # --- Crash & Diagnostic Report (deliberately red so it is found when something broke) ---
+        diag_group = Adw.PreferencesGroup()
+        diag_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        diag_card.add_css_class("card")
+        diag_card.add_css_class("diagnostic-card")
+        diag_icon = Gtk.Image(icon_name="dialog-warning-symbolic", pixel_size=32, valign=Gtk.Align.CENTER)
+        diag_icon.add_css_class("diagnostic-icon")
+        diag_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True, valign=Gtk.Align.CENTER)
+        diag_title = Gtk.Label(label="Game crashed or won’t start?", xalign=0, wrap=True)
+        diag_title.add_css_class("heading")
+        diag_body = Gtk.Label(
+            label=(
+                "Create one file with every log and system detail the maintainers need, "
+                "then report it on GitHub or send it to them privately on Fluxer."
+            ),
+            xalign=0,
+            wrap=True,
+        )
+        diag_body.add_css_class("body")
+        diag_text.append(diag_title)
+        diag_text.append(diag_body)
+        self._report_btn = Gtk.Button(label="Create Diagnostic Report", valign=Gtk.Align.CENTER)
+        self._report_btn.add_css_class("pill")
+        self._report_btn.add_css_class("destructive-action")
+        self._report_btn.set_tooltip_text("Collect logs, run.conf, hardware and driver details into one file")
+        self._report_btn.connect("clicked", lambda _b: on_create_report())
+        diag_card.append(diag_icon)
+        diag_card.append(diag_text)
+        diag_card.append(self._report_btn)
+        diag_group.add(diag_card)
+        self._diag_card = diag_card
+        self._page.add(diag_group)
 
         # --- Paths & Repository Version Group ---
         repo_group = Adw.PreferencesGroup(title=esc("Repository & Version"))
@@ -243,10 +286,19 @@ class DashboardPage(Gtk.Box):
     def clear_log(self) -> None:
         self._log_buffer.set_text("")
 
+    def set_report_busy(self, busy: bool) -> None:
+        self._report_btn.set_sensitive(not busy)
+        self._report_btn.set_label("Collecting…" if busy else "Create Diagnostic Report")
+
+    def get_log_text(self) -> str:
+        start, end = self._log_buffer.get_bounds()
+        return self._log_buffer.get_text(start, end, False)
+
     def set_running_state(self, *, running: bool, label: str = "", active_scopes: list[str] | None = None) -> None:
         self._running = running
         self._active_task_label = label
         if running:
+            self._play_btn.set_visible(True)
             self._play_btn.set_label("Stop")
             self._play_btn.remove_css_class("suggested-action")
             self._play_btn.add_css_class("destructive-action")
@@ -329,10 +381,14 @@ class DashboardPage(Gtk.Box):
 
     def _apply_readiness_to_hero(self) -> None:
         r = self._readiness
+        self._get_code_btn.set_visible(r is None)
+        self._play_btn.set_visible(r is not None)
         if r is None:
             self._play_btn.set_sensitive(False)
             self._stale_btn.set_visible(False)
-            self._hero_subtitle.set_label("Select your VIctory-xmem repository to get started.")
+            self._hero_subtitle.set_label(
+                "Download VIctory xmem, or pick the folder of a checkout you already have with Change… below."
+            )
             return
         if r.can_play:
             self._play_btn.set_sensitive(True)

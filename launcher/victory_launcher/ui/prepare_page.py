@@ -42,6 +42,8 @@ class PreparePage(Gtk.Box):
         on_run_missing: Callable[[], None],
         on_stop_task: Callable[[], None],
         on_build_env_changed: Callable[[bool, str], None],
+        on_install_missing: Callable[[], None],
+        on_create_distrobox: Callable[[], None],
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
         self._on_run_step = on_run_step
@@ -82,6 +84,28 @@ class PreparePage(Gtk.Box):
         auto_group.add(self._auto_row)
         page.add(auto_group)
 
+        # --- Missing host programs (filled from setup.sh's "install first:" lines) ---
+        self._missing_group = Adw.PreferencesGroup(
+            title="Missing Programs",
+            description=esc(
+                "Setup stopped because these are not installed. The launcher can install them for you; "
+                "your password is asked for by the system, not by the launcher."
+            ),
+        )
+        self._missing_row = make_action_row("Programs and Libraries", "")
+        self._missing_row.set_subtitle_selectable(True)
+        self._missing_icon = Gtk.Image(icon_name="dialog-warning-symbolic", valign=Gtk.Align.CENTER)
+        self._missing_icon.add_css_class("warning")
+        self._missing_row.add_prefix(self._missing_icon)
+        self._install_missing_btn = Gtk.Button(label="Install", valign=Gtk.Align.CENTER)
+        self._install_missing_btn.add_css_class("suggested-action")
+        self._install_missing_btn.connect("clicked", lambda _b: on_install_missing())
+        self._missing_row.add_suffix(self._install_missing_btn)
+        self._missing_group.add(self._missing_row)
+        self._missing_group.set_visible(False)
+        self._step_buttons.append(self._install_missing_btn)
+        page.add(self._missing_group)
+
         # --- Build Environment (Host vs Distrobox) ---
         env_group = Adw.PreferencesGroup(
             title="Build Environment",
@@ -104,6 +128,16 @@ class PreparePage(Gtk.Box):
         )
         self._db_combo.connect("notify::selected", self._emit_env_changed)
         env_group.add(self._db_combo)
+
+        self._create_db_row = make_action_row(
+            "Create a Build Container",
+            "Makes a Fedora distrobox named “development” for setup and builds. Needs distrobox and podman.",
+        )
+        create_btn = Gtk.Button(label="Create", valign=Gtk.Align.CENTER)
+        create_btn.connect("clicked", lambda _b: on_create_distrobox())
+        self._create_db_row.add_suffix(create_btn)
+        self._step_buttons.append(create_btn)
+        env_group.add(self._create_db_row)
         page.add(env_group)
 
         # --- Individual Prepare Steps ---
@@ -180,6 +214,7 @@ class PreparePage(Gtk.Box):
         self._updating_env = True
         try:
             self._distroboxes = list(containers)
+            self._create_db_row.set_visible(not containers)
             if not containers:
                 self._db_combo.set_model(Gtk.StringList.new(["(no distrobox detected)"]))
                 self._db_combo.set_selected(0)
@@ -195,6 +230,15 @@ class PreparePage(Gtk.Box):
                 self._db_combo.set_sensitive(use_distrobox)
         finally:
             self._updating_env = False
+
+    def show_missing_programs(self, names: list[str], target: str) -> None:
+        """Show what setup.sh asked for and where Install will put it (`target`), or hide when empty."""
+        if not names:
+            self._missing_group.set_visible(False)
+            return
+        self._missing_row.set_title(f"{len(names)} Missing")
+        self._missing_row.set_subtitle(f"{' '.join(names)}\nInstalls {target}.")
+        self._missing_group.set_visible(True)
 
     def _emit_env_changed(self, *_args: object) -> None:
         if self._updating_env:

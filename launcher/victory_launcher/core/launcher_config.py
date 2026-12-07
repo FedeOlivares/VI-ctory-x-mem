@@ -43,6 +43,7 @@ class LauncherConfig:
     distrobox_name: str = ""
     use_distrobox_for_build: bool = False
     declined_hardware_signature: str = ""
+    gamescope: dict[str, object] = field(default_factory=dict)
     extra: dict[str, object] = field(default_factory=dict)
 
     @classmethod
@@ -67,6 +68,7 @@ class LauncherConfig:
             "distrobox_name",
             "use_distrobox_for_build",
             "declined_hardware_signature",
+            "gamescope",
         }
         extra = {k: v for k, v in raw.items() if k not in known_keys}
         return cls(
@@ -74,6 +76,7 @@ class LauncherConfig:
             distrobox_name=str(raw.get("distrobox_name", "") or ""),
             use_distrobox_for_build=bool(raw.get("use_distrobox_for_build", False)),
             declined_hardware_signature=str(raw.get("declined_hardware_signature", "") or ""),
+            gamescope=dict(raw["gamescope"]) if isinstance(raw.get("gamescope"), dict) else {},
             extra=extra,
         )
 
@@ -86,6 +89,8 @@ class LauncherConfig:
         payload["distrobox_name"] = self.distrobox_name
         payload["use_distrobox_for_build"] = self.use_distrobox_for_build
         payload["declined_hardware_signature"] = self.declined_hardware_signature
+        if self.gamescope:
+            payload["gamescope"] = dict(self.gamescope)
         tmp = cfg_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(tmp, cfg_path)
@@ -111,6 +116,7 @@ def detect_repo_candidates(home: Path | None = None) -> list[Path]:
     base_home = home if home is not None else Path.home()
     candidates = [
         Path.cwd(),
+        base_home / "Games" / "VIctory-xmem",
         base_home / "Git" / "VIctory-xmem",
         base_home / "Git" / "VIctory-xmem-RDNA3",
         base_home / "git" / "VIctory-xmem",

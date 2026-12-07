@@ -6,7 +6,9 @@ Rather than bundling Mesa, vkd3d-proton, Proton, or the Rust toolchain inside th
 
 ## Install or Update
 
-From your VIctory-xmem repository root (works both on a fresh clone and after `git pull`):
+The quickest way is the one-line installer in the main README (`install.sh`), which clones the repository and runs
+`./install-launcher.sh` for you. From an existing VIctory-xmem checkout (works both on a fresh clone and after
+`git pull`):
 
 ```sh
 ./install-launcher.sh
@@ -14,7 +16,7 @@ From your VIctory-xmem repository root (works both on a fresh clone and after `g
 
 - Downloads the prebuilt `xmemlauncher-x86_64.flatpak` bundle (~87 KB) from the [`xmemlauncher-latest` GitHub Release](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/releases/tag/xmemlauncher-latest), verifies its SHA-256 checksum, and installs `io.github.tim_van_oudheusden.Xmemlauncher` (`stable`) for your user.
 - **Only `flatpak` is required** (no `flatpak-builder` and no GNOME SDK — Flatpak automatically fetches the `org.gnome.Platform//51` runtime from Flathub if needed). If offline and `flatpak-builder` is installed, the script falls back to building from source automatically.
-- Cleans up any prior `VictoryLauncher` or legacy `master`-branch Flatpak install automatically so there are no duplicate app-menu entries.
+- Updates an older Xmemlauncher in place with `flatpak install --reinstall` (falling back to uninstall + install), keeping its settings, and removes any prior `VictoryLauncher`, legacy `master`-branch or system-wide install so there are no duplicate app-menu entries. It prints the version it updated from and to.
 - Records your repository folder in `~/.config/xmemlauncher/launcher.json` (preserving/migrating any prior launcher preferences).
 - **Never overwrites, creates, or alters an existing `run.conf`.**
 
@@ -59,11 +61,22 @@ flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher
    - Checks at startup and automatically once every hour (plus a manual **Check Now** button) using read-only `git ls-remote` against your remote tracking branch.
    - Never mutates your working tree or `run.conf`. When behind, offers an optional clean fast-forward pull (`git pull --ff-only`).
 
+7. **Gamescope (`Gamescope`)**
+   - Wraps `./run.sh play` as `gamescope <options> -- bash run.sh play` when switched on. Every gamescope option is a dropdown or switch (window mode, output and game resolution, refresh rate, upscaling filter and sharpness, scaling mode, HDR, adaptive sync, tearing, MangoHud, cursor grab, backend), with presets, an extra-arguments field and a live command preview. Stored in `launcher.json` under `gamescope`; shader translation and warming never use it.
+8. **Crash & Diagnostic Report (`Play & Status`, red card)**
+   - Collects the last session's logs, `run.conf`, readiness, hardware, `vulkaninfo --summary`, kernel GPU messages, recent core dumps, git state and versions into `local/diagnostics/xmem-diagnostic-<UTC>.txt`, with the home folder and user name replaced. Lines that look like errors are listed at the top.
+   - **Report on GitHub** opens a prefilled issue on `lobomfz/VIctory-xmem` and shows the file to attach; the dialog also points to a private message to the maintainers on Fluxer.
+9. **Install Everything From the Launcher**
+   - **Download VIctory xmem…** clones the repository when no checkout is configured.
+   - **Missing Programs** (Prepare & Build) reads setup's `install first:` lines and installs the packages with dnf, apt or pacman through `pkexec`, or inside the selected distrobox with its passwordless `sudo`. The program-to-package table is best-effort per distribution.
+   - **Create a Build Container** makes a Fedora `development` distrobox and switches builds into it.
+   - **Launcher updates**: when the checkout's launcher version is newer than the running one, a banner offers to run `./install-launcher.sh`.
+
 ## Flatpak Permissions
 
 Because Xmemlauncher executes your local repository's build and run scripts on the host rather than bundling the graphics/build stack, its Flatpak manifest requests:
 
-- `--talk-name=org.freedesktop.Flatpak` — runs `./run.sh`, `./build.sh`, `./setup.sh`, `git`, `systemctl --user`, `distrobox`, `vulkaninfo`, and `lspci` on the host via `flatpak-spawn --host` (always using argument lists, never `--watch-bus`).
+- `--talk-name=org.freedesktop.Flatpak` — runs `./run.sh`, `./build.sh`, `./setup.sh`, `git`, `systemctl --user`, `distrobox`, `gamescope`, `pkexec`, `journalctl`, `coredumpctl`, `vulkaninfo`, and `lspci` on the host via `flatpak-spawn --host` (always using argument lists, never `--watch-bus`).
 - `--filesystem=host` — reads/edits `run.conf`, inspects `local/cache/` and `target/`, reads Linux `/sys/class/drm` and `/proc`, and stores launcher-only preferences in `~/.config/xmemlauncher/launcher.json`.
 - `--share=network`, `--socket=wayland`, `--socket=fallback-x11`, `--share=ipc`, `--device=dri` — standard desktop UI and `git ls-remote` update check.
 

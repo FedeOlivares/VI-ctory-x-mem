@@ -1,4 +1,4 @@
-"""Main application window coordinating all 5 launcher pages, background tasks, and timers."""
+"""Main application window coordinating all launcher pages, background tasks, and timers."""
 
 from __future__ import annotations
 
@@ -23,7 +23,28 @@ from victory_launcher.core.commands import (
     run_script_command,
     setup_script_command,
 )
+from victory_launcher.core.diagnostics import (
+    FLUXER_NOTE,
+    DiagnosticReport,
+    build_issue_url,
+    collect_report,
+    report_filename,
+    write_report,
+)
+from victory_launcher.core.gamescope import GamescopeOptions, build_gamescope_argv, describe_command
 from victory_launcher.core.hardware import HardwareProfile
+from victory_launcher.core.install import (
+    clone_command,
+    create_distrobox_command,
+    distrobox_install_command,
+    host_install_command,
+    install_script,
+    is_immutable_os,
+    is_newer,
+    parse_install_first,
+    read_checkout_launcher_version,
+    reinstall_launcher_command,
+)
 from victory_launcher.core.launcher_config import (
     LauncherConfig,
     detect_repo_candidates,
@@ -36,6 +57,7 @@ from victory_launcher.core.updates import UpdateState, UpdateStatus
 from victory_launcher.ui import dialogs
 from victory_launcher.ui.cache_page import CachePage
 from victory_launcher.ui.dashboard_page import DashboardPage
+from victory_launcher.ui.gamescope_page import GamescopePage
 from victory_launcher.ui.hardware_page import HardwarePage
 from victory_launcher.ui.prepare_page import PreparePage
 from victory_launcher.ui.settings_page import SettingsPage
@@ -57,6 +79,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     sidebar: Adw.Sidebar = Gtk.Template.Child()
     dashboard_item: Adw.SidebarItem = Gtk.Template.Child()
     settings_item: Adw.SidebarItem = Gtk.Template.Child()
+    gamescope_item: Adw.SidebarItem = Gtk.Template.Child()
     prepare_item: Adw.SidebarItem = Gtk.Template.Child()
     cache_item: Adw.SidebarItem = Gtk.Template.Child()
     hardware_item: Adw.SidebarItem = Gtk.Template.Child()
@@ -66,9 +89,11 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     host_access_banner: Adw.Banner = Gtk.Template.Child()
     update_banner: Adw.Banner = Gtk.Template.Child()
     hardware_banner: Adw.Banner = Gtk.Template.Child()
+    launcher_update_banner: Adw.Banner = Gtk.Template.Child()
 
     dashboard_slot: Gtk.Box = Gtk.Template.Child()
     settings_slot: Gtk.Box = Gtk.Template.Child()
+    gamescope_slot: Gtk.Box = Gtk.Template.Child()
     prepare_slot: Gtk.Box = Gtk.Template.Child()
     cache_slot: Gtk.Box = Gtk.Template.Child()
     hardware_slot: Gtk.Box = Gtk.Template.Child()
@@ -86,6 +111,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._hw_plan: RecommendationPlan | None = None
         self._update_status: UpdateStatus | None = None
         self._distroboxes: list[str] = []
+        self._gamescope_installed: bool | None = None
+        self._host_os_text = ""
+        self._host_immutable = False
+        self._missing_programs: tuple[list[str], list[str]] = ([], [])
+        self._task_install_first: list[str] = []
+        self._checkout_launcher_version = ""
 
         self._active_task: host.StreamingTask | None = None
         self._queued_steps: list[str] = []
@@ -99,6 +130,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._items = {
             "dashboard": self.dashboard_item,
             "settings": self.settings_item,
+            "gamescope": self.gamescope_item,
             "prepare": self.prepare_item,
             "cache": self.cache_item,
             "hardware": self.hardware_item,
@@ -106,6 +138,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._section_titles = {
             "dashboard": "Play & Status",
             "settings": "Game Settings",
+            "gamescope": "Gamescope",
             "prepare": "Prepare & Build",
             "cache": "Shader & Pipeline Cache",
             "hardware": "Hardware & Tuning",
@@ -124,6 +157,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             on_open_prepare=lambda: self.select_section("prepare"),
             on_quick_step=self._handle_quick_step,
             on_load_last_log=self._load_latest_play_log,
+            on_create_report=self.create_diagnostic_report,
+            on_get_code=self.prompt_clone_repo,
         )
         self._settings = SettingsPage(
             on_save=self._save_run_conf_edits,
@@ -134,7 +169,11 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             on_run_missing=self._run_all_missing_steps,
             on_stop_task=self.stop_active,
             on_build_env_changed=self._on_build_env_changed,
+            on_install_missing=self._install_missing_programs,
+            on_create_distrobox=self._create_distrobox,
         )
+        self._gamescope = GamescopePage(on_changed=self._on_gamescope_changed)
+        self._gamescope.load_options(GamescopeOptions.from_mapping(self._cfg.gamescope))
         self._cache = CachePage(
             on_prune_clicked=self._prompt_prune_caches,
             on_run_shaders=lambda: self._run_prepare_step("shaders"),
@@ -149,6 +188,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
         self.dashboard_slot.append(self._dashboard)
         self.settings_slot.append(self._settings)
+        self.gamescope_slot.append(self._gamescope)
         self.prepare_slot.append(self._prepare)
         self.cache_slot.append(self._cache)
         self.hardware_slot.append(self._hardware)
@@ -171,6 +211,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self.refresh_all()
         self.scan_hardware_async()
         self.detect_build_env_async()
+        self.detect_gamescope_async()
         self.trigger_update_check(silent_if_ok=True)
 
         # Hourly automatic update check + live scope poller.
@@ -197,6 +238,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             ("toggle-play", self._toggle_play_action),
             ("save-settings", self._save_settings_shortcut),
             ("search-settings", self._search_settings_shortcut),
+            ("diagnostic-report", self.create_diagnostic_report),
+            ("report-issue", self._open_issue_page),
         ]
         for name, cb in actions:
             act = Gio.SimpleAction(name=name)
@@ -360,6 +403,10 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
         self._dashboard.update_repo_and_readiness(repo, self._doc, readiness)
         self._prepare.update_readiness(readiness)
+        if self._doc is not None:
+            output, _ = self._doc.effective_value("VICTORY_OUTPUT")
+            self._gamescope.set_game_output(output or "")
+        self._check_launcher_version(repo)
         self._cache.update_status(readiness.binary, cache)
         self._sync_running_ui()
         if self._hw_profile is not None:
@@ -468,6 +515,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self.toast("A game or build task is already running.")
             return
 
+        self._task_install_first = []
         banner = f"\n=== Starting {label} ===\n"
         self._dashboard.append_log(banner)
         self._prepare.append_log(banner)
@@ -484,6 +532,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._sync_running_ui()
 
     def _append_task_output(self, line: str) -> bool:
+        if "install first:" in line:
+            self._task_install_first.append(line)
         self._dashboard.append_log(line)
         self._prepare.append_log(line)
         return GLib.SOURCE_REMOVE
@@ -494,6 +544,20 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._prepare.append_log(footer)
         self._active_task = None
         self._sync_running_ui()
+
+        if self._task_install_first:
+            self._missing_programs = parse_install_first(self._task_install_first)
+            self._task_install_first = []
+            self._show_missing_programs()
+            if code != 0:
+                self.select_section("prepare")
+                self.toast("Setup needs a few programs first — see Missing Programs.")
+                self._queued_steps.clear()
+                self.refresh_all()
+                return GLib.SOURCE_REMOVE
+        elif code == 0 and "Setup" in label:
+            self._missing_programs = ([], [])
+            self._show_missing_programs()
 
         if callable(on_finished):
             on_finished(code)
@@ -515,8 +579,44 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if self._repo is None:
             self.toast("Select your VIctory-xmem repository first.")
             return
-        cmd = run_script_command(self._repo, "play", run_stale=run_stale)
-        self._start_streaming_task("VIctory Play", cmd)
+        wrapper: list[str] = []
+        label = "VIctory Play"
+        opts = self._gamescope.options
+        if opts.enabled:
+            if self._gamescope_installed is False:
+                self.toast("Gamescope is not installed. Install it, or turn it off on the Gamescope page.")
+                return
+            wrapper = self._gamescope_argv()
+            label = "VIctory Play (gamescope)"
+        cmd = run_script_command(self._repo, "play", run_stale=run_stale, wrapper=wrapper)
+        self._start_streaming_task(label, cmd)
+
+    def _gamescope_argv(self) -> list[str]:
+        output = ""
+        if self._doc is not None:
+            output, _ = self._doc.effective_value("VICTORY_OUTPUT")
+        return build_gamescope_argv(self._gamescope.options, game_output=output or "")
+
+    # --- Gamescope ---
+
+    def detect_gamescope_async(self) -> None:
+        def _worker() -> None:
+            installed, version = host.query_gamescope()
+            os_text, immutable = host.query_host_os()
+            GLib.idle_add(self._apply_gamescope_detection, installed, version, os_text, immutable)
+
+        threading.Thread(target=_worker, name="detect-gamescope", daemon=True).start()
+
+    def _apply_gamescope_detection(self, installed: bool, version: str, os_text: str, immutable: bool) -> bool:
+        self._gamescope_installed = installed
+        self._host_os_text = os_text
+        self._host_immutable = is_immutable_os(os_text, immutable)
+        self._gamescope.set_availability(installed, version)
+        return GLib.SOURCE_REMOVE
+
+    def _on_gamescope_changed(self, opts: GamescopeOptions) -> None:
+        self._cfg.gamescope = opts.to_mapping()
+        self._cfg.save()
 
     def stop_active(self) -> None:
         """Stop active game/warm via `systemctl --user stop um-*.scope` + child terminate fallback."""
@@ -791,3 +891,189 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             on_finished=_after_pull,
         )
         return GLib.SOURCE_REMOVE
+
+    # --- Installing Everything From the Launcher ---
+
+    def _install_target(self) -> tuple[str, str]:
+        """("host"|"distrobox"|"", description) for where missing programs get installed."""
+        if self._cfg.use_distrobox_for_build and self._cfg.distrobox_name:
+            return "distrobox", f"inside the “{self._cfg.distrobox_name}” distrobox container"
+        if self._host_immutable:
+            return "", "into a distrobox container (create one under Build Environment first)"
+        return "host", "on this PC with your package manager"
+
+    def _show_missing_programs(self) -> None:
+        programs, modules = self._missing_programs
+        names = [*programs, *modules]
+        _kind, where = self._install_target()
+        self._prepare.show_missing_programs(names, where)
+
+    def _install_missing_programs(self) -> None:
+        programs, modules = self._missing_programs
+        if not programs and not modules:
+            return
+        kind, _where = self._install_target()
+        script = install_script(programs, modules)
+        if kind == "distrobox":
+            cmd = distrobox_install_command(self._cfg.distrobox_name, script)
+        elif kind == "host":
+            cmd = host_install_command(script)
+        else:
+            self.toast("This system is image-based: create a build container first, then install into it.")
+            return
+
+        def _after(code: int) -> None:
+            if code == 0:
+                self._missing_programs = ([], [])
+                self._show_missing_programs()
+                self.toast("Installed. Run Setup again to continue.")
+            else:
+                self.toast(f"Installing exited with code {code} — see the output below.")
+            self.refresh_all()
+
+        self._start_streaming_task("Install Missing Programs", cmd, on_finished=_after)
+
+    def _create_distrobox(self) -> None:
+        def _after(code: int) -> None:
+            if code == 0:
+                self._cfg.distrobox_name = "development"
+                self._cfg.use_distrobox_for_build = True
+                self._cfg.save()
+                self.toast("Created the “development” container. Setup and builds now run inside it.")
+                self._show_missing_programs()
+            else:
+                self.toast(f"distrobox create exited with code {code} — is distrobox installed?")
+            self.detect_build_env_async()
+
+        self._start_streaming_task("Create Build Container", create_distrobox_command(), on_finished=_after)
+
+    def prompt_clone_repo(self) -> None:
+        dialogs.ask_clone_location(self, default_parent=Path.home(), on_confirm=self._clone_repo)
+
+    def _clone_repo(self, parent: Path, name: str) -> None:
+        dest = parent / name
+        if dest.exists() and any(dest.iterdir()):
+            ok, _ = validate_repo_dir(dest)
+            if ok:
+                self.toast("That folder already holds a checkout; using it.")
+                self._set_repo_path(dest)
+            else:
+                self.toast(f"{dest} already exists and is not empty. Pick another name.")
+            return
+        try:
+            cmd = clone_command(parent, name)
+        except ValueError as exc:
+            self.toast(str(exc))
+            return
+
+        def _after(code: int) -> None:
+            if code == 0:
+                self._set_repo_path(dest)
+                self.select_section("prepare")
+            else:
+                self.toast(f"git clone exited with code {code} — see the log.")
+
+        self._start_streaming_task("Download VIctory xmem", cmd, on_finished=_after)
+
+    def _check_launcher_version(self, repo: Path) -> None:
+        version = read_checkout_launcher_version(repo)
+        self._checkout_launcher_version = version
+        newer = is_newer(version, config.VERSION)
+        if newer:
+            self.launcher_update_banner.set_title(
+                f"Xmemlauncher {version} is in your checkout (you run {config.VERSION})."
+            )
+        self.launcher_update_banner.set_revealed(newer)
+
+    @Gtk.Template.Callback()
+    def on_launcher_update_clicked(self, _banner: Adw.Banner) -> None:
+        if self._repo is None:
+            return
+        version = self._checkout_launcher_version
+
+        def _after(code: int) -> None:
+            if code == 0:
+                self.launcher_update_banner.set_revealed(False)
+                self.toast(f"Xmemlauncher {version} is installed. Close and reopen it to use it.")
+            else:
+                self.toast(f"Updating the launcher exited with code {code} — see the log.")
+
+        self._start_streaming_task("Update Xmemlauncher", reinstall_launcher_command(self._repo), on_finished=_after)
+
+    # --- Crash & Diagnostic Report ---
+
+    def _hardware_summary(self) -> list[tuple[str, str]]:
+        hw = self._hw_profile
+        if hw is None:
+            return []
+        return [
+            ("GPU", f"{hw.gpu.model} ({hw.gpu.arch.value}, {hw.gpu.vram_gb_label}, ReBAR {hw.gpu.rebar.value})"),
+            ("CPU", f"{hw.cpu.model} ({hw.cpu.physical_cores}C/{hw.cpu.logical_threads}T)"),
+            ("RAM", hw.ram_gb_label),
+            ("Display", hw.display_resolution or "unknown"),
+        ]
+
+    def create_diagnostic_report(self) -> None:
+        repo = self._repo
+        readiness_lines = (
+            [f"[{item.status.value}] {item.title}: {item.summary}" for item in self._readiness.items]
+            if self._readiness is not None
+            else []
+        )
+        wrapper = ""
+        if self._gamescope.options.enabled:
+            wrapper = describe_command([*self._gamescope_argv(), "./run.sh", "play"])
+        live_log = self._dashboard.get_log_text()
+        hardware = self._hardware_summary()
+        if self._gamescope.options.enabled:
+            hardware.append(("Gamescope", "on"))
+        self._dashboard.set_report_busy(True)
+
+        def _worker() -> None:
+            name = report_filename()
+            try:
+                report = collect_report(
+                    repo,
+                    runner=host.diagnostic_runner,
+                    launcher_version=config.VERSION,
+                    in_flatpak=host.in_flatpak(),
+                    hardware_summary=hardware,
+                    readiness_lines=readiness_lines,
+                    gamescope_command=wrapper,
+                    live_log=live_log,
+                )
+                out_dir = (repo / "local" / "diagnostics") if repo is not None else Path.home()
+                path = write_report(report, out_dir, name)
+                GLib.idle_add(self._after_report, report, path, "")
+            except Exception as exc:  # noqa: BLE001 - surface any failure to the user
+                log.exception("diagnostic report failed")
+                GLib.idle_add(self._after_report, None, None, str(exc))
+
+        threading.Thread(target=_worker, name="diagnostic-report", daemon=True).start()
+
+    def _after_report(self, report: DiagnosticReport | None, path: Path | None, error: str) -> bool:
+        self._dashboard.set_report_busy(False)
+        if report is None or path is None:
+            self.toast(f"Could not create the report: {error}")
+            return GLib.SOURCE_REMOVE
+        text = report.text
+
+        def _copy() -> None:
+            display = Gdk.Display.get_default()
+            if display is not None:
+                display.get_clipboard().set(text)
+
+        dialogs.show_diagnostic_report_dialog(
+            self,
+            report_path=path,
+            issue_url=build_issue_url(report, filename=path.name),
+            highlights=report.highlights,
+            fluxer_note=FLUXER_NOTE,
+            on_copy=_copy,
+        )
+        return GLib.SOURCE_REMOVE
+
+    def _open_issue_page(self) -> None:
+        from victory_launcher.core.diagnostics import ISSUES_NEW_URL
+
+        dialogs.open_uri(self, ISSUES_NEW_URL)
