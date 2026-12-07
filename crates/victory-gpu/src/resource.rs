@@ -1300,6 +1300,7 @@ pub(crate) type Holds = std::sync::Mutex<Option<Held>>;
 #[derive(Clone, Copy)]
 pub(crate) struct Held {
     pub(crate) first: u32,
+    pub(crate) valid_first: u32,
     pub(crate) bytes: u64,
     pub(crate) hash: crate::texture::Digest,
     pub(crate) print: u64,
@@ -1544,6 +1545,16 @@ pub(crate) fn sharpest_mapped_mip(desc: &[u32; 14], address: u64, first: u32) ->
 pub(crate) fn current_base(address: u64, desc: &[u32; 14]) -> Option<u32> {
     let placed = texture_at_made(address, desc)?;
     made_copy(placed.this()).map(|copy| copy.base)
+}
+
+/// Whether a placed texture description is a tiny single-mip placeholder
+/// (`<= 4x4`, 1 mip) that is legitimately all zeros and should upload right away
+/// without waiting in the blank-memory grace window.
+#[cfg(windows)]
+pub(crate) fn placed_is_small_dummy(desc: &[u32; 14]) -> bool {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    d.mip_levels <= 1 && d.width <= 4 && d.height <= 4
 }
 
 /// The bytes of title memory a placed texture with the resource description

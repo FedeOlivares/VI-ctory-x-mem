@@ -61,6 +61,9 @@ pub(crate) struct Staging {
     /// and the bytes of title memory read.
     first: u32,
     level0: u32,
+    /// Mapping-based sharpest valid mip floor (`first_whole_level` / `partly_shown`),
+    /// combined on each detile with [`first_nonzero_mip`] to compute [`Self::valid_first`].
+    pub(crate) partly_first: std::sync::atomic::AtomicU32,
     pub(crate) valid_first: std::sync::atomic::AtomicU32,
     read: usize,
     /// Which host copy it uploads into, and what that is told to hold.
@@ -1380,10 +1383,14 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             PICKING_VALID_FIRST.get()
         } else {
             crate::resource::partly_shown(resource)
-        };
+        }
+        .max(staging.first);
+        staging
+            .partly_first
+            .store(valid, std::sync::atomic::Ordering::Release);
         staging
             .valid_first
-            .store(valid.max(staging.first), std::sync::atomic::Ordering::Release);
+            .store(valid, std::sync::atomic::Ordering::Release);
     }
     {
         let there = match picking {
@@ -1403,6 +1410,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         copy,
         _placed: crate::resource::Placed::for_upload(resource),
         spared: 0,
+        valid: 0,
     });
 }
 
@@ -1629,6 +1637,10 @@ pub(crate) struct PreludeUpload {
     /// lists submitted before its own copied into
     /// ([`PreludeUpload::finish_refresh`], which sets it).
     spared: u64,
+    /// Sharpest valid title mip for this upload (`Staging::valid_first` as read
+    /// in [`PreludeUpload::finish_refresh`]); parts sharper than `valid` are
+    /// skipped so unmapped or all-zero sharper mips never overwrite live VRAM.
+    valid: u32,
 }
 
 impl PreludeUpload {
@@ -1680,6 +1692,11 @@ impl PreludeUpload {
             ledger::filled(&self.staging);
         }
         self.staging.note_held();
+        self.valid = self
+            .staging
+            .valid_first
+            .load(std::sync::atomic::Ordering::Acquire)
+            .max(self.staging.first);
         let levels = self
             .staging
             .dirty_levels
@@ -1689,26 +1706,27 @@ impl PreludeUpload {
         } else {
             levels
         };
-        if self.spared != 0 {
-            let left = (0..parts.min(64))
-                .filter(|&i| self.spared & (1 << i) != 0 && (i >= 32 || levels & (1 << i) != 0))
-                .count();
-            if left != 0 {
-                spared_upload(self, left, parts);
+        if self.spared != 0 || self.valid > self.staging.first {
+            if self.spared != 0 {
+                let left = (0..parts.min(64))
+                    .filter(|&i| {
+                        self.staging.part(i).0 >= self.valid
+                            && self.spared & (1 << i) != 0
+                            && (i >= 32 || levels & (1 << i) != 0)
+                    })
+                    .count();
+                if left != 0 {
+                    spared_upload(self, left, parts);
+                }
             }
-            // Every level that changed is the host's own now.
+            // Every valid level that changed is already the host's own.
             if !(0..parts).any(|i| self.sent(i, levels)) {
                 return None;
             }
         }
-        let valid = self
-            .staging
-            .valid_first
-            .load(std::sync::atomic::Ordering::Acquire)
-            .max(self.staging.first);
         let sharpened = self
             .copy
-            .note_direct_upload(valid, crate::host::submissions().0);
+            .note_direct_upload(self.valid, crate::host::submissions().0);
         // A host copy that took the place of one with fewer levels, or whose
         // uploaded mip range sharpened (e.g. a partly-mapped texture whose
         // sharper mips just arrived): remake slots once this submission runs.
@@ -1723,7 +1741,7 @@ impl PreludeUpload {
     /// Whether [`PreludeUpload::record`] copies the staging buffer's part
     /// `i` for the changed levels `levels` ([`part_sent`]).
     fn sent(&self, i: usize, levels: u32) -> bool {
-        part_sent(i, levels, self.spared)
+        self.staging.part(i).0 >= self.valid && part_sent(i, levels, self.spared)
     }
 
     /// Records `CopyTextureRegion` onto `cmd_list`
@@ -1930,6 +1948,21 @@ impl Staging {
                 }
                 let hash = digest(&tiled[lo..hi]);
                 if level.hash != Some(hash) {
+                    // Skip uploading an all-zero sharpest non-tail mip when
+                    // coarser mips already hold data (newly committed zero pages
+                    // waiting for DirectStorage / CPU streaming).
+                    if i == 0
+                        && self.footprints.len() > 1
+                        && self.layout.mips[self.first as usize].tail.is_none()
+                        && all_zero(&tiled[lo..hi])
+                        && parts[1..self.footprints.len()]
+                            .iter()
+                            .any(|&(plo, phi, _, _)| phi > plo && !all_zero(&tiled[plo..phi]))
+                    {
+                        SHARP_MIP_ZERO_CLAMPED.fetch_add(1, Relaxed);
+                        level.hash = None;
+                        continue;
+                    }
                     if same {
                         level.blind = true;
                         VERSION_COUNTS[2].fetch_add(1, Relaxed);
@@ -1980,7 +2013,7 @@ impl Staging {
 
     /// The title's level and the array slice of the staging buffer's part
     /// `i`.
-    fn part(&self, i: usize) -> (u32, u32) {
+    pub(crate) fn part(&self, i: usize) -> (u32, u32) {
         let mips = self.mips - self.first;
         (self.first + i as u32 % mips, i as u32 / mips)
     }
@@ -1992,9 +2025,14 @@ impl Staging {
             let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
             (last.hash, last.print)
         };
+        let valid_first = self
+            .valid_first
+            .load(std::sync::atomic::Ordering::Acquire)
+            .max(self.first);
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) =
             hash.map(|hash| crate::resource::Held {
                 first: self.first,
+                valid_first,
                 bytes: self.read as u64,
                 hash,
                 print,
@@ -2096,7 +2134,13 @@ impl Staging {
                 if raced_coming(last) {
                     return false;
                 }
-                self.detile(read);
+                let watch_blank = all_zero(read);
+                if watch_blank && crate::watch::queued(start, end) {
+                    last.asked = 0;
+                    crate::descriptor::host::remapped(start, size);
+                    return false;
+                }
+                self.detile_nonblank(read, watch_blank);
                 self.staged
                     .store(true, std::sync::atomic::Ordering::Release);
                 true
@@ -2189,7 +2233,7 @@ impl Staging {
                 if blank {
                     return false;
                 }
-                self.detile(read);
+                self.detile_nonblank(read, false);
                 self.staged
                     .store(true, std::sync::atomic::Ordering::Release);
                 true
@@ -2216,10 +2260,14 @@ impl Staging {
                 if last.hash == Some(hash) {
                     return size;
                 }
+                if blank && crate::watch::queued(start, end) {
+                    crate::descriptor::host::remapped(start, size);
+                    return 0;
+                }
                 last.hash = Some(hash);
                 last.print = print_of(tiled, Some((hash, blank))).0;
                 found_blind();
-                self.detile(tiled);
+                self.detile_nonblank(tiled, blank);
                 self.staged
                     .store(true, std::sync::atomic::Ordering::Release);
                 #[cfg(feature = "diagnostics")]
@@ -2247,7 +2295,11 @@ impl Staging {
         if last.hash == Some(hash) {
             return size;
         }
-        self.detile(tiled);
+        if blank && crate::watch::queued(start, end) {
+            crate::descriptor::host::remapped(start, size);
+            return 0;
+        }
+        self.detile_nonblank(tiled, blank);
         if raced_coming(last) {
             self.dirty
                 .store(false, std::sync::atomic::Ordering::Release);
@@ -2263,11 +2315,30 @@ impl Staging {
         size
     }
 
-    /// Detiles `tiled` (the texture's memory) into the staging buffer.
-    fn detile(&self, tiled: &[u8]) {
-        self.dirty_levels
-            .store(u32::MAX, std::sync::atomic::Ordering::Release);
-        self.dirty.store(true, std::sync::atomic::Ordering::Release);
+    /// Detiles `tiled` (the texture's memory) into the staging buffer, clamping
+    /// `valid_first` past any all-zero sharper non-tail mips when coarser mips
+    /// already hold non-zero pixels (newly committed zero pages waiting for
+    /// DirectStorage / CPU streaming).
+    fn detile_nonblank(&self, tiled: &[u8], whole_blank: bool) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let nonzero = if whole_blank {
+            self.first
+        } else {
+            let nz = first_nonzero_mip(&self.layout, self.first, tiled);
+            if nz > self.first {
+                SHARP_MIP_ZERO_CLAMPED.fetch_add(1, Relaxed);
+            }
+            nz
+        };
+        let floor = self.partly_first.load(Acquire).max(self.first);
+        let valid = floor.max(nonzero);
+        self.valid_first.store(valid, Release);
+        self.detile_from(tiled, valid);
+    }
+
+    /// Detiles `tiled` (the texture's memory) into the staging buffer for all
+    /// subresources whose mip level is at least `from_mip`.
+    fn detile_from(&self, tiled: &[u8], from_mip: u32) {
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -2276,11 +2347,23 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+        let mut mask = 0u32;
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
+            if self.part(i).0 < from_mip {
+                continue;
+            }
             if !self.detile_part(tiled, i, footprint, rows) {
                 return;
             }
+            if i < 32 {
+                mask |= 1u32 << i;
+            }
         }
+        self.dirty_levels.store(
+            if mask == 0 { u32::MAX } else { mask },
+            std::sync::atomic::Ordering::Release,
+        );
+        self.dirty.store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn detile_part(
@@ -2312,6 +2395,128 @@ impl Staging {
         }
         true
     }
+}
+
+/// Uploads whose sharpest non-tail mip(s) read all zeros while coarser mips held
+/// data, clamped to the sharpest non-zero mip so live views never sample black.
+pub(crate) static SHARP_MIP_ZERO_CLAMPED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Sharpest mip level from `first` onward whose bytes in `tiled` are not all
+/// zeros, for a single-slice 2D non-thick multi-mip texture whose `tiled` slice
+/// as a whole is non-zero. Short-circuits on the first non-zero 8-byte word of
+/// `mip[first]` in the common case.
+pub(crate) fn first_nonzero_mip(
+    layout: &victory_formats::texture::Layout,
+    first: u32,
+    tiled: &[u8],
+) -> u32 {
+    if layout.slices != 1
+        || layout.thick
+        || layout.desc.dimension != victory_formats::texture::Dimension::Tex2d
+        || layout.desc.samples != 1
+        || layout.desc.mips <= 1
+    {
+        return first;
+    }
+    let limit = layout.first_tail_mip.min(layout.desc.mips - 1);
+    let mut mip_idx = first;
+    while mip_idx < limit {
+        let Some(mip) = layout.mips.get(mip_idx as usize) else {
+            break;
+        };
+        if mip.tail.is_some() {
+            break;
+        }
+        let lo = mip.offset as usize;
+        let bytes = (u64::from(mip.pitch)
+            * u64::from(mip.rows)
+            * u64::from(layout.desc.element_bytes)) as usize;
+        let hi = lo.saturating_add(bytes).min(tiled.len());
+        if hi <= lo || !all_zero(&tiled[lo..hi]) {
+            return mip_idx;
+        }
+        mip_idx += 1;
+    }
+    mip_idx
+}
+
+/// Fast check for whether committed CPU-accessible memory `[at, at + len)` reads
+/// all zeros. Checks only the first 64 bytes first (short-circuiting in ~50 ns
+/// for >99% of textures whose mip tail starts at offset 0), and only samples the
+/// 3x16 KiB fingerprint windows when the leading 64 bytes are zero.
+pub(crate) fn is_all_zero_quick(at: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let len = len as usize;
+    if crate::um::touches_card(at as usize, len) {
+        return false;
+    }
+    let mut head = [0u8; 64];
+    let head_len = len.min(head.len());
+    crate::host::copy_mapped(head.as_mut_ptr(), at as *const u8, head_len, false);
+    if !all_zero(&head[..head_len]) {
+        return false;
+    }
+    if len <= head.len() {
+        return true;
+    }
+    const WINDOW: usize = 16 << 10;
+    thread_local! {
+        static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    READ.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        if buf.len() < WINDOW {
+            buf.resize(WINDOW, 0);
+        }
+        let mut check = |from: usize, bytes: usize| -> bool {
+            buf[..bytes].fill(0);
+            crate::host::copy_mapped(
+                buf.as_mut_ptr(),
+                (at as usize + from) as *const u8,
+                bytes,
+                false,
+            );
+            all_zero(&buf[..bytes])
+        };
+        if len <= 3 * WINDOW {
+            let mut off = 0;
+            while off < len {
+                let n = (len - off).min(WINDOW);
+                if !check(off, n) {
+                    return false;
+                }
+                off += n;
+            }
+            true
+        } else {
+            check(0, WINDOW)
+                && check((len / 2) & !0xfff, WINDOW)
+                && check(len - WINDOW, WINDOW)
+        }
+    })
+}
+
+/// Sharpest valid mip recorded in `resource`'s last uploaded `Held` snapshot,
+/// or `None` if no upload has been recorded yet.
+pub(crate) fn held_valid_first(resource: This) -> Option<u32> {
+    let copy = crate::resource::made_copy(resource)?;
+    let held = (*copy.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
+    Some(held.valid_first)
+}
+
+/// Whether `view`'s host copy currently clamps out sharper mips (e.g. an
+/// all-zero mip 0 awaiting streaming completion).
+pub(crate) fn view_sharp_clamped(view: &crate::descriptor::View) -> bool {
+    let first = match view {
+        crate::descriptor::View::Placed(_, _, desc) => crate::resource::first_mip(desc),
+        _ => 0,
+    };
+    crate::descriptor::host::shown_copy(view)
+        .and_then(|copy| copy.landed_first_mip())
+        .is_some_and(|landed| landed > first)
 }
 
 /// Lets go of a title texture's staging buffer (lists that recorded an
@@ -2815,6 +3020,7 @@ fn staging(
         mips,
         first,
         level0,
+        partly_first: std::sync::atomic::AtomicU32::new(first),
         valid_first: std::sync::atomic::AtomicU32::new(first),
         read,
         serial: copy.serial,
@@ -3579,5 +3785,46 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+
+    #[test]
+    fn first_nonzero_mip_clamps_zero_sharper_mips_until_filled() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 512,
+            height: 512,
+            depth: 1,
+            mips: 9,
+            element_bytes: 8, // BC1
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle(5),
+        };
+        let layout = Layout::new(&desc).expect("BC1 512x512 layout");
+        assert!(layout.first_tail_mip >= 2);
+        let mut tiled = vec![0u8; layout.size as usize];
+
+        // Non-zero coarse mip tail only (offset 0..alignment) while mips 0..tail are zero.
+        tiled[16] = 0x5A;
+        assert_eq!(
+            super::first_nonzero_mip(&layout, 0, &tiled),
+            layout.first_tail_mip
+        );
+        assert_eq!(
+            super::first_nonzero_mip(&layout, 1, &tiled),
+            layout.first_tail_mip
+        );
+
+        // Once mip 1 receives pixels while mip 0 is still zero, clamp stops at mip 1.
+        let mip1_off = layout.mips[1].offset as usize;
+        tiled[mip1_off + 8] = 0xAB;
+        assert_eq!(super::first_nonzero_mip(&layout, 0, &tiled), 1);
+        assert_eq!(super::first_nonzero_mip(&layout, 1, &tiled), 1);
+
+        // Once mip 0 receives pixels, clamp lifts cleanly to mip 0.
+        let mip0_off = layout.mips[0].offset as usize;
+        tiled[mip0_off + 32] = 0xFF;
+        assert_eq!(super::first_nonzero_mip(&layout, 0, &tiled), 0);
     }
 }

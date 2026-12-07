@@ -2975,6 +2975,59 @@ static COMING_RECENT: Mutex<([(usize, usize, u64); 64], usize)> =
     Mutex::new(([(0, 0, 0); 64], 0));
 static COMING_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+static QUEUED_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static QUEUED_SPANS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Guard held from DirectStorage `Submit` until the request finishes writing
+/// ([`title_memory_queued`]). Blank texture uploads check [`queued`] so they
+/// defer instead of publishing all-zero committed pages while a DirectStorage
+/// read for those pages is still sitting in the queue.
+pub struct Queued(Vec<(usize, usize)>);
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut spans = QUEUED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+        for range in &self.0 {
+            if let Some(pos) = spans.iter().position(|r| r == range) {
+                spans.swap_remove(pos);
+            }
+        }
+        QUEUED_ACTIVE.fetch_sub(self.0.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Marks `ranges` `(at, len)` as queued for a DirectStorage write until the
+/// returned guard is dropped.
+pub fn title_memory_queued(ranges: &[(usize, usize)]) -> Queued {
+    use std::sync::atomic::Ordering;
+    let pages: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.1 > 0)
+        .map(|&(at, len)| (at / PAGE, at.saturating_add(len).div_ceil(PAGE)))
+        .collect();
+    if !pages.is_empty() {
+        let mut spans = QUEUED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+        spans.extend_from_slice(&pages);
+        QUEUED_ACTIVE.fetch_add(pages.len(), Ordering::Release);
+    }
+    Queued(pages)
+}
+
+/// Whether a submitted DirectStorage read is queued or running for any 64 KiB
+/// page of `[start, end)`.
+pub(crate) fn queued(start: usize, end: usize) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if start >= end || QUEUED_ACTIVE.load(Acquire) == 0 {
+        return false;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let spans = QUEUED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    spans.iter().any(|&(f, l)| f < last && l > first)
+}
+
 /// Guard held while DirectStorage is actively writing bytes into title memory
 /// ranges ([`title_memory_coming`]). Texture uploads check [`coming`] /
 /// [`coming_since`] so they never hash, detile, and publish half-written data.
@@ -5772,5 +5825,24 @@ mod rearm_tests {
 
         let after = coming_seq();
         assert!(!coming_since(base, base + PAGE, after));
+    }
+
+    #[test]
+    fn title_memory_queued_tracks_and_releases_pages() {
+        let base = 0x7_2000_0000usize;
+        let other = 0x7_3000_0000usize;
+        assert!(!queued(base, base + PAGE));
+
+        let g1 = title_memory_queued(&[(base, 2 * PAGE)]);
+        assert!(queued(base, base + 4096));
+        assert!(queued(base + PAGE, base + 2 * PAGE));
+        assert!(!queued(other, other + PAGE));
+
+        // Nested/overlapping guard keeps the range active until all guards drop.
+        let g2 = title_memory_queued(&[(base, 2 * PAGE)]);
+        drop(g1);
+        assert!(queued(base, base + PAGE));
+        drop(g2);
+        assert!(!queued(base, base + 2 * PAGE));
     }
 }

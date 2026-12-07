@@ -498,6 +498,8 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+    /// Keeps queued destination pages marked until `execute()` completes.
+    queued: Option<victory_gpu::Queued>,
 }
 
 // SAFETY: as for `Lane`.
@@ -788,7 +790,7 @@ fn cost(request: &Request) -> u64 {
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             IDLE_WORKERS.fetch_add(1, Ordering::Relaxed);
             lanes = scheduler
                 .work
@@ -802,6 +804,7 @@ fn work(scheduler: &'static Scheduler) {
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute(&job.request);
+        let _ = job.queued.take();
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -876,14 +879,16 @@ impl Lanes {
             })
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let staging = {
+            let (_, read) = lane.reads.front()?;
+            staging_bytes(&read.request)
+        };
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (seq, Read { request, note, queued }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -897,6 +902,7 @@ impl Lanes {
             request,
             note,
             staging,
+            queued,
         })
     }
 
@@ -957,6 +963,7 @@ impl Lanes {
             match command {
                 Command::Read(mut read) => {
                     read.note.submitted(&read.request, early);
+                    read.queued = queue_span(&read.request);
                     lane.reads.push_back((seq, read));
                 }
                 Command::Status(status) => {
@@ -1102,11 +1109,37 @@ enum Command {
     Status(Status),
 }
 
+/// Marks a submitted request's destination pages as queued so blank texture
+/// uploads defer until DirectStorage finishes writing them.
+fn queue_span(request: &Request) -> Option<victory_gpu::Queued> {
+    if request.destination.is_null() {
+        return None;
+    }
+    let len = if request.options & (ZLIB | BCPACK) == 0 {
+        request.source_size as usize
+    } else {
+        request.destination_size as usize
+    };
+    if len == 0 {
+        return None;
+    }
+    if request.options & PAGE_DESTINATION == 0 {
+        return Some(victory_gpu::title_memory_queued(&[(
+            request.destination as usize,
+            len,
+        )]));
+    }
+    let offset = (request.page_offset & 0xffff) as usize;
+    let pages = read_list(request.destination.cast(), offset, len);
+    let shown = super::xmem::shown_at(&pages, offset, len);
+    (!shown.is_empty()).then(|| victory_gpu::title_memory_queued(&shown))
+}
+
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
     note: Note,
+    queued: Option<victory_gpu::Queued>,
 }
 
 /// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1351,7 +1384,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    queue(this, Command::Read(Read { request, note, queued: None }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -2310,7 +2343,7 @@ mod tests {
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
         lane.unsubmitted
-            .push(Command::Read(Read { request: r, note }));
+            .push(Command::Read(Read { request: r, note, queued: None }));
     }
 
     #[test]

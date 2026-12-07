@@ -1300,6 +1300,9 @@ struct Waiting {
     /// Looks in a row that found nothing to upload (its memory not mapped,
     /// or no more of it than at the last upload).
     looks: u8,
+    /// Consecutive looks that found committed all-zero memory and deferred
+    /// inside the blank-memory grace window.
+    blank_looks: u8,
     /// Bytes of its memory that were mapped when it was last uploaded
     /// without all of it there; 0: not uploaded yet.
     mapped: u64,
@@ -1497,6 +1500,7 @@ impl TextureQueue {
                 written: frame,
                 write,
                 looks: 0,
+                blank_looks: 0,
                 mapped: 0,
                 checked: (0, 0, 0, 0, 0, None),
                 since,
@@ -1769,11 +1773,37 @@ impl TextureQueue {
         }
     }
 
+    /// Defers a slot whose committed memory currently reads all zeros, polling
+    /// every `step` frames up to `max_looks` times (`u8::MAX` for unlimited
+    /// deferral while a DirectStorage write is queued). Returns `true` if
+    /// deferred, or `false` once the grace window has elapsed.
+    fn defer_blank(
+        &mut self,
+        index: u32,
+        write: u64,
+        frame: u64,
+        step: u64,
+        max_looks: u8,
+    ) -> bool {
+        let Some(w) = self.slots.get(&index) else {
+            return false;
+        };
+        if w.write != write || (max_looks != u8::MAX && w.blank_looks >= max_looks) {
+            return false;
+        }
+        self.edit_wait(index, write, |w| {
+            w.due = frame + step.max(1);
+            if max_looks != u8::MAX {
+                w.blank_looks = w.blank_looks.saturating_add(1);
+            }
+        })
+    }
+
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         self.edit_wait(index, write, |w| {
-            (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            (w.due, w.looks, w.blank_looks, w.mapped) = (due, 0, 0, mapped.max(1));
         });
     }
 
@@ -1794,7 +1824,7 @@ impl TextureQueue {
         watch: Option<u64>,
     ) {
         self.edit_wait(index, write, |w| {
-            (w.due, w.looks, w.mapped) = (due, 1, 0);
+            (w.due, w.looks, w.blank_looks, w.mapped) = (due, 1, 0, 0);
             w.checked = (at.0, at.1, print, looks, uploaded, watch);
         });
     }
@@ -1824,6 +1854,7 @@ impl TextureQueue {
                 written: frame,
                 write,
                 looks: 0,
+                blank_looks: 0,
                 mapped: 0,
                 checked: (0, 0, 0, 0, 0, None),
                 since,
@@ -2821,6 +2852,40 @@ impl HostHeap {
     pub(crate) fn texture_slot_later(&self, index: u32, write: u64, frame: u64, most: u64) -> bool {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         textures.later(index, write, frame, most)
+    }
+
+    /// Defers a slot whose committed memory currently reads all zeros
+    /// ([`TextureQueue::defer_blank`]).
+    pub(crate) fn texture_slot_defer_blank(
+        &self,
+        index: u32,
+        write: u64,
+        frame: u64,
+        step: u64,
+        max_looks: u8,
+    ) -> bool {
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        textures.defer_blank(index, write, frame, step, max_looks)
+    }
+
+    /// Ensures slot `index` shows a safe stand-in while waiting on deferred
+    /// all-zero committed memory: keeps a compatible existing texture view, or
+    /// binds the neutral stand-in once if unmade.
+    pub(crate) fn texture_slot_wait_neutral(&self, index: u32, handle: u64) {
+        let key = record_key(handle);
+        if key == 0 {
+            return;
+        }
+        let Some(shown) = self.made.get(index) else {
+            return;
+        };
+        if shown == key {
+            return;
+        }
+        if shown == 0 && self.kept_in(index).is_some() {
+            return;
+        }
+        let _ = self.show_later(index, handle);
     }
 
     /// See [`TextureQueue::hold`].
@@ -7921,5 +7986,38 @@ mod tests {
         assert_eq!(NULL_NEUTRAL.load(Relaxed), neutral + 2);
         // SAFETY: plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn defer_blank_polls_within_grace_and_releases_after_limit() {
+        let mut q = TextureQueue::default();
+        q.written(7, 10, 10, false);
+        let due = q.due(10, 8);
+        assert_eq!(due.len(), 1);
+        let (slot, write) = due[0];
+        assert_eq!(slot, 7);
+
+        // Two polls inside a 2-look grace window advance due by 2 frames each.
+        assert!(q.defer_blank(slot, write, 10, 2, 2));
+        assert!(q.due(11, 8).is_empty());
+        assert_eq!(q.due(12, 8), vec![(7, write)]);
+
+        assert!(q.defer_blank(slot, write, 12, 2, 2));
+        assert!(q.due(13, 8).is_empty());
+        assert_eq!(q.due(14, 8), vec![(7, write)]);
+
+        // Third look expires the grace window so genuinely blank textures upload.
+        assert!(!q.defer_blank(slot, write, 14, 2, 2));
+
+        // Unlimited deferral (u8::MAX, queued DirectStorage) keeps deferring
+        // without consuming the grace counter.
+        assert!(q.defer_blank(slot, write, 14, 2, u8::MAX));
+        assert_eq!(q.due(16, 8), vec![(7, write)]);
+
+        // A remap/stream_completed (`changed`) resets blank_looks cleanly.
+        q.changed(slot, 16, 17);
+        let (_, write2) = q.due(17, 8)[0];
+        assert!(q.defer_blank(slot, write2, 17, 2, 1));
+        assert!(!q.defer_blank(slot, write2, 19, 2, 1));
     }
 }

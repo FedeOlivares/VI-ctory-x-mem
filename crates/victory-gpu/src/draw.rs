@@ -1060,9 +1060,19 @@ const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 /// it. A look reads 48 KiB.
 const BLANK_RECHECK_FRAMES: u64 = 8;
 
+/// How many 2-frame polls a non-dummy placed texture whose committed memory
+/// reads all zeros waits before uploading zeros (~32 frames ≈ 0.9 s at 30–35
+/// fps): covers title CPU decompression / streaming fill latency while letting
+/// genuinely blank masks and emissive maps upload promptly afterwards.
+const BLANK_GRACE_LOOKS: u8 = 16;
+
 /// Since the start: whole uploads of textures picked by index from memory
 /// that read all zeros, and of those found filled by a later look.
 pub(crate) static HEAP_TEXTURES_BLANK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Since the start: placed texture slots deferred because committed memory read
+/// all zeros while awaiting DirectStorage or CPU streaming fill.
+pub(crate) static HEAP_TEXTURES_BLANK_DEFERRED: AtomicU64 = AtomicU64::new(0);
 
 /// Since the last frame line, looks at uploaded textures picked by index:
 /// those that found the memory as it was, those that found it changed with
@@ -4275,10 +4285,10 @@ impl State {
                     && prior.is_some_and(|since| since != 0)
                     && !notified
                     && !(frame + u64::from(index)).is_multiple_of(120);
-                let (same, blank) = if trusted {
-                    (true, false)
+                let (same, blank, sharp_clamped) = if trusted {
+                    (true, false, false)
                 } else if notified {
-                    (false, false)
+                    (false, false, false)
                 } else {
                     if !baking && crate::um::is_moving(at as usize, len as usize) {
                         host.texture_slot_recheck(
@@ -4339,7 +4349,9 @@ impl State {
                     if !filled {
                         HEAP_TEXTURES_RECHECKED[3].fetch_add(1, Ordering::Relaxed);
                     }
-                    (now == print && filled, blank)
+                    let sharp_clamped =
+                        view.as_ref().is_some_and(crate::texture::view_sharp_clamped);
+                    (now == print && filled, blank, sharp_clamped)
                 };
                 if same {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
@@ -4354,8 +4366,9 @@ impl State {
                     // the later looks instead.
                     let watch = watch.filter(|&since| since != 0);
                     match (watch, RECHECK_FRAMES.get(usize::from(looks) + 1)) {
-                        (None, _) if blank => {
-                            let wait = BLANK_RECHECK_FRAMES << looks.min(3);
+                        (None, _) if blank || sharp_clamped => {
+                            let base = if sharp_clamped { 4 } else { BLANK_RECHECK_FRAMES };
+                            let wait = base << looks.min(3);
                             host.texture_slot_recheck(
                                 index,
                                 write,
@@ -4496,6 +4509,23 @@ impl State {
                         }
                     }
                 } else {
+                    if !baking
+                        && !crate::resource::placed_is_small_dummy(&resource)
+                        && crate::texture::is_all_zero_quick(address, len)
+                    {
+                        let queued = crate::watch::queued(
+                            address as usize,
+                            address.saturating_add(len) as usize,
+                        );
+                        let max_looks = if queued { u8::MAX } else { BLANK_GRACE_LOOKS };
+                        if host.texture_slot_defer_blank(index, write, frame, 2, max_looks) {
+                            HEAP_TEXTURES_BLANK_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                            if let Some(handle) = heap.handle(index) {
+                                host.texture_slot_wait_neutral(index, handle);
+                            }
+                            continue;
+                        }
+                    }
                     placed_clamp = Some((address, 0));
                     if let Some(known) = crate::resource::placed_known(address, &resource) {
                         // Clear `shown` so the upcoming whole-texture upload can
@@ -4674,11 +4704,14 @@ impl State {
                 }
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 let ahead_pending = crate::texture::ahead::pending(resource);
+                let held_valid = crate::texture::held_valid_first(resource)
+                    .unwrap_or(first)
+                    .max(first);
                 if partly.is_none()
                     && !ahead_pending
                     && let Some(copy) = crate::resource::made_copy(resource)
                     && copy.is_title_filled()
-                    && copy.note_direct_upload(first, crate::host::submissions().0)
+                    && copy.note_direct_upload(held_valid, crate::host::submissions().0)
                     && let Some((memory, _)) = crate::resource::texture_memory(resource)
                 {
                     crate::descriptor::host::levels_changed_after(memory as u64);

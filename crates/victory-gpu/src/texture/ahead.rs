@@ -177,10 +177,13 @@ fn claim(resource: This, first: u32, there: u64, valid_first: u32) -> Option<Tak
             .store(NONE, std::sync::atomic::Ordering::Release);
         return turned_down(7);
     }
-    staging.valid_first.store(
-        valid_first.max(staging.first),
-        std::sync::atomic::Ordering::Release,
-    );
+    let valid = valid_first.max(staging.first);
+    staging
+        .partly_first
+        .store(valid, std::sync::atomic::Ordering::Release);
+    staging
+        .valid_first
+        .store(valid, std::sync::atomic::Ordering::Release);
     staging.expected.store(
         if there == u64::MAX {
             super::mapped_bytes(staging.memory, staging.read)
@@ -500,7 +503,14 @@ impl Job {
     /// `list` is an open copy list, and the job lives until it has run.
     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
         let (s, texture) = (&self.staging, &self.copy.texture);
+        let valid = s
+            .valid_first
+            .load(std::sync::atomic::Ordering::Acquire)
+            .max(s.first);
         for (i, footprint) in s.footprints.iter().enumerate() {
+            if s.part(i).0 < valid {
+                continue;
+            }
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
