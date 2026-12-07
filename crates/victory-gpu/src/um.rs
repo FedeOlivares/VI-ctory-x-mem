@@ -264,10 +264,26 @@ static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
 /// CPU windows `[start, end)` of non-paged contiguous VRAM pools so
 /// [`window_on_card`] sees them even though `residency` only tracks paged pools.
 static STATIC_CARD_WINDOWS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// Mirror of `State::spans` so [`reach`] on command-list recording threads
+/// reads registered spans without contending on `um.state()`.
+static SPANS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
 
 /// VRAM headroom kept free for dynamic paged pools before static write-combined
 /// pools are pinned as contiguous non-paged VRAM (2 MiB huge pages).
 const STATIC_CARD_HEADROOM: u64 = 2 << 30;
+
+/// Whether dynamic 64 KiB page residency migration is enabled (`VICTORY_PAGES=1`).
+/// Off by default outside tests: static write-combined pools (`1w`/`5w`) stay on
+/// contiguous 2 MiB VRAM via `VICTORY_STATIC_VRAM`, while keeping physical pools
+/// contiguous eliminates `anchor_va` GPU stalls, CPU `touch_wait` stalls, and
+/// 64 KiB page-table fragmentation.
+pub(super) fn pages_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_PAGES") {
+        Some(v) => v != "0",
+        None => cfg!(test),
+    })
+}
 
 fn static_vram_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -811,6 +827,18 @@ fn get() -> Option<&'static Um> {
     UM.get_or_init(load).as_ref()
 }
 
+pub(crate) fn active() -> bool {
+    get().is_some()
+}
+
+/// Whether any 64 KiB page in `[at, at + len)` is currently undergoing a
+/// residency whole move (`MOVING`): allows non-critical passes like
+/// `heap_textures` to defer a slot for one frame rather than blocking a
+/// command-recording thread on `touch_wait`.
+pub(crate) fn is_moving(at: usize, len: usize) -> bool {
+    lazy::any_moving(at, len) || residency::any_moving(at, len)
+}
+
 impl Um {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -972,7 +1000,7 @@ impl Um {
     fn paging(&self) -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            if std::env::var_os("VICTORY_PAGES").is_some_and(|v| v == "0") {
+            if !pages_requested() {
                 tracing::info!("unified memory: VICTORY_PAGES=0, each pool stays where it starts");
                 return false;
             }
@@ -1343,7 +1371,14 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
     } else if paged && residency::takes(id, bytes) {
         residency::opened(id, window, bytes, vram, combined);
     }
-    lazy::pool_opened_grain(id, window, bytes, if is_demand { demand::CHUNK_2M } else { K64 });
+    lazy::pool_opened_grain(
+        id,
+        memory,
+        paged,
+        window,
+        bytes,
+        if is_demand { demand::CHUNK_2M } else { K64 },
+    );
     tracing::debug!(
         id,
         kb = bytes >> 10,
@@ -1409,7 +1444,7 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
                 um.paged_gone(old);
                 drop(closed);
                 static_window_add(window, bytes as usize);
-                lazy::pool_opened(id as usize, window, bytes);
+                lazy::pool_opened(id as usize, memory, false, window, bytes);
                 tracing::info!(
                     id,
                     mb = bytes >> 20,
@@ -1446,6 +1481,7 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
             return None;
         };
         let old = std::mem::replace(&mut pool.window, window);
+        let memory = pool.memory;
         pool.card = true;
         drop(state);
         STATS[0].fetch_sub(bytes, Ordering::Relaxed);
@@ -1458,7 +1494,7 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
         if tracked {
             residency::opened(id as usize, window, bytes, true, true);
         }
-        lazy::pool_opened(id as usize, window, bytes);
+        lazy::pool_opened(id as usize, memory, true, window, bytes);
         tracing::info!(
             id,
             mb = bytes >> 20,
@@ -1477,7 +1513,7 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
     unsafe { (um.free)(um.device, old, std::ptr::null()) };
     drop(closed);
     static_window_add(window, bytes as usize);
-    lazy::pool_opened(id as usize, window, bytes);
+    lazy::pool_opened(id as usize, memory, false, window, bytes);
     tracing::info!(
         id,
         mb = bytes >> 20,
@@ -1514,6 +1550,13 @@ pub fn alias(id: u32, offset: u64, len: usize, at: usize) -> bool {
     shown
 }
 
+fn close_pools(um: &Um, gone: Vec<(usize, Pool)>) {
+    for (id, pool) in gone {
+        let _closed = lazy::pool_closing(id);
+        um.free_pool(&pool, id);
+    }
+}
+
 fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
     let Some(um) = get() else {
         return false;
@@ -1529,10 +1572,20 @@ fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
     let vram = pool.vram;
     let paged = pool.paged;
     let is_demand = pool.demand;
-    forget(um, &mut state, at, len);
+    // Per-page hold serialized against residency moves/replicas without
+    // requiring residency to hold `um.state()` across slow driver calls.
+    let _alias_hold = if paged && !is_demand {
+        residency::alias_begin(id as usize, offset, len, protection & READ_WRITE != 0)
+    } else {
+        residency::WindowHold::empty()
+    };
+    let gone = forget(&mut state, at, len);
     state.touched(at, len);
     let shown = um.show_as(from, offset, len, at, protection);
     if !shown {
+        drop(_alias_hold);
+        drop(state);
+        close_pools(um, gone);
         crate::texture::ledger::hidden(at, len);
         return false;
     }
@@ -1569,10 +1622,14 @@ fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
         }
     }
     STATS[2].fetch_add(1, Ordering::Relaxed);
+    drop(_alias_hold);
+    drop(state);
+    close_pools(um, gone);
     true
 }
 
-fn forget(um: &Um, state: &mut State, at: usize, len: usize) {
+fn forget(state: &mut State, at: usize, len: usize) -> Vec<(usize, Pool)> {
+    let mut closed = Vec::new();
     let end = at + len;
     let first = state
         .views
@@ -1623,14 +1680,13 @@ fn forget(um: &Um, state: &mut State, at: usize, len: usize) {
             card(pool);
         }
         pool.views = pool.views + pieces - 1;
-        if pool.dead && pool.views == 0 {
-            let gone = state.pools[id as usize].take();
-            let _closed = lazy::pool_closing(id as usize);
-            if let Some(pool) = gone {
-                um.free_pool(&pool, id as usize);
-            }
+        if pool.dead && pool.views == 0
+            && let Some(pool) = state.pools[id as usize].take()
+        {
+            closed.push((id as usize, pool));
         }
     }
+    closed
 }
 
 pub fn unalias(at: usize, len: usize) -> bool {
@@ -1640,7 +1696,9 @@ pub fn unalias(at: usize, len: usize) -> bool {
     let mut state = um.state();
     state.touched(at, len);
     let done = um.hide(at, len);
-    forget(um, &mut state, at, len);
+    let gone = forget(&mut state, at, len);
+    drop(state);
+    close_pools(um, gone);
     crate::texture::ledger::hidden(at, len);
     STATS[3].fetch_add(1, Ordering::Relaxed);
     done
@@ -1676,6 +1734,7 @@ pub fn span(at: usize, len: usize) {
     };
     let mut state = um.state();
     state.spans.insert(at, len);
+    SPANS.write().unwrap_or_else(|e| e.into_inner()).insert(at, len);
     recover(&state, at, len);
     drop(state);
     lazy::span_added(at, len);
@@ -1697,6 +1756,7 @@ pub fn span_gone(at: usize) {
         gone = len;
     }
     if let Some(len) = state.spans.remove(&at) {
+        SPANS.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
         recover(&state, at, len);
         gone = gone.max(len);
     }
@@ -1830,6 +1890,14 @@ pub(crate) fn blind(start: usize, end: usize) -> bool {
     start < end && marked(&SHOWN, start, end - start).any(|shown| shown)
 }
 
+/// Whether RADV's `RADV_VUM_AUDIT=1` mode is active. When false (the normal
+/// `um->keep` path), `lazy::unbind` and `HIDDEN` binds perform zero GPUVM PTE
+/// updates, leaving existing `um->shown` mappings untouched.
+pub(crate) fn audit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RADV_VUM_AUDIT").is_some_and(|v| v == "1"))
+}
+
 fn covered(state: &State, start: usize, end: usize) -> bool {
     if start < SPACE.0 || end > SPACE.1 || state.views.is_empty() {
         return false;
@@ -1845,15 +1913,12 @@ fn covered(state: &State, start: usize, end: usize) -> bool {
 }
 
 pub(crate) fn reach(at: u64) -> u64 {
-    let Some(um) = get() else {
-        return 0;
-    };
-    let state = um.state();
-    if state.mirrors.is_empty() {
+    if MIRRORED.load(Ordering::Acquire) == 0 {
         return 0;
     }
+    let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
     let mut end = at as usize;
-    while let Some((&base, &len)) = state.spans.range(..=end).next_back() {
+    while let Some((&base, &len)) = spans.range(..=end).next_back() {
         if end >= base + len {
             break;
         }

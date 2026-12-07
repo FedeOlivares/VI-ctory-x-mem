@@ -961,6 +961,7 @@ impl Spans {
                 return stale;
             }
             if let Some((old_end, slots)) = self.by_start.remove(&at) {
+                crate::um::lazy::tex_span(at, old_end, false);
                 // The first of them are said with both spans, to tell a
                 // replacement from a neighbour in one launch's log.
                 static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -983,7 +984,10 @@ impl Spans {
         }
         self.by_start
             .entry(start)
-            .or_insert_with(|| (end, Default::default()))
+            .or_insert_with(|| {
+                crate::um::lazy::tex_span(start, end, true);
+                (end, Default::default())
+            })
             .1
             .insert(index);
         self.by_slot.insert(index, start);
@@ -1044,8 +1048,10 @@ impl Spans {
         };
         if let Some(span) = self.by_start.get_mut(&start) {
             span.1.remove(&index);
-            if span.1.is_empty() {
-                self.by_start.remove(&start);
+            if span.1.is_empty()
+                && let Some((old_end, _)) = self.by_start.remove(&start)
+            {
+                crate::um::lazy::tex_span(start, old_end, false);
             }
         }
     }
@@ -1084,6 +1090,14 @@ impl Spans {
             .flat_map(|span| span.1.iter().copied())
             .filter(|&slot| self.reaches(slot, start))
             .collect()
+    }
+}
+
+impl Drop for Spans {
+    fn drop(&mut self) {
+        for (&start, &(end, _)) in &self.by_start {
+            crate::um::lazy::tex_span(start, end, false);
+        }
     }
 }
 
@@ -1195,6 +1209,44 @@ pub(crate) fn remapped(at: usize, len: usize) {
         ranges.clear();
     }
     ranges.push((start, end));
+}
+
+pub(crate) fn remapped_batch(batch: &[(usize, usize)]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const MOST: usize = 1 << 15;
+    if batch.is_empty() {
+        return;
+    }
+    let lo = SPANNED[0].load(Relaxed);
+    let hi = SPANNED[1].load(Relaxed);
+    let any = batch.iter().any(|&(at, len)| {
+        len != 0 && (at.saturating_add(len) as u64) > lo && (at as u64) < hi
+    });
+    if !any {
+        return;
+    }
+    let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    for &(at, len) in batch {
+        if len == 0 {
+            continue;
+        }
+        let (start, end) = (at as u64, at.saturating_add(len) as u64);
+        if end <= lo || start >= hi {
+            continue;
+        }
+        STALE[1].fetch_add(1, Relaxed);
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            continue;
+        }
+        if ranges.len() >= MOST {
+            STALE[2].fetch_add(ranges.len() as u64, Relaxed);
+            ranges.clear();
+        }
+        ranges.push((start, end));
+    }
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -3146,6 +3198,31 @@ impl HostHeap {
         true
     }
 
+    /// [`HostHeap::texture_slot_flip`] for a texture whose upload `job` runs on
+    /// the async copy queue: keeps showing the earlier view until `job` lands,
+    /// then flips the slot to `handle`.
+    pub(crate) fn texture_slot_flip_ahead(
+        &self,
+        job: &crate::texture::ahead::Job,
+        index: u32,
+        handle: u64,
+    ) {
+        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let asked = crate::host::now_ms();
+        job.then(move || {
+            let flip = Flip {
+                after: 0,
+                heap,
+                index,
+                handle,
+                key,
+                late: None,
+                asked,
+            };
+            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+        });
+    }
+
     /// [`HostHeap::texture_slot_show_after`] of a texture whose upload `job`
     /// makes: shown when that has run.
     pub(crate) fn texture_slot_show_ahead(
@@ -4018,6 +4095,24 @@ impl HostHeap {
         {
             return Some(view);
         }
+        // Pre-materialize missing texture host copies OUTSIDE `self.made.lock(index)`
+        // so slow Vulkan pool/committed resource allocations (up to 40-58 ms) never
+        // block unrelated slots sharing this stripe lock. Keeping `_premade` alive on
+        // the stack prevents the sweep from evicting it before `make_descriptor`.
+        let _premade = if for_draw && tag == VIEW_TAG {
+            match view_at(i, generation) {
+                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => {
+                    let target = r as crate::object::This;
+                    let view_r = crate::resource::direct_alias_of(target).unwrap_or(target);
+                    crate::resource::host_waits(view_r)
+                        .then(|| crate::resource::host_copy(view_r))
+                        .flatten()
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let waited = crate::clock::Instant::now();
         let held = self.made.lock(index);
         crate::texture::action_memory::LOCK_WAIT_LONGEST_US[1].fetch_max(
@@ -4055,9 +4150,7 @@ impl HostHeap {
             } else {
                 view.waiting_texture()
             };
-            if let Some(texture) = waiting {
-                super::wait_for(texture, handle);
-            }
+            let eager_make = waiting.and_then(|texture| super::wait_for(texture, handle));
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
@@ -4071,6 +4164,9 @@ impl HostHeap {
                 if kin == Kin::Same {
                     KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     drop(held);
+                    if let Some(t) = eager_make {
+                        let _ = crate::resource::host_copy(t);
+                    }
                     self.unmake_stale(index, stale);
                     return Some(view);
                 }
@@ -4081,6 +4177,9 @@ impl HostHeap {
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
+                        if let Some(t) = eager_make {
+                            let _ = crate::resource::host_copy(t);
+                        }
                         self.unmake_stale(index, stale);
                         return Some(view);
                     }
@@ -4174,6 +4273,9 @@ impl HostHeap {
             self.keep(index, kept.flatten());
             self.quick_is(index, if skip || unmade { 0 } else { key });
             drop(held);
+            if let Some(t) = eager_make {
+                let _ = crate::resource::host_copy(t);
+            }
             self.unmake_stale(index, stale);
         } else {
             self.quick_is(index, key);

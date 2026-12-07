@@ -746,7 +746,11 @@ pub(super) fn record_sized(
             ]),
             Around::Named(precise, stages) => {
                 if stages != 0 {
-                    crate::waits::record(precise, &crate::waits::after(stages));
+                    crate::waits::record_buffer(
+                        precise,
+                        dst,
+                        &crate::waits::after_scoped(stages, crate::waits::COMPUTE, true),
+                    );
                 }
             }
         }
@@ -776,8 +780,9 @@ pub(super) fn record_sized(
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
             )]),
-            Around::Named(precise, _) => crate::waits::record(
+            Around::Named(precise, _) => crate::waits::record_buffer(
                 precise,
+                dst,
                 if renew.is_some() {
                     &crate::waits::CLAMPED_RENEWED
                 } else {

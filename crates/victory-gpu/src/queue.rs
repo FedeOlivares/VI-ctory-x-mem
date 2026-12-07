@@ -664,6 +664,7 @@ extern "system" fn copy_page_mappings(
     });
     let mut ok = true;
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
+    let mut tiled_marks: Vec<(u64, u64, bool)> = Vec::new();
     let mut map = |to: u64, from: u64, len: u64| {
         gathered.push((to, from, len));
         true
@@ -680,9 +681,22 @@ extern "system" fn copy_page_mappings(
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
             ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
+                0 if inside(r.count) => {
+                    tiled_marks.push((at, len, false));
+                    map(at, source, len)
+                }
+                1 if inside(1) => {
+                    // `r.kind == 1` (`REUSE_SINGLE_TILE`) fills tiled-texture
+                    // reservations with one repeated constant dummy/tail tile
+                    // page — never a GPU shader buffer, and uncoalescable in
+                    // RADV (`r.count` separate 64 KiB `GEM_VA` ops if `SEEN`).
+                    tiled_marks.push((at, len, true));
+                    (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE))
+                }
+                2 => {
+                    tiled_marks.push((at, len, false));
+                    map(at, 0, len)
+                }
                 3 => true,
                 _ => false,
             };
@@ -695,11 +709,34 @@ extern "system" fn copy_page_mappings(
             tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed")
         });
     }
+    for (to, len, tiled) in tiled_marks {
+        crate::um::lazy::tiled_pages(to as usize, len as usize, tiled);
+    }
+    let targets: Vec<(u64, u64, bool)> = gathered
+        .iter()
+        .map(|&(to, from, len)| (to, len, from == 0))
+        .collect();
     let planned = plan(&gathered);
     let apply: Box<dyn FnOnce() + Send> = Box::new(move || {
-        let done = match crate::host::host() {
-            Some(host) => host.queue_drained(planned),
-            None => planned(),
+        // Only drain vkd3d's command-queue submission thread when the driver
+        // will actually modify a GPU PTE already shown to in-flight work.
+        // With `um->keep && !um->audit` (normal play), unmaps (`from == 0`)
+        // and `HIDDEN` tiled-texture binds leave `um->shown` untouched and
+        // perform zero GPUVM updates.
+        let audit = crate::um::audit();
+        let needs_drain = targets.iter().any(|&(to, len, unmap)| {
+            if audit {
+                unmap || crate::um::blind(to as usize, (to + len) as usize)
+            } else {
+                !unmap
+                    && crate::um::lazy::will_show(to as usize, len as usize)
+                    && crate::um::blind(to as usize, (to + len) as usize)
+            }
+        });
+        let run = || crate::um::lazy::with_tiled_mapping(planned);
+        let done = match crate::host::host().filter(|_| needs_drain) {
+            Some(host) => host.queue_drained(run),
+            None => run(),
         };
         if !done {
             static ONCE: std::sync::Once = std::sync::Once::new();

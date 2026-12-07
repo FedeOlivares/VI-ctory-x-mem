@@ -137,6 +137,15 @@ if [ "${VICTORY_DSP_DUMP:-}" = 1 ]; then mkdir -p "$root/local/dsp"; export VICT
 # on the card and the picture flickers less (RESEARCH-FRAME-RATE-HOST.md (in the history, commit 71955de),
 # section 3.3).
 if [ "${NOSAM:-0}" = 1 ]; then export RADV_PERFTEST="${RADV_PERFTEST:+$RADV_PERFTEST,}nosam"; fi
+# Skip redundant GPU FillBuffer zero-clears on DENY_BUFFERS texture pool heaps
+# (every sampled texture is filled before its descriptor slot flips to it),
+# reducing cross-queue semaphore waits and memory_transfers.mutex contention.
+if [ "${VICTORY_SKIP_IMAGE_HEAP_CLEAR:-1}" != 0 ]; then
+  case ",${VKD3D_CONFIG:-}," in
+    *,memory_allocator_skip_image_heap_clear,*) ;;
+    *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}memory_allocator_skip_image_heap_clear" ;;
+  esac
+fi
 if [ "$mode" = play ] && [ -n "${VICTORY_BENCH_ROUTE:-}" ]; then
   route=${VICTORY_BENCH_ROUTE}
   route=${route#"${route%%[![:space:]]*}"}

@@ -173,6 +173,7 @@ fn run() {
                 };
                 rider.list.close();
                 if rider.list.has_steps() {
+                    rider.list.pre_refresh_textures();
                     READY
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())

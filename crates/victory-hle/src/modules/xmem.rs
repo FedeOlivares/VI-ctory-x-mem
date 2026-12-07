@@ -1184,7 +1184,7 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bo
 }
 
 /// Pages changed under the locks at once.
-const GROUP: usize = 64;
+const GROUP: usize = 256;
 
 /// A page of address space to unmap and, with a slice, map anew.
 struct Op {

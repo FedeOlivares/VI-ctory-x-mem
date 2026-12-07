@@ -1968,6 +1968,17 @@ impl Staging {
         preparing[3].fetch_add(read as u64, Relaxed);
     }
 
+    /// Like [`Staging::refresh`], called on the background `texture pass`
+    /// thread ahead of submission so `victory-submit` does not pay the detile
+    /// cost; records bytes without touching `PREPARING[2]` (which
+    /// `Batch::refresh_spans` deltas on `victory-submit`).
+    pub(crate) fn refresh_background(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _texture = crate::timeline::span("a texture's background refresh");
+        let read = self.refresh_now();
+        crate::host::PREPARING[3].fetch_add(read as u64, Relaxed);
+    }
+
     /// Returns the bytes of title memory read.
     fn refresh_now(&self) -> usize {
         let whole = crate::clock::Instant::now();
@@ -2671,15 +2682,18 @@ fn staging(
     first: u32,
 ) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
-    // Asked before the table is locked: the sweep lets go of a staging
-    // buffer with its texture's host side locked, in that order.
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
-    if let Some(s) = map.get(&(resource as usize))
-        && s.first <= first.max(copy.base)
-        && s.serial == copy.serial
+    // Fast-path hit check under STAGING, then drop the lock before computing
+    // footprints and allocating a host staging buffer / pool block (which can
+    // take 15-27 ms in Wine/vkd3d/RADV and previously stalled `unstage` under
+    // `TEXTURES.read()` in the sweep, cascading into `Drop for Resource`).
     {
-        return Some(s.clone());
+        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = map.as_ref().and_then(|m| m.get(&(resource as usize)))
+            && s.first <= first.max(copy.base)
+            && s.serial == copy.serial
+        {
+            return Some(s.clone());
+        }
     }
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
@@ -2771,8 +2785,23 @@ fn staging(
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
     });
-    map.insert(resource as usize, s.clone());
-    Some(s)
+    let (chosen, retired) = {
+        let mut guard = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        if let Some(existing) = map.get(&(resource as usize))
+            && existing.first <= first
+            && existing.serial == copy.serial
+        {
+            (existing.clone(), Some(s))
+        } else {
+            let prev = map.insert(resource as usize, s.clone());
+            (s, prev)
+        }
+    };
+    if let Some(old) = retired {
+        crate::host::retire(old);
+    }
+    Some(chosen)
 }
 
 #[cfg(test)]

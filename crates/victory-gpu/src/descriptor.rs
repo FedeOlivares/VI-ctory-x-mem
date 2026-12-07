@@ -769,11 +769,17 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+/// If canonical record `key` is an inline `PLACED` view, returns its base address.
+#[cfg(any(windows, test))]
+pub(crate) fn placed_key_start(key: u64) -> Option<u64> {
+    let kind = ((key >> 32) as u32) >> KIND_SHIFT;
+    (kind == PLACED).then_some(key & ((1u64 << PLACED_ADDRESS_BITS) - 1))
+}
+
 /// Whether canonical record `key` is an inline `PLACED` view at `address`.
 #[cfg(any(windows, test))]
 pub(crate) fn is_placed_key_at(key: u64, address: u64) -> bool {
-    let kind = ((key >> 32) as u32) >> KIND_SHIFT;
-    kind == PLACED && (key & ((1u64 << PLACED_ADDRESS_BITS) - 1)) == address
+    placed_key_start(key) == Some(address)
 }
 
 impl Views {
@@ -1106,32 +1112,48 @@ pub(crate) fn take_replaced_textures() -> Vec<(usize, u64, bool)> {
 pub(crate) static REPLACED_TEXTURES_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Refreshes (`remake == true`) or invalidates (`remake == false`) every
-/// already-mirrored host descriptor slot for `resource` (canonical object
-/// views and placed views at `start`) after its host allocation changed.
+/// already-mirrored host descriptor slot for a batch of replaced textures
+/// (canonical object views and placed views at `start`), acquiring `VIEWS`
+/// and queuing `host::moved` once for the batch.
 ///
-/// Callers must NOT hold `resource`'s `made` lock or any `HostHeap` slot lock.
+/// Callers must NOT hold any texture's `made` lock or any `HostHeap` slot lock.
 #[cfg(windows)]
-fn texture_replaced(resource: usize, start: u64, remake: bool) {
-    let entries: Vec<(u32, u32)> = {
+fn textures_replaced(batch: Vec<(usize, u64, bool)>) {
+    if batch.is_empty() {
+        return;
+    }
+    let resolved: Vec<(usize, u64, bool, Vec<(u32, u32)>)> = {
         let views = views_read();
-        views
-            .by_resource
-            .get(&resource)
+        batch
             .into_iter()
-            .flatten()
-            .filter_map(|&i| {
-                let (view, generation) = &views.list[i as usize];
-                (views.index.get(view) == Some(&i) && view.resources().contains(&resource))
-                    .then_some((i, *generation))
+            .map(|(resource, start, remake)| {
+                let entries = views
+                    .by_resource
+                    .get(&resource)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|&i| {
+                        let (view, generation) = &views.list[i as usize];
+                        (views.index.get(view) == Some(&i) && view.resources().contains(&resource))
+                            .then_some((i, *generation))
+                    })
+                    .collect();
+                (resource, start, remake, entries)
             })
             .collect()
     };
-    crate::records::refresh_texture(&entries, start, remake);
-    if start != 0 {
-        crate::descriptor::host::moved(vec![start]);
+    let mut moved_starts = Vec::new();
+    for (resource, start, remake, entries) in resolved {
+        crate::records::refresh_texture(&entries, start, remake);
+        if start != 0 {
+            moved_starts.push(start);
+        }
+        if remake {
+            texture_made(resource);
+        }
     }
-    if remake {
-        texture_made(resource);
+    if !moved_starts.is_empty() {
+        crate::descriptor::host::moved(moved_starts);
     }
 }
 
@@ -1154,9 +1176,11 @@ fn take_waiting_for(
 }
 
 /// The slot at `handle` was written with a view of texture `resource`,
-/// which has no host copy: it waits for one.
+/// which has no host copy: it waits for one. Returns `Some(resource)` if the
+/// caller should eagerly materialize its host copy after releasing any slot
+/// stripe lock (more than `MOST` waiting slots on a title-filled texture).
 #[cfg(windows)]
-fn wait_for(resource: usize, handle: u64) {
+fn wait_for(resource: usize, handle: u64) -> Option<This> {
     /// A texture with more slots waiting than this is in use for all we
     /// know (its views are being copied about): its host copy is made.
     const MOST: usize = 64;
@@ -1172,13 +1196,14 @@ fn wait_for(resource: usize, handle: u64) {
     // fills from RAM. Targets/depth/UAVs made before any pass renders or writes
     // them hold nothing and stay pinned in VRAM permanently.
     if many && crate::resource::title_fills(resource as This) {
-        // Makes it, and notes it made.
-        let _ = crate::resource::host_copy(resource as This);
-    } else if !crate::resource::host_waits(resource as This) {
+        return Some(resource as This);
+    }
+    if !crate::resource::host_waits(resource as This) {
         // Made by another thread since the slot was looked at: that making
         // may have been taken by `make_waiting` before this slot was noted.
         texture_made(resource);
     }
+    None
 }
 
 /// Makes the host slots that waited for a texture's host copy, for the
@@ -1186,8 +1211,9 @@ fn wait_for(resource: usize, handle: u64) {
 /// the thread that submits: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
-    for (resource, start, remake) in take_replaced_textures() {
-        texture_replaced(resource, start, remake);
+    let replaced = take_replaced_textures();
+    if !replaced.is_empty() {
+        textures_replaced(replaced);
     }
     let made = take_made_late(&MADE_LATE, &MADE_LATE_PENDING);
     if made.is_empty() {

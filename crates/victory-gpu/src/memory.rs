@@ -524,7 +524,15 @@ impl Memory {
         let first = page / CELL * CELL;
         for other in first..first + CELL {
             let empty = unsafe { self.entry(other).read() } == 0;
-            if empty && (other == page || self.direct(other)) {
+            // For speculative neighbor pages inside the 4 MiB cell, skip pages
+            // currently hidden as live/tiled textures so pre-fill never triggers
+            // unnecessary GEM_VA reveals; if a shader later reads one via a raw
+            // pointer, the empty directory slot faults and maps+reveals it on demand.
+            if empty
+                && (other == page
+                    || (self.direct(other)
+                        && !crate::um::lazy::is_hidden_page((other * PAGE) as usize)))
+            {
                 fill(self.entry(other), n, within(other));
                 crate::um::lazy::want((other * PAGE) as usize, PAGE as usize, crate::um::lazy::Who::Directory);
                 self.placed += 1;

@@ -20,6 +20,8 @@ const INDEX: u32 = 24;
 static TABLE: [AtomicU64; PAGES] = [const { AtomicU64::new(0) }; PAGES];
 static CELLS: [AtomicU64; SPACE.1 / CELL / 64] = [const { AtomicU64::new(0) }; SPACE.1 / CELL / 64];
 static WINDOWS: [AtomicUsize; POOLS] = [const { AtomicUsize::new(0) }; POOLS];
+static MEMORIES: [AtomicU64; POOLS] = [const { AtomicU64::new(0) }; POOLS];
+static PAGED: [AtomicBool; POOLS] = [const { AtomicBool::new(false) }; POOLS];
 static SIZES: [AtomicU64; POOLS] = [const { AtomicU64::new(0) }; POOLS];
 static GRAINS: [AtomicUsize; POOLS] = [const { AtomicUsize::new(K64) }; POOLS];
 static WARMED: [AtomicU64; POOLS] = [const { AtomicU64::new(0) }; POOLS];
@@ -95,6 +97,165 @@ static BOUND_AT: [std::sync::atomic::AtomicU32; PAGES] =
     [const { std::sync::atomic::AtomicU32::new(0) }; PAGES];
 /// Pages shown at once, by who first wanted their address.
 static AT_ONCE_BY: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// Per-64 KiB-page refcount of live placed texture spans covering the whole page.
+static TEX_PAGES: [std::sync::atomic::AtomicU16; PAGES] =
+    [const { std::sync::atomic::AtomicU16::new(0) }; PAGES];
+/// Per-64 KiB-page ownership bitmap: 1 while a live placed texture (`Spans`)
+/// covers the whole page and no explicit GPU buffer/reader `want()` has
+/// reclaimed it. `WANT` stays sticky underneath so removing the texture
+/// restores eager visibility immediately without invalidating `ONWARD`.
+static LIVE_TEX: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
+/// Per-64 KiB-page bitmap for pages bound via `CopyPageMappingsBatchX` (the
+/// title's tiled texture heap). Set synchronously on the title thread before
+/// queuing `behind::map` (so any subsequent explicit buffer `want()` clears it
+/// even before `behind` runs `lazy::bind`), cleared on `from == 0` unmaps,
+/// non-tiled `lazy::bind`/`lazy::unbind`, or explicit buffer `want()`.
+static TILED_TEX: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
+thread_local! {
+    /// True while `behind` is applying a `CopyPageMappingsBatchX` batch.
+    static IN_TILED_MAPPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Pages kept hidden at `lazy::bind` because they lie strictly inside a live
+/// placed texture (never read by GPU shaders through the UM mirror).
+static SKIPPED_TEX_BINDS: AtomicU64 = AtomicU64::new(0);
+/// Pages kept hidden at `lazy::bind` because they were mapped via
+/// `CopyPageMappingsBatchX` into the tiled texture heap.
+static SKIPPED_TILED_BINDS: AtomicU64 = AtomicU64::new(0);
+/// Pages previously marked `LIVE_TEX` that were later reclaimed by an explicit
+/// GPU buffer/reader `want()` call.
+static REVEALED_AFTER_TEX: AtomicU64 = AtomicU64::new(0);
+/// Pages previously marked `TILED_TEX` that were later reclaimed by an explicit
+/// GPU buffer/reader `want()` call.
+static REVEALED_AFTER_TILED: AtomicU64 = AtomicU64::new(0);
+/// Pages revealed immediately when their placed texture left `Spans` while
+/// `WANT` remained set underneath.
+static REVEALED_ON_TEX_END: AtomicU64 = AtomicU64::new(0);
+
+/// Whether whole 64 KiB interior pages of live placed textures (`Spans`) and
+/// `CopyPageMappingsBatchX` tiled-texture mappings are kept `HIDDEN` from the
+/// GPU VM at `lazy::bind` (`VICTORY_HIDE_TEX_PAGES=0` disables; on by default).
+/// Placed/tiled textures are Xbox-swizzled and uploaded into Vulkan `VkImage`s
+/// rather than read through the UM mirror; skipping their
+/// `AMDGPU_VA_OP_REPLACE` mappings relieves kernel `AMDGPU_IB_POOL_DELAYED`
+/// contention on `cs_submit`.
+fn hide_tex_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HIDE_TEX_PAGES").is_none_or(|v| v != "0"))
+}
+
+fn is_live_tex(page: usize) -> bool {
+    LIVE_TEX[page / 64].load(Ordering::SeqCst) & (1u64 << (page % 64)) != 0
+}
+
+fn is_tiled_tex(page: usize) -> bool {
+    TILED_TEX[page / 64].load(Ordering::SeqCst) & (1u64 << (page % 64)) != 0
+}
+
+fn is_hidden_tex(page: usize) -> bool {
+    let (word, bit) = (page / 64, 1u64 << (page % 64));
+    (LIVE_TEX[word].load(Ordering::SeqCst) | TILED_TEX[word].load(Ordering::SeqCst)) & bit != 0
+}
+
+/// Whether the 64 KiB page containing `at` is currently hidden from the GPU VM
+/// as a live placed texture (`LIVE_TEX`) or tiled-mapping page (`TILED_TEX`).
+pub(crate) fn is_hidden_page(at: usize) -> bool {
+    at < SPACE.1 && hide_tex_pages() && is_hidden_tex(at >> 16)
+}
+
+/// Marks or clears `TILED_TEX` for `[at, at + len)` synchronously on the title
+/// thread when `CopyPageMappingsBatchX` is recorded.
+pub(crate) fn tiled_pages(at: usize, len: usize, tiled: bool) {
+    if len == 0 || at >= SPACE.1 || (tiled && !hide_tex_pages()) {
+        return;
+    }
+    let (first, last) = (at >> 16, (at.saturating_add(len).min(SPACE.1) - 1) >> 16);
+    for word in first / 64..=last / 64 {
+        let low = if word == first / 64 { first % 64 } else { 0 };
+        let high = if word == last / 64 { last % 64 } else { 63 };
+        let mask = (u64::MAX << low) & (u64::MAX >> (63 - high));
+        if tiled {
+            TILED_TEX[word].fetch_or(mask, Ordering::SeqCst);
+        } else if TILED_TEX[word].load(Ordering::Relaxed) & mask != 0 {
+            TILED_TEX[word].fetch_and(!mask, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Runs `f` marked as a `CopyPageMappingsBatchX` apply so `lazy::bind` and
+/// `lazy::unbind` preserve `TILED_TEX` bits set synchronously on the title
+/// thread instead of clearing them as general `XMemMapPhysicalPages` calls.
+pub(crate) fn with_tiled_mapping<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IN_TILED_MAPPING.with(|c| c.set(self.0));
+        }
+    }
+    let prev = IN_TILED_MAPPING.with(|c| {
+        let p = c.get();
+        c.set(true);
+        p
+    });
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Whether `lazy::bind` on `[at, at + len)` would currently expose at least one
+/// page to the GPU VM (`SEEN`).
+pub(crate) fn will_show(at: usize, len: usize) -> bool {
+    if len == 0 || at >= SPACE.1 {
+        return false;
+    }
+    let hide_tex = hide_tex_pages();
+    let (first, last) = (at >> 16, (at.saturating_add(len).min(SPACE.1) - 1) >> 16);
+    for page in first..=last {
+        if wanted(page) && !(hide_tex && is_hidden_tex(page)) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn tex_span(start: u64, end: u64, add: bool) {
+    let end = (end as usize).min(SPACE.1);
+    let Some(first_at) = (start as usize).checked_next_multiple_of(K64) else {
+        return;
+    };
+    let first = first_at >> 16;
+    let last = end >> 16;
+    if first >= last {
+        return;
+    }
+    let hide = hide_tex_pages();
+    for page in first..last {
+        let (word, bit) = (page / 64, 1u64 << (page % 64));
+        if add {
+            TEX_PAGES[page].fetch_add(1, Ordering::AcqRel);
+            if hide {
+                LIVE_TEX[word].fetch_or(bit, Ordering::Release);
+            }
+        } else {
+            let prev = TEX_PAGES[page]
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(1))
+                })
+                .unwrap_or(0);
+            if prev <= 1 && LIVE_TEX[word].load(Ordering::Relaxed) & bit != 0 {
+                let cleared = LIVE_TEX[word].fetch_and(!bit, Ordering::SeqCst) & bit;
+                if cleared != 0
+                    && TILED_TEX[word].load(Ordering::SeqCst) & bit == 0
+                    && WANT[word].load(Ordering::SeqCst) & bit != 0
+                {
+                    let seen = TABLE[page].load(Ordering::SeqCst);
+                    if seen & BUSY != 0 || seen & (BOUND | EAGER | SEEN) == BOUND {
+                        reveal(page);
+                        REVEALED_ON_TEX_END.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+}
 /// Pages shown to the card, at their unmap: asked for while mapped, only
 /// touched by the processor, neither; then mapped for under 15 ms, under a
 /// second, longer.
@@ -214,7 +375,7 @@ fn wanted(page: usize) -> bool {
 }
 
 fn reveal(page: usize) {
-    let seen = TABLE[page].load(Ordering::Acquire);
+    let seen = TABLE[page].load(Ordering::SeqCst);
     if seen & BUSY == 0 && seen & (BOUND | EAGER | SEEN) != BOUND {
         return;
     }
@@ -239,25 +400,56 @@ fn reveal(page: usize) {
 pub(crate) fn want(at: usize, len: usize, who: Who) {
     asked(at, len);
     super::demand::want(at, len);
-    want_as(at, len, who);
+    want_as(at, len, who, false);
 }
 
-fn want_as(at: usize, len: usize, who: Who) {
+fn want_as(at: usize, len: usize, who: Who, skip_live_tex: bool) {
     if len == 0 || at >= SPACE.1 {
         return;
     }
+    let skip_tex = skip_live_tex && hide_tex_pages();
     let (first, last) = (at >> 16, (at.saturating_add(len).min(SPACE.1) - 1) >> 16);
     for word in first / 64..=last / 64 {
         let low = if word == first / 64 { first % 64 } else { 0 };
         let high = if word == last / 64 { last % 64 } else { 63 };
         let mask = (u64::MAX << low) & (u64::MAX >> (63 - high));
-        if WANT[word].load(Ordering::Relaxed) & mask == mask {
+        let mut reclaimed_live = 0u64;
+        let mut reclaimed_tiled = 0u64;
+        if !skip_tex {
+            if LIVE_TEX[word].load(Ordering::Relaxed) & mask != 0 {
+                reclaimed_live = LIVE_TEX[word].fetch_and(!mask, Ordering::SeqCst) & mask;
+            }
+            if TILED_TEX[word].load(Ordering::Relaxed) & mask != 0 {
+                reclaimed_tiled = TILED_TEX[word].fetch_and(!mask, Ordering::SeqCst) & mask;
+            }
+        }
+        let reclaimed = reclaimed_live | reclaimed_tiled;
+        if WANT[word].load(Ordering::Relaxed) & mask == mask && reclaimed == 0 {
             continue;
         }
-        let mut new = mask & !WANT[word].fetch_or(mask, Ordering::AcqRel);
+        let mut new = mask & !WANT[word].fetch_or(mask, Ordering::SeqCst);
+        if skip_tex {
+            // Keep `WANT` sticky on live placed-texture and tiled-texture pages
+            // so removing the texture restores eager visibility without
+            // invalidating `ONWARD`, while skipping `reveal` while hidden.
+            let hidden =
+                LIVE_TEX[word].load(Ordering::SeqCst) | TILED_TEX[word].load(Ordering::SeqCst);
+            new &= !hidden;
+        } else if reclaimed != 0 {
+            if reclaimed_live != 0 {
+                REVEALED_AFTER_TEX.fetch_add(reclaimed_live.count_ones() as u64, Ordering::Relaxed);
+            }
+            if reclaimed_tiled != 0 {
+                REVEALED_AFTER_TILED
+                    .fetch_add(reclaimed_tiled.count_ones() as u64, Ordering::Relaxed);
+            }
+            new |= reclaimed;
+        }
         while new != 0 {
             let page = word * 64 + new.trailing_zeros() as usize;
-            FIRST[page].store(who as u8, Ordering::Relaxed);
+            if FIRST[page].load(Ordering::Relaxed) == 0 {
+                FIRST[page].store(who as u8, Ordering::Relaxed);
+            }
             reveal(page);
             new &= new - 1;
         }
@@ -310,7 +502,18 @@ fn want_onward_with(at: usize, who: Who, reach_of: impl FnOnce(u64) -> u64) {
     let page_end = (at & !(K64 - 1)).saturating_add(K64);
     let limit = page_end.saturating_add(onward());
     let end = reached.min(limit);
-    want_as(at, end.saturating_sub(at).max(CELL - at % CELL), who);
+    let total_len = end.saturating_sub(at).max(CELL - at % CELL);
+    if hide_tex_pages() && is_hidden_tex(at >> 16) {
+        // Root view literally begins inside a placed- or tiled-texture span:
+        // reclaim its first cell explicitly, then skip hidden textures past it.
+        let head = (CELL - at % CELL).min(total_len);
+        want_as(at, head, who, false);
+        if total_len > head {
+            want_as(at + head, total_len - head, who, true);
+        }
+    } else {
+        want_as(at, total_len, who, true);
+    }
     // Never memoize when `reach` returned 0 (mirrors empty or span not yet
     // registered) or if spans changed concurrently.
     if reached > at && SPAN_EPOCH.load(Ordering::SeqCst) == epoch {
@@ -330,7 +533,9 @@ fn clear_onward_range(start: usize, end: usize) {
     let first = (start >> 16) / 64;
     let last = ((end - 1) >> 16) / 64;
     for word in first..=last.min(ONWARD.len() - 1) {
-        ONWARD[word].store(0, Ordering::SeqCst);
+        if ONWARD[word].load(Ordering::Relaxed) != 0 {
+            ONWARD[word].store(0, Ordering::SeqCst);
+        }
     }
 }
 
@@ -347,7 +552,7 @@ pub(crate) fn span_added(at: usize, len: usize) {
 
 fn marked(at: usize) -> bool {
     let cell = at / CELL;
-    CELLS[cell / 64].load(Ordering::Relaxed) & 1 << (cell % 64) != 0
+    CELLS[cell / 64].load(Ordering::Acquire) & 1 << (cell % 64) != 0
 }
 
 fn mark(at: usize, len: usize) {
@@ -363,7 +568,7 @@ fn mark(at: usize, len: usize) {
 fn lock(page: usize) -> u64 {
     let mut spins = 0u32;
     loop {
-        let entry = TABLE[page].fetch_or(BUSY, Ordering::AcqRel);
+        let entry = TABLE[page].fetch_or(BUSY, Ordering::SeqCst);
         if entry & BUSY == 0 {
             return entry;
         }
@@ -426,7 +631,8 @@ fn wait_moving(page: usize) {
         }
         super::residency::wait_word(&TABLE[page], entry, "a first touch of title memory");
     }
-    MOVING_WAIT_LONGEST_US.fetch_max(waited.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let us = waited.elapsed().as_micros() as u64;
+    MOVING_WAIT_LONGEST_US.fetch_max(us, Ordering::Relaxed);
 }
 
 fn entry(at: usize) -> u64 {
@@ -442,6 +648,18 @@ pub fn state(at: usize) -> Kind {
 
 pub(crate) fn pending(at: usize) -> bool {
     state(at) == Kind::Pending
+}
+
+/// Whether any 64 KiB page in `[at, at + len)` is currently marked `MOVING`
+/// in the lazy page table (lock-free atomic check so non-urgent passes can
+/// defer rather than blocking on `wait_moving`).
+pub(super) fn any_moving(at: usize, len: usize) -> bool {
+    if !ACTIVE.load(Ordering::Relaxed) || at >= SPACE.1 || len == 0 {
+        return false;
+    }
+    let first = at >> 16;
+    let end = at.saturating_add(len).min(SPACE.1).div_ceil(K64);
+    (first..end).any(|page| TABLE[page].load(Ordering::Relaxed) & MOVING != 0)
 }
 
 /// For a page never touched by the CPU at this address (pending and not
@@ -609,6 +827,8 @@ pub(super) fn released(at: usize, len: usize) {
         TABLE[page].fetch_and(BUSY, Ordering::AcqRel);
         WANT[page / 64].fetch_and(!(1 << (page % 64)), Ordering::AcqRel);
         ONWARD[page / 64].fetch_and(!(1 << (page % 64)), Ordering::AcqRel);
+        LIVE_TEX[page / 64].fetch_and(!(1 << (page % 64)), Ordering::AcqRel);
+        TILED_TEX[page / 64].fetch_and(!(1 << (page % 64)), Ordering::AcqRel);
     }
     if left != 0 {
         tracing::warn!(
@@ -658,7 +878,23 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
             };
         }
     }
-    let kind = |k: usize| (was[k] & (BOUND | REAL) == BOUND | REAL, wanted(first + k));
+    let in_tiled = IN_TILED_MAPPING.with(|c| c.get());
+    if !in_tiled {
+        for page in first..first + was.len() {
+            let (word, bit) = (page / 64, 1u64 << (page % 64));
+            if TILED_TEX[word].load(Ordering::Relaxed) & bit != 0 {
+                TILED_TEX[word].fetch_and(!bit, Ordering::SeqCst);
+            }
+        }
+    }
+    let hide_tex = hide_tex_pages();
+    let kind = |k: usize| {
+        let page = first + k;
+        (
+            was[k] & (BOUND | REAL) == BOUND | REAL,
+            wanted(page) && !(hide_tex && is_hidden_tex(page)),
+        )
+    };
     let mut ok = true;
     let mut k = 0;
     while k < was.len() {
@@ -678,32 +914,32 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
                 if seen {
                     let who = FIRST[page].load(Ordering::Relaxed) as usize;
                     AT_ONCE_BY[who.min(WHO.len() - 1)].fetch_add(1, Ordering::Relaxed);
+                } else if hide_tex && is_tiled_tex(page) {
+                    SKIPPED_TILED_BINDS.fetch_add(1, Ordering::Relaxed);
+                } else if hide_tex && is_live_tex(page) {
+                    SKIPPED_TEX_BINDS.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
         if !shown {
             super::unalias(base, n * K64);
         }
+        if touched && shown {
+            let mut old = 0;
+            unsafe {
+                mem::VirtualProtect(base as *const c_void, n * K64, mem::PAGE_READWRITE, &mut old);
+            }
+        }
         for i in 0..n {
             let e = was[k + i];
             let page_at = base + i * K64;
-            if touched {
-                let mut old = 0;
+            if touched && !shown {
                 unsafe {
-                    if shown {
-                        mem::VirtualProtect(
-                            page_at as *const c_void,
-                            K64,
-                            mem::PAGE_READWRITE,
-                            &mut old,
-                        );
-                    } else {
-                        mem::VirtualFree(
-                            page_at as *mut c_void,
-                            K64,
-                            mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER,
-                        );
-                    }
+                    mem::VirtualFree(
+                        page_at as *mut c_void,
+                        K64,
+                        mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER,
+                    );
                 }
             }
             if e & (BOUND | SEEN) == BOUND | SEEN {
@@ -811,14 +1047,21 @@ pub fn unbind(at: usize, len: usize) -> Option<bool> {
         return None;
     }
     let mut ok = super::unalias(at, len);
+    let in_tiled = IN_TILED_MAPPING.with(|c| c.get());
     for (k, &e) in was.iter().enumerate() {
+        let page = first + k;
+        if !in_tiled {
+            let (word, bit) = (page / 64, 1u64 << (page % 64));
+            if TILED_TEX[word].load(Ordering::Relaxed) & bit != 0 {
+                TILED_TEX[word].fetch_and(!bit, Ordering::SeqCst);
+            }
+        }
         if e & BOUND != 0 {
             uncount(NOW_BOUND);
             count(UNBINDS, 1);
         }
         if e & (BOUND | SEEN) == BOUND | SEEN {
             uncount(NOW_SEEN);
-            let page = first + k;
             let how = if ASKED[page / 64].load(Ordering::Relaxed) & 1 << (page % 64) != 0 {
                 0
             } else if e & (REAL | KEPT) != 0 {
@@ -896,24 +1139,35 @@ fn reserve_committed(base: usize) -> bool {
     }
 }
 
+fn pool_handle(id: usize) -> Option<(u64, usize)> {
+    if id >= POOLS {
+        return None;
+    }
+    let memory = MEMORIES[id].load(Ordering::Acquire);
+    let window = WINDOWS[id].load(Ordering::Acquire);
+    let paged = PAGED[id].load(Ordering::Acquire);
+    if paged {
+        (window != 0).then_some((memory, window))
+    } else {
+        (memory != 0).then_some((memory, 0))
+    }
+}
+
 fn make(entry: u64, base: usize) -> bool {
     let Some(um) = get() else {
         return false;
     };
     let id = (entry >> POOL) as usize & (POOLS - 1);
     let began = crate::clock::Instant::now();
-    let state = um.state();
+    // Hold WARMING shared so `pool_closing` cannot free the pool's Vulkan memory
+    // or window while `show_as` runs, without blocking behind `um.state()` during
+    // residency page moves.
+    let _live = WARMING.read().unwrap_or_else(|e| e.into_inner());
     let waited = began.elapsed().as_nanos() as u64;
     MAKE_TIMES[0].fetch_add(1, Ordering::Relaxed);
     MAKE_TIMES[1].fetch_add(waited, Ordering::Relaxed);
     MAKE_TIMES[2].fetch_max(waited, Ordering::Relaxed);
-    let memory = state
-        .pools
-        .get(id)
-        .and_then(|pool| pool.as_ref())
-        .map(|pool| (pool.memory, if pool.paged { pool.window } else { 0 }));
-    drop(state);
-    let Some(memory) = memory else {
+    let Some(memory) = pool_handle(id) else {
         return false;
     };
     let placeholder = entry & HELD != 0;
@@ -930,6 +1184,7 @@ fn make(entry: u64, base: usize) -> bool {
     let took = began.elapsed().as_nanos() as u64;
     MAKE_TIMES[3].fetch_add(took, Ordering::Relaxed);
     MAKE_TIMES[4].fetch_max(took, Ordering::Relaxed);
+    drop(_live);
     if !shown {
         unsafe {
             if placeholder {
@@ -1214,24 +1469,19 @@ fn materialize_chunk(page: usize, id: usize, grain: usize, hint_idx: usize) -> b
         let mut made = false;
         if committed {
             let began = crate::clock::Instant::now();
-            let state = um.state();
+            let _live = WARMING.read().unwrap_or_else(|e| e.into_inner());
             let waited = began.elapsed().as_nanos() as u64;
             MAKE_TIMES[0].fetch_add(1, Ordering::Relaxed);
             MAKE_TIMES[1].fetch_add(waited, Ordering::Relaxed);
             MAKE_TIMES[2].fetch_max(waited, Ordering::Relaxed);
-            let memory = state
-                .pools
-                .get(id)
-                .and_then(|pool| pool.as_ref())
-                .map(|pool| (pool.memory, if pool.paged { pool.window } else { 0 }));
-            drop(state);
-            if let Some(memory) = memory {
+            if let Some(memory) = pool_handle(id) {
                 let protection = NOACCESS | if ep & SEEN == 0 { HIDDEN } else { 0 };
                 let began = crate::clock::Instant::now();
                 let shown = um.show_as(memory, chunk_offset, chunk_bytes, chunk_base, protection);
                 let took = began.elapsed().as_nanos() as u64;
                 MAKE_TIMES[3].fetch_add(took, Ordering::Relaxed);
                 MAKE_TIMES[4].fetch_max(took, Ordering::Relaxed);
+                drop(_live);
                 if shown {
                     let mut old = 0;
                     made = unsafe {
@@ -1419,30 +1669,43 @@ pub(crate) fn touched(rip: usize) {
     }
 }
 
-pub(super) fn pool_opened(id: usize, window: usize, bytes: u64) {
-    pool_opened_grain(id, window, bytes, K64);
+pub(super) fn pool_opened(id: usize, memory: u64, paged: bool, window: usize, bytes: u64) {
+    pool_opened_grain(id, memory, paged, window, bytes, K64);
 }
 
-pub(super) fn pool_opened_grain(id: usize, window: usize, bytes: u64, grain: usize) {
+pub(super) fn pool_opened_grain(
+    id: usize,
+    memory: u64,
+    paged: bool,
+    window: usize,
+    bytes: u64,
+    grain: usize,
+) {
     if id < POOLS {
+        PAGED[id].store(paged, Ordering::Relaxed);
         GRAINS[id].store(grain.max(K64), Ordering::Release);
         SIZES[id].store(bytes, Ordering::Release);
         WINDOWS[id].store(window, Ordering::Release);
+        MEMORIES[id].store(memory, Ordering::Release);
     }
 }
 
 pub(super) struct Closed(#[allow(dead_code)] Option<std::sync::RwLockWriteGuard<'static, ()>>);
 
+pub(super) fn warming_read() -> std::sync::RwLockReadGuard<'static, ()> {
+    WARMING.read().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(super) fn pool_closing(id: usize) -> Closed {
     if id >= POOLS {
         return Closed(None);
     }
+    MEMORIES[id].store(0, Ordering::Release);
     WINDOWS[id].store(0, Ordering::Release);
     SIZES[id].store(0, Ordering::Release);
     GRAINS[id].store(K64, Ordering::Release);
-    if WARMED[id].swap(0, Ordering::AcqRel) == 0 {
-        return Closed(None);
-    }
+    PAGED[id].store(false, Ordering::Release);
+    WARMED[id].swap(0, Ordering::AcqRel);
     Closed(Some(WARMING.write().unwrap_or_else(|e| e.into_inner())))
 }
 
@@ -1525,8 +1788,13 @@ pub(super) fn line() -> Option<String> {
             let _ = write!(by, " {who}={pages}");
         }
     }
+    let skipped_tex = SKIPPED_TEX_BINDS.load(Ordering::Relaxed);
+    let skipped_tiled = SKIPPED_TILED_BINDS.load(Ordering::Relaxed);
+    let reclaimed_tex = REVEALED_AFTER_TEX.load(Ordering::Relaxed);
+    let reclaimed_tiled = REVEALED_AFTER_TILED.load(Ordering::Relaxed);
+    let ended_tex = REVEALED_ON_TEX_END.load(Ordering::Relaxed);
     let card = format!(
-        "; {} of the mapped shown to the card, since the start {} at once, {} not, {} of those when first read; of the shown ones unmapped since the start {} were asked for while mapped, {} only touched by the processor, {} neither, and {} were mapped under 15 ms, {} under a second, {} longer; shown at once by who first wanted the address:{by}",
+        "; {} of the mapped shown to the card, since the start {} at once, {} not ({skipped_tex} live placed textures, {skipped_tiled} tiled mappings, {reclaimed_tex} placed + {reclaimed_tiled} tiled reclaimed by buffers, {ended_tex} revealed on tex end), {} of those when first read; of the shown ones unmapped since the start {} were asked for while mapped, {} only touched by the processor, {} neither, and {} were mapped under 15 ms, {} under a second, {} longer; shown at once by who first wanted the address:{by}",
         n[NOW_SEEN], n[SEEN_AT_ONCE], n[NOT_SEEN], n[SEEN_LATER], u[0], u[1], u[2], u[3], u[4], u[5]
     );
     Some(format!(
@@ -1558,6 +1826,9 @@ mod tests {
             let mask = !(1u64 << (page % 64));
             WANT[page / 64].fetch_and(mask, Ordering::SeqCst);
             ONWARD[page / 64].fetch_and(mask, Ordering::SeqCst);
+            LIVE_TEX[page / 64].fetch_and(mask, Ordering::SeqCst);
+            TILED_TEX[page / 64].fetch_and(mask, Ordering::SeqCst);
+            TEX_PAGES[page].store(0, Ordering::SeqCst);
         }
     }
 
@@ -1636,5 +1907,86 @@ mod tests {
         span_added(base - CELL, 3 * CELL);
         assert!(!onward_cached(base));
         clear_test_bits(base, span);
+    }
+
+    #[test]
+    fn live_placed_texture_pages_keep_sticky_want_and_reclaim_on_explicit_want() {
+        let base = SPACE.1 - (128 << 20);
+        let span = 2 * CELL;
+        clear_test_bits(base, span);
+        // Placed texture spanning partial boundary pages + two whole interior 64 KiB pages.
+        let tex_start = (base + 2 * K64 + 0x1000) as u64;
+        let tex_end = (base + 5 * K64 + 0x2000) as u64;
+        // Pre-existing sticky WANT on the interior pages stays set when the texture arrives.
+        want(base, 6 * K64, Who::Buffer);
+        assert!(wanted(base + 3 * K64));
+        tex_span(tex_start, tex_end, true);
+        // Boundary pages stay untouched; whole interior pages [3*K64, 5*K64) are LIVE_TEX
+        // while keeping sticky WANT=1 so removing the texture restores visibility cleanly.
+        assert!(wanted(base + 2 * K64));
+        assert!(!is_live_tex((base + 2 * K64) >> 16));
+        assert!(is_live_tex((base + 3 * K64) >> 16));
+        assert!(is_live_tex((base + 4 * K64) >> 16));
+        assert!(wanted(base + 3 * K64));
+        assert!(wanted(base + 4 * K64));
+        assert!(!is_live_tex((base + 5 * K64) >> 16));
+        // Clear WANT and verify speculative want_onward stamps sticky WANT without clearing LIVE_TEX.
+        clear_test_bits(base, span);
+        tex_span(tex_start, tex_end, true);
+        want_onward_with(base, Who::Root, |_| (base + span) as u64);
+        assert!(wanted(base));
+        assert!(wanted(base + 3 * K64));
+        assert!(wanted(base + 4 * K64));
+        assert!(wanted(base + 5 * K64));
+        assert!(is_live_tex((base + 3 * K64) >> 16));
+        assert!(is_live_tex((base + 4 * K64) >> 16));
+        // An explicit buffer want reclaims LIVE_TEX even though WANT is already 1!
+        let before_reclaimed = REVEALED_AFTER_TEX.load(Ordering::Relaxed);
+        want(base + 3 * K64, K64, Who::Record);
+        assert!(!is_live_tex((base + 3 * K64) >> 16));
+        assert!(REVEALED_AFTER_TEX.load(Ordering::Relaxed) > before_reclaimed);
+        assert!(wanted(base + 3 * K64));
+        assert!(is_live_tex((base + 4 * K64) >> 16));
+        // Removing the placed texture clears the remaining interior page while WANT stays 1.
+        tex_span(tex_start, tex_end, false);
+        assert!(!is_live_tex((base + 4 * K64) >> 16));
+        assert!(wanted(base + 4 * K64));
+        clear_test_bits(base, span);
+    }
+
+    #[test]
+    fn tiled_mapping_pages_hide_from_want_onward_and_reclaim_on_explicit_want() {
+        let base = SPACE.1 - (64 << 20);
+        let span = 4 * K64;
+        clear_test_bits(base, span);
+        // Pre-existing sticky WANT across the tiled heap range.
+        want(base, span, Who::Buffer);
+        assert!(will_show(base, span));
+        // Synchronous CopyPageMappingsBatchX(from != 0) marks TILED_TEX so will_show becomes false.
+        tiled_pages(base, span, true);
+        assert!(!will_show(base, span));
+        assert!(is_tiled_tex(base >> 16));
+        // An explicit buffer want on page 1 reclaims it immediately even before bind runs.
+        let before = REVEALED_AFTER_TILED.load(Ordering::Relaxed);
+        want(base + K64, K64, Who::Record);
+        assert!(!is_tiled_tex((base + K64) >> 16));
+        assert!(REVEALED_AFTER_TILED.load(Ordering::Relaxed) > before);
+        assert!(will_show(base, span));
+        assert!(!will_show(base, K64));
+        assert!(will_show(base + K64, K64));
+        // Speculative want_onward starting at page 2 reclaims page 2 (its head) while leaving page 3 hidden?
+        // Note: head is a full CELL (2 MiB >= span), so test want_onward starting before the tiled range.
+        let pre = base - CELL;
+        clear_test_bits(pre, CELL + span);
+        tiled_pages(base, span, true);
+        want_onward_with(pre, Who::Root, |_| (base + span) as u64);
+        assert!(wanted(base));
+        assert!(is_tiled_tex(base >> 16));
+        assert!(!will_show(base, span));
+        // Unmap (from == 0) clears TILED_TEX cleanly.
+        tiled_pages(base, span, false);
+        assert!(!is_tiled_tex(base >> 16));
+        assert!(will_show(base, span));
+        clear_test_bits(pre, CELL + span);
     }
 }

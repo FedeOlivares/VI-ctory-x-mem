@@ -240,7 +240,7 @@ static BAKE_SOURCES: [AtomicU64; BAKE_SOURCE_COUNTS] =
 
 fn bake_sources_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_BAKE_SOURCES_ONLY"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_SOURCES_ONLY").is_none_or(|v| v != "0"))
 }
 
 const BAKE_READ_FAILED: u8 = 1;
@@ -275,9 +275,10 @@ fn bake_read_words(
 }
 
 /// Keep the broad pass when there is no candidate set or its preparation
-/// couldn't account for every named source.
+/// failed to prepare any mapped source. Unmapped / absent sources (`n[6]`)
+/// cannot be uploaded by the broad pass either, so they do not force fallback.
 fn bake_sources_ready(n: [u64; BAKE_SOURCE_COUNTS]) -> bool {
-    n[1] != 0 && n[8] == 0 && n[1] == n[2] + n[3] + n[4] + n[5] + n[7]
+    n[1] != 0 && n[8] == 0 && n[1] == n[2] + n[3] + n[4] + n[5] + n[6] + n[7]
 }
 
 fn skip_bake_pass(issues: u8, prepared: Option<[u64; BAKE_SOURCE_COUNTS]>) -> bool {
@@ -308,7 +309,8 @@ fn note_bake_fast_path(frame: u64, issues: u8, skipped: bool, candidates: usize,
 fn bake_sources_only_requires_every_candidate_to_be_prepared() {
     assert!(!bake_sources_ready([1, 0, 0, 0, 0, 0, 0, 0, 0]));
     assert!(bake_sources_ready([1, 4, 1, 1, 0, 1, 0, 1, 0]));
-    assert!(!bake_sources_ready([1, 5, 1, 1, 0, 1, 1, 1, 0]));
+    // Unmapped/absent sources (`n[6]`) cannot be uploaded by the broad pass either.
+    assert!(bake_sources_ready([1, 5, 1, 1, 0, 1, 1, 1, 0]));
     assert!(!bake_sources_ready([1, 4, 1, 1, 0, 1, 0, 1, 1]));
     assert!(!bake_sources_ready([1, 5, 1, 1, 0, 1, 0, 1, 0]));
     let prepared = Some([1, 4, 1, 1, 0, 1, 0, 1, 0]);
@@ -677,19 +679,19 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
-    /// Page ranges `[first_page, last_page]` (64 KiB pages) written by BVH
-    /// builder dispatches on this list since the last compute barrier/sync.
+    /// Byte ranges `[first_byte, last_byte]` written by BVH builder dispatches
+    /// on this list since the last compute barrier/sync.
     builder_written: Vec<(u64, u64)>,
     /// Pipeline pointer of the last BVH builder dispatch since the last barrier.
     builder_last_pipeline: usize,
-    /// True when a BVH builder dispatch ran whose written pages could not be
+    /// True when a BVH builder dispatch ran whose written ranges could not be
     /// bounded via root UAVs (conservative fallback).
     builder_unknown: bool,
     /// Level of compute UAV barrier already satisfied on this list with no
     /// subsequent BVH builder dispatch or copy: `0` none, `1` compute-only
     /// (`COMPUTE_UAV`), `2` all-shading (`COMPUTE_TO_ALL_UAV`).
     card_synced: u8,
-    /// Scratch page ranges collected during `bind()` for the upcoming builder
+    /// Scratch byte ranges collected during `bind()` for the upcoming builder
     /// dispatch's read and write hazard checks.
     pending_builder_reads: Vec<(u64, u64)>,
     pending_builder_writes: Vec<(u64, u64)>,
@@ -2002,8 +2004,7 @@ impl State {
         if compute && use_ != crate::memory::Use::Reads {
             for &a in &addresses {
                 if a >= 1 << 32 {
-                    let page = a >> 16;
-                    self.pending_builder_reads.push((page, page));
+                    self.pending_builder_reads.push((a, a.saturating_add(255)));
                 }
             }
             for (i, &c) in constants.iter().enumerate() {
@@ -2011,12 +2012,12 @@ impl State {
                     && (1..=0x1F).contains(&high)
                     && c >= 0x1_0000
                 {
-                    let page = (u64::from(c) | u64::from(high) << 32) >> 16;
-                    self.pending_builder_reads.push((page, page));
+                    let a = u64::from(c) | u64::from(high) << 32;
+                    self.pending_builder_reads.push((a, a.saturating_add(255)));
                 }
                 if (0x0100_0000..0x2000_0000).contains(&c) {
-                    let page = (u64::from(c) << 8) >> 16;
-                    self.pending_builder_reads.push((page, page));
+                    let a = u64::from(c) << 8;
+                    self.pending_builder_reads.push((a, a.saturating_add(255)));
                 }
             }
         }
@@ -2469,21 +2470,38 @@ impl State {
                         &mut more
                     }
                 };
+                let mut root_wanted = 0u64;
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         use victory_shader::emit::USER_ROOT_ADDRESS;
                         values[u.index as usize] =
                             if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
+                                let slot_bit = if u.slot < 64 { 1u64 << u.slot } else { 0 };
+                                let check_want = slot_bit == 0 || root_wanted & slot_bit == 0;
+                                root_wanted |= slot_bit;
+                                let mut has_uav = false;
+                                let mut has_cbv = false;
+                                let mut has_non_cbv = false;
+                                for v in &t.used {
+                                    if v.slot == u.slot && v.root == RootType::Descriptor {
+                                        match v.kind {
+                                            ResourceType::Uav => {
+                                                has_uav = true;
+                                                has_non_cbv = true;
+                                            }
+                                            ResourceType::Cbv => has_cbv = true,
+                                            _ => has_non_cbv = true,
+                                        }
+                                    }
+                                }
                                 self.root_word(
                                     list,
                                     compute,
                                     kind == USER_ROOT_ADDRESS,
                                     u.slot,
-                                    t.used.iter().any(|v| {
-                                        v.slot == u.slot
-                                            && v.root == RootType::Descriptor
-                                            && v.kind == ResourceType::Uav
-                                    }),
+                                    has_uav,
+                                    has_cbv && !has_non_cbv,
+                                    check_want,
                                 )
                             } else {
                                 self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
@@ -2659,6 +2677,8 @@ impl State {
         low: bool,
         slot: u8,
         writable: bool,
+        cbv_only: bool,
+        check_want: bool,
     ) -> u32 {
         let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) else {
             return 0;
@@ -2668,7 +2688,16 @@ impl State {
             crate::um::cpu_pointer(address, 1, "writable pointer in root constants");
         }
         let address = if address == 0 || ((!cpu || writable) && crate::um::covers(address, 4)) {
-            crate::um::lazy::want_onward(address as usize, crate::um::lazy::Who::Root);
+            if check_want && address != 0 {
+                if cbv_only {
+                    // D3D12 / console constant buffers are bounded to 64 KiB
+                    // (matching `root_view`); avoid stamping 64 MiB of `WANT`
+                    // onward across unrelated streaming regions.
+                    crate::um::lazy::want(address as usize, 1 << 16, crate::um::lazy::Who::Root);
+                } else {
+                    crate::um::lazy::want_onward(address as usize, crate::um::lazy::Who::Root);
+                }
+            }
             address
         } else {
             *self.root_side.entry(address).or_insert_with(|| {
@@ -2708,18 +2737,18 @@ impl State {
                     });
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(address, len, self.pipeline);
-                    if len != 0 {
-                        self.pending_builder_writes
-                            .push((address >> 16, (address + len - 1) >> 16));
+                    if let Some(range) = builder_hazard_range(address, len, true) {
+                        self.pending_builder_writes.push(range);
                     }
                 } else {
                     let len = shadow.left(address);
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(address, len, self.pipeline);
                     shadow.gpu_writes(list, address, len);
-                    if builder && len != 0 {
-                        self.pending_builder_writes
-                            .push((address >> 16, (address + len - 1) >> 16));
+                    if builder
+                        && let Some(range) = builder_hazard_range(address, len, false)
+                    {
+                        self.pending_builder_writes.push(range);
                     }
                 }
             }
@@ -3355,8 +3384,7 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(*a, len, self.pipeline);
                 }
-                if len != 0 {
-                    let range = (*a >> 16, (*a + len - 1) >> 16);
+                if let Some(range) = builder_hazard_range(*a, len, true) {
                     self.pending_builder_reads.push(range);
                     if writes {
                         self.pending_builder_writes.push(range);
@@ -3370,8 +3398,9 @@ impl State {
                     crate::host::wide_write(*a, len, self.pipeline);
                     s.gpu_writes(list, *a, len);
                 }
-                if builder && len != 0 {
-                    let range = (*a >> 16, (*a + len - 1) >> 16);
+                if builder
+                    && let Some(range) = builder_hazard_range(*a, len, false)
+                {
                     self.pending_builder_reads.push(range);
                     if writes {
                         self.pending_builder_writes.push(range);
@@ -3458,16 +3487,16 @@ impl State {
             let builder = crate::pipeline::is_builder(self.pipeline as This);
             if builder && s.in_place() && s.is_window() {
                 let len = list.defer_bvh(s, *a, true, false, || bvh_lengths(*a, s));
-                if len != 0 {
-                    self.pending_builder_reads
-                        .push((*a >> 16, (*a + len - 1) >> 16));
+                if let Some(range) = builder_hazard_range(*a, len, true) {
+                    self.pending_builder_reads.push(range);
                 }
             } else {
                 let len = s.left(*a);
                 s.refresh(list, *a, len);
-                if builder && len != 0 {
-                    self.pending_builder_reads
-                        .push((*a >> 16, (*a + len - 1) >> 16));
+                if builder
+                    && let Some(range) = builder_hazard_range(*a, len, false)
+                {
+                    self.pending_builder_reads.push(range);
                 }
             }
         }
@@ -3693,15 +3722,20 @@ impl State {
         for &index in slots {
             n[1] += 1;
             let Some(handle) = heap.handle(index) else {
+                n[6] += 1;
                 continue;
             };
             let Some(view) = crate::descriptor::view(handle) else {
+                n[6] += 1;
                 continue;
             };
             let placed = crate::descriptor::host::placed_texture(&view);
             let resource = match placed.as_deref().or(Some(&view)) {
                 Some(&View::Shader(resource, _)) => resource as This,
-                _ => continue,
+                _ => {
+                    n[6] += 1;
+                    continue;
+                }
             };
             let mut first = 0;
             let mut there = None;
@@ -3710,23 +3744,22 @@ impl State {
                 first = crate::resource::first_mip(desc);
                 let len = crate::resource::placed_bytes_from(desc_words, first).unwrap_or(1);
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
-                if mapped == 0 {
-                    // Not there (yet): what the console reads there is no
-                    // texture either.
+                if mapped == 0 || (mapped < len && !crate::texture::gpu_mapped(address as *const u8, 1)) {
+                    // Not there (yet), or page 0 (mip tail) is unmapped: what the
+                    // console reads there is no texture either, and the broad pass
+                    // skips it too.
                     n[6] += 1;
                     continue;
-                }
-                if mapped < len {
-                    // Still prepare available bytes on the fallback path.
-                    n[8] += 1;
                 }
                 there = Some(mapped).filter(|&m| m >= len);
             }
             let shown = host.texture_slot_made_from(index, handle);
             let had_copy = crate::resource::made_copy(resource).is_some();
             let Some(texture) = crate::resource::host_resource(resource) else {
-                // The host refused it (its creation failed).
-                n[8] += 1;
+                // Explicit null SRV (`View::Shader(0, _)`), buffer, or a texture
+                // whose host creation was permanently refused: the broad pass
+                // cannot create or upload it either, so do not force a fallback.
+                n[6] += 1;
                 continue;
             };
             if !crate::texture::title_written(texture)
@@ -4247,6 +4280,19 @@ impl State {
                 } else if notified {
                     (false, false)
                 } else {
+                    if !baking && crate::um::is_moving(at as usize, len as usize) {
+                        host.texture_slot_recheck(
+                            index,
+                            write,
+                            frame + 1,
+                            (at, len),
+                            print,
+                            looks,
+                            uploaded,
+                            prior,
+                        );
+                        continue;
+                    }
                     let (now, blank) =
                         crate::texture::action_memory::fingerprint(&mut measure, at, len);
                     if now == 0 {
@@ -4264,10 +4310,31 @@ impl State {
                     }
                     // As it was when the upload was asked for, and what
                     // the upload then read (`crate::texture::held_print`).
-                    let held = (now == print)
+                    // If an async SDMA upload is currently in flight, wait for
+                    // it to finish and update `copy.holds` instead of tripping
+                    // `looks_copy_differs` and re-queuing the slot every frame.
+                    let view = (now == print)
                         .then(|| heap.handle(index).and_then(crate::descriptor::view))
-                        .flatten()
-                        .and_then(|view| crate::texture::held_print(&view, len));
+                        .flatten();
+                    if view
+                        .as_ref()
+                        .is_some_and(crate::texture::ahead::is_pending_view)
+                    {
+                        host.texture_slot_recheck(
+                            index,
+                            write,
+                            frame + 4,
+                            (at, len),
+                            print,
+                            looks,
+                            uploaded,
+                            prior,
+                        );
+                        continue;
+                    }
+                    let held = view
+                        .as_ref()
+                        .and_then(|view| crate::texture::held_print(view, len));
                     let filled = held.is_none_or(|held| held == now);
                     if !filled {
                         HEAP_TEXTURES_RECHECKED[3].fetch_add(1, Ordering::Relaxed);
@@ -4362,6 +4429,10 @@ impl State {
                 let first = crate::resource::first_mip(&desc);
                 let effective = crate::resource::effective_first_mip(&resource, first);
                 let len = crate::resource::placed_bytes_from(&resource, effective).unwrap_or(1);
+                if !baking && crate::um::is_moving(address as usize, len as usize) {
+                    host.texture_slot_later(index, write, frame, 1);
+                    continue;
+                }
                 let mapped = phase(&mut measure, 2, || {
                     crate::texture::mapped_bytes(address as *const u8, len as usize)
                 });
@@ -4559,7 +4630,7 @@ impl State {
                 title_fills,
                 is_alias,
                 tabled,
-                late,
+                !baking && (late || shows_other),
                 texture.is_some_and(crate::pool::fresh),
             );
             if matches!(plan, BindlessSlotAction::DoneImmediate) {
@@ -4573,6 +4644,18 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            if !baking
+                && matches!(plan, BindlessSlotAction::CheckCpuUpload { .. })
+                && let Some((memory, desc)) = crate::resource::texture_memory(resource)
+                && let Some(layout) = crate::resource::texture_layout(&desc)
+                && crate::um::is_moving(
+                    memory as usize,
+                    layout.planes[0].layout.bytes_from(first) as usize,
+                )
+            {
+                host.texture_slot_later(index, write, frame, 1);
+                continue;
+            }
             let (same, print) = match plan {
                 BindlessSlotAction::CheckCpuUpload { .. } if !tabled => phase(&mut measure, 4, || {
                     crate::texture::compare_source(resource, first)
@@ -4584,8 +4667,33 @@ impl State {
                     crate::texture::action_memory::add(3, 1);
                 }
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
+                let ahead_pending = crate::texture::ahead::pending(resource);
                 if shows_other && let Some(handle) = heap.handle(index) {
-                    let _ = host.mirror(index, handle, true);
+                    if ahead_pending {
+                        match crate::texture::ahead::take(
+                            resource,
+                            first,
+                            there.filter(|_| partly.is_none()).unwrap_or(u64::MAX),
+                            false,
+                        ) {
+                            Some(crate::texture::ahead::Taken::New(job)) => {
+                                host.texture_slot_flip_ahead(&job, index, handle);
+                                crate::texture::ahead::send(&job);
+                            }
+                            Some(crate::texture::ahead::Taken::Known(job)) => {
+                                host.texture_slot_flip_ahead(&job, index, handle);
+                            }
+                            Some(crate::texture::ahead::Taken::Busy) => {
+                                host.texture_slot_later(index, write, frame, 1);
+                                continue;
+                            }
+                            None => {
+                                let _ = host.mirror(index, handle, true);
+                            }
+                        }
+                    } else {
+                        let _ = host.mirror(index, handle, true);
+                    }
                 }
                 // Its bytes are in, or on the way there in a list before.
                 if late
@@ -4647,8 +4755,11 @@ impl State {
                 }
                 continue;
             }
-            // The first upload of a texture no list has used: on a queue of
-            // its own, and the slot shows it as soon as that has run.
+            // First upload or bindless re-upload of a COMMON-state sampled
+            // texture never touched by a direct list: on the async SDMA copy
+            // queue instead of direct-queue preludes (avoids CB blits and
+            // CB/DB EOP drains on the graphics queue).
+            let reupload = !late && !shows_other;
             let ahead = if matches!(plan, BindlessSlotAction::CheckCpuUpload { allow_ahead: true })
             {
                 phase(&mut measure, 5, || {
@@ -4656,16 +4767,25 @@ impl State {
                         resource,
                         first,
                         there.filter(|_| partly.is_none()).unwrap_or(u64::MAX),
+                        reupload,
                     )
                 })
             } else {
                 None
             };
+            if matches!(ahead, Some(crate::texture::ahead::Taken::Busy)) {
+                host.texture_slot_later(index, write, frame, 1);
+                continue;
+            }
             if let Some(ahead) = &ahead {
                 use crate::texture::ahead::Taken;
-                let (Taken::New(job) | Taken::Known(job)) = ahead;
-                if let Some(handle) = heap.handle(index) {
+                let (Taken::New(job) | Taken::Known(job)) = ahead else {
+                    unreachable!();
+                };
+                if late && let Some(handle) = heap.handle(index) {
                     host.texture_slot_show_ahead(job, index, handle);
+                } else if shows_other && let Some(handle) = heap.handle(index) {
+                    host.texture_slot_flip_ahead(job, index, handle);
                 }
                 if changed.is_some() {
                     crate::texture::action_memory::add(4, 1);
@@ -4675,6 +4795,14 @@ impl State {
                 }
             }
             let late = late && ahead.is_none();
+            let shows_other = shows_other && ahead.is_none();
+            if ahead.is_none() && !baking && crate::texture::ahead::pending(resource) {
+                // An async copy-queue upload for this texture is still in flight;
+                // defer one frame rather than falling into `readable()` -> `ahead::listed()`
+                // and blocking the texture-picking thread until the copy queue lands.
+                host.texture_slot_later(index, write, frame, 1);
+                continue;
+            }
             if let Some(view) = &view
                 && ahead.is_none()
             {
@@ -4798,10 +4926,15 @@ impl State {
                     if blank {
                         HEAP_TEXTURES_BLANK[0].fetch_add(1, Ordering::Relaxed);
                     }
+                    let recheck_in = if ahead.is_some() {
+                        again_in.max(4)
+                    } else {
+                        again_in
+                    };
                     host.texture_slot_recheck(
                         index,
                         write,
-                        frame + again_in,
+                        frame + recheck_in,
                         (at, len),
                         print,
                         0,
@@ -5025,7 +5158,7 @@ impl State {
     }
 
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
-        list.ran(crate::waits::COMPUTE);
+        list.ran_stages(p.run_stages, p.uav_stages);
         #[cfg(feature = "diagnostics")]
         crate::memory::ray_probe::after_dispatch(list, p);
         #[cfg(feature = "diagnostics")]
@@ -6086,7 +6219,10 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
-        list.ran(crate::waits::DRAWS);
+        match p {
+            Some(p) => list.ran_stages(p.run_stages, p.uav_stages),
+            None => list.ran(crate::waits::DRAWS),
+        }
         #[cfg(feature = "diagnostics")]
         self.follow(list, false, "after");
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
@@ -6133,27 +6269,51 @@ impl State {
         if self.builder_written.is_empty() && !self.builder_unknown {
             return;
         }
-        let needed = !is_builder
-            || builder_needs_barrier(
-                self.builder_last_pipeline,
-                self.pipeline,
-                self.builder_unknown,
-                &self.builder_written,
-                &self.pending_builder_reads,
-                &self.pending_builder_writes,
-            );
-        if needed {
+        let reason = if !is_builder {
+            1
+        } else if self.builder_unknown {
+            2
+        } else if self.builder_last_pipeline != self.pipeline {
+            3
+        } else {
+            let overlaps = |a: (u64, u64), b: (u64, u64)| a.0 <= b.1 && b.0 <= a.1;
+            let mut hit = 0usize;
+            for &r in self
+                .pending_builder_reads
+                .iter()
+                .chain(self.pending_builder_writes.iter())
+            {
+                for &w in &self.builder_written {
+                    if overlaps(r, w) {
+                        hit = if r.0 == w.0 { 4 } else { 5 };
+                        break;
+                    }
+                }
+                if hit != 0 {
+                    break;
+                }
+            }
+            hit
+        };
+        if reason != 0 {
             emit_compute_uav_barrier(list, false);
             self.clear_builder_hazards(1);
         }
     }
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
-    pub(crate) fn copied(&mut self) {
+    /// If the copy ran on our compute copy shader (`clobbered_compute`), force
+    /// the next draw/dispatch to rebind its host pipeline and compute root state.
+    pub(crate) fn copied(&mut self, clobbered_compute: bool) {
         self.window = None;
         self.clear_builder_hazards(0);
         if self.batch.take().is_some() {
             crate::indirect::batch::count(crate::indirect::batch::BY_COPY);
+        }
+        if clobbered_compute {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            self.sent.begin(true);
         }
     }
 
@@ -7317,8 +7477,8 @@ fn plan_bindless_slot(
     title_fills: bool,
     is_alias: bool,
     tabled: bool,
-    late: bool,
-    fresh: bool,
+    not_baking: bool,
+    _fresh: bool,
 ) -> BindlessSlotAction {
     if !title_fills {
         return BindlessSlotAction::DoneImmediate;
@@ -7327,7 +7487,7 @@ fn plan_bindless_slot(
         return BindlessSlotAction::RefreshAliasViaReadable;
     }
     BindlessSlotAction::CheckCpuUpload {
-        allow_ahead: late && !tabled && fresh,
+        allow_ahead: not_baking && !tabled,
     }
 }
 
@@ -7357,9 +7517,11 @@ fn emit_compute_uav_barrier(list: &HostList, all_shading: bool) {
             &crate::waits::COMPUTE_UAV
         };
         // SAFETY: an open command list with Enhanced Barriers supported.
-        unsafe { crate::waits::record(&list7, barrier) };
+        unsafe { crate::waits::record_buffer_or_global(&list7, barrier) };
         if all_shading {
-            list.waited_mem(crate::waits::COMPUTE);
+            list.waited_buf_mem_for(crate::waits::COMPUTE, crate::waits::SHADERS);
+        } else {
+            list.waited_buf_mem_for(crate::waits::COMPUTE, crate::waits::COMPUTE);
         }
         return;
     }
@@ -7372,6 +7534,29 @@ fn emit_compute_uav_barrier(list: &HostList, all_shading: bool) {
     list.waited_mem(crate::waits::COMPUTE);
 }
 
+/// Byte range `[address, address + hlen - 1]` for intra-list BVH builder
+/// RAW/WAW hazard tracking.
+///
+/// - Unaligned addresses (`address & 0xFF != 0`, counters/postbuild size slots):
+///   capped to `16` bytes so adjacent 8-byte size slots do not falsely collide.
+/// - Known loose-window BVH sizes (`from_bvh` with `len != 512 KiB` uninit
+///   fallback) and D3D12 title scratch/BVH buffers (`!from_bvh`): exact byte
+///   length `len` so overlapping interior offsets inside shared scratch arenas
+///   stay conservatively serialized.
+fn builder_hazard_range(address: u64, len: u64, _from_bvh: bool) -> Option<(u64, u64)> {
+    const COUNTER_HAZARD_CAP: u64 = 16;
+    if len == 0 {
+        return None;
+    }
+    let hlen = if address & 0xFF != 0 {
+        len.min(COUNTER_HAZARD_CAP)
+    } else {
+        len
+    };
+    Some((address, address.saturating_add(hlen - 1)))
+}
+
+#[cfg(test)]
 fn builder_needs_barrier(
     last_pipeline: usize,
     pipeline: usize,
@@ -7431,7 +7616,10 @@ fn bvh_lengths(address: u64, shadow: &crate::shadow::Shadow) -> (u64, u64) {
 
 #[cfg(test)]
 mod rt_tests {
-    use super::{builder_needs_barrier, bvh_lengths_from, rt_indirect_needs_fresh_batch};
+    use super::{
+        builder_hazard_range, builder_needs_barrier, bvh_lengths_from,
+        rt_indirect_needs_fresh_batch,
+    };
 
     #[test]
     fn bvh_write_len_prefers_exact_packed_size_and_covers_cross_boundary_structures() {
@@ -7507,6 +7695,27 @@ mod rt_tests {
             &[(300, 302)],
             &[(400, 401)]
         ));
+        // Two small BLASes sharing one 64 KiB page are disjoint in byte ranges.
+        let blas_a = builder_hazard_range(0x10_0000_0000, 12 << 10, true).unwrap();
+        let blas_b = builder_hazard_range(0x10_0000_4000, 12 << 10, true).unwrap();
+        assert!(!builder_needs_barrier(
+            0x1111,
+            0x1111,
+            false,
+            &[blas_a],
+            &[(0x10_0000_4000, 0x10_0000_40ff)],
+            &[blas_b]
+        ));
+        // Non-window 32 MiB buffer tail keeps full length for conservative hazard checks.
+        assert_eq!(
+            builder_hazard_range(0x10_0000_0000, 32 << 20, false),
+            Some((0x10_0000_0000, 0x10_01ff_ffff))
+        );
+        // Adjacent 8-byte unaligned counter slots at +16 are disjoint.
+        assert_eq!(
+            builder_hazard_range(0x10_0000_0010, 32 << 20, false),
+            Some((0x10_0000_0010, 0x10_0000_001f))
+        );
     }
 
     #[test]

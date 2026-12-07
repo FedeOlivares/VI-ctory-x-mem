@@ -193,6 +193,38 @@ fn hurry(recording: &Arc<Recording>) {
         HURRIED.fetch_add(1, Relaxed);
     }
 }
+
+/// Promotes unfinished recordings that are currently blocking the submission
+/// lane to the very front of [`URGENT`] (ahead of later-frame lists).
+pub(crate) fn urgent_front(recordings: &[Arc<Recording>]) {
+    if !urgent_on() {
+        return;
+    }
+    let mut ready = held(&READY);
+    let mut urgent = held(&URGENT);
+    let mut moved = false;
+    for rec in recordings.iter().rev() {
+        if rec.done() {
+            continue;
+        }
+        if let Some(at) = ready.iter().position(|r| Arc::ptr_eq(r, rec))
+            && let Some(r) = ready.remove(at)
+        {
+            urgent.push_front(r);
+            moved = true;
+        } else if let Some(at) = urgent.iter().position(|r| Arc::ptr_eq(r, rec))
+            && at > 0
+            && let Some(r) = urgent.remove(at)
+        {
+            urgent.push_front(r);
+            moved = true;
+        }
+    }
+    if moved {
+        HURRIED.fetch_add(1, Relaxed);
+        WORK.notify_all();
+    }
+}
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -356,7 +388,12 @@ fn back_list(kind: u32) -> This {
 
 fn start() {
     let threads = std::thread::available_parallelism().map_or(THREADS, |n| n.get().min(THREADS));
-    let priority: Option<i32> = Some(-1);
+    // Run at normal priority (still below `victory-submit` ABOVE_NORMAL, but above
+    // background `dstorage`, `page residency`, and `pipeline` workers) so critical-path
+    // list translation is not preempted during heavy world streaming.
+    let priority: Option<i32> = std::env::var("VICTORY_THIN_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse().ok());
     for i in 0..threads {
         let worker = move || {
             if let Some(p) = priority {

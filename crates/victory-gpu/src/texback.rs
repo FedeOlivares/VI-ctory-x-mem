@@ -180,6 +180,17 @@ pub(crate) fn remapped(at: usize, len: usize) {
     invalidate(|_, start, stop| at < stop && start < end);
 }
 
+pub(crate) fn remapped_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    invalidate(|_, start, stop| {
+        ranges
+            .iter()
+            .any(|&(at, len)| at < stop && start < at.saturating_add(len))
+    });
+}
+
 pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     layout: victory_formats::texture::Layout,

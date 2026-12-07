@@ -75,6 +75,8 @@ pub(super) trait Work: Send {
     }
     /// Waits until a folded one is free to go.
     fn settle(_: &Self::Ask) {}
+    /// Called when a head's wait is unmet and the lane is about to sleep.
+    fn boost_wait(_: &Self::Ask) {}
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
     fn take_along(&mut self, next: Self) -> Result<bool, Self>
@@ -321,7 +323,7 @@ impl<W: Work> Lane<W> {
                 }
                 (state.asked, state.next)
             };
-            self.look(limit);
+            self.look_any(limit);
             let mut state = self.lock();
             state.served = state.served.max(asked);
             drop(state);
@@ -331,8 +333,17 @@ impl<W: Work> Lane<W> {
     }
 
     /// Does what is free to run of the entries before number `limit`.
+    #[cfg(test)]
     pub(super) fn look(&self, limit: u64) {
-        while self.step(limit) {}
+        let _ = self.look_any(limit);
+    }
+
+    fn look_any(&self, limit: u64) -> bool {
+        let mut did = false;
+        while self.step(limit) {
+            did = true;
+        }
+        did
     }
 
     /// The parts of `entry`, which stands for them, in place `at`.
@@ -391,6 +402,11 @@ impl<W: Work> Lane<W> {
                 // frames (`super::present`). (Not while there is work whose
                 // parts are not known: it may be what is waited for.)
                 if folded {
+                    for (_, _, ask, _) in &heads {
+                        if let Some(ask) = ask {
+                            W::boost_wait(ask);
+                        }
+                    }
                     return false;
                 }
                 let state = self.lock();
@@ -592,14 +608,19 @@ enum Job {
     /// A submission whose lists are being translated ([`crate::list::thin`]):
     /// the parts of it are known when they are.
     Lists(usize, Recordings),
-    /// Parts taken along with a submission ([`crate::host::JOINS`]): where they
-    /// begin in the order, and the signals given behind them.
+    /// Parts taken along with a submission ([`crate::host::JOINS`]): the queue
+    /// of the latest merged run, the lists and order, `parts` where a GPU
+    /// `joint()` barrier is needed (after a folded Wait/Value or queue switch),
+    /// deferred fence signals, whether a Wait/Value was folded since the last
+    /// run, and how many additional `Job::Run` items were merged.
     Joined(
         usize,
         Vec<crate::list::Detached>,
         Vec<usize>,
         Vec<usize>,
         Vec<(usize, u64)>,
+        bool,
+        usize,
     ),
     /// A signal of the queue's.
     Signal(usize, u64),
@@ -656,6 +677,12 @@ impl Work for Job {
     fn settle(ask: &Ask) {
         if let Ask::Lists(recordings) = ask {
             recordings.iter().for_each(|r| r.wait());
+        }
+    }
+
+    fn boost_wait(ask: &Ask) {
+        if let Ask::Lists(recordings) = ask {
+            crate::list::thin::urgent_front(recordings);
         }
     }
 
@@ -722,8 +749,8 @@ impl Work for Job {
         // Nothing but waits and signals that a submission may follow.
         let (count, lists, signals) = match self {
             Job::Run(_, lists, order) => (1, (&*lists, &*order), &[][..]),
-            Job::Joined(_, lists, order, parts, signals) => {
-                (1 + parts.len(), (&*lists, &*order), &signals[..])
+            Job::Joined(_, lists, order, _, signals, _, merged) => {
+                (1 + *merged, (&*lists, &*order), &signals[..])
             }
             _ => return Err(next),
         };
@@ -758,10 +785,20 @@ impl Work for Job {
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Map(..) => return Err(next),
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
-        let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
-            Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
-            Job::Joined(queue, lists, order, parts, signals) => {
-                (queue, lists, order, parts, signals)
+        let (
+            mut last_queue,
+            mut lists,
+            mut order,
+            mut parts,
+            mut signals,
+            mut sync_pending,
+            mut merged_runs,
+        ) = match taken {
+            Job::Run(queue, lists, order) => {
+                (queue, lists, order, Vec::new(), Vec::new(), false, 0usize)
+            }
+            Job::Joined(queue, lists, order, parts, signals, sync_pending, merged_runs) => {
+                (queue, lists, order, parts, signals, sync_pending, merged_runs)
             }
             other => {
                 *self = other;
@@ -770,16 +807,38 @@ impl Work for Job {
         };
         let run = matches!(next, Job::Run(..));
         match next {
-            Job::Run(_, more, then) => {
-                parts.push(order.len());
+            Job::Run(next_queue, more, then) => {
+                // Consecutive `ExecuteCommandLists` on the same title queue
+                // with no folded Wait/Value in between have no implicit GPU
+                // barrier in D3D12 (and each `HostList` resets `ran`/`dirty`
+                // to `ALL_WORK`, so title barriers in `more` still wait for
+                // earlier lists); only insert a `joint()` across queue
+                // switches or after a folded Wait/Value.
+                if sync_pending || next_queue != last_queue {
+                    parts.push(order.len());
+                } else {
+                    crate::host::note_same_queue_joint_skipped();
+                }
+                last_queue = next_queue;
+                sync_pending = false;
+                merged_runs += 1;
                 order.extend(then.into_iter().map(|i| i + lists.len()));
                 lists.extend(more);
                 STATS[JOINED].fetch_add(1, Relaxed);
             }
             Job::Signal(fence, value) => signals.push((fence, value)),
+            Job::Wait(..) | Job::Value(..) => sync_pending = true,
             _ => {}
         }
-        *self = Job::Joined(queue, lists, order, parts, signals);
+        *self = Job::Joined(
+            last_queue,
+            lists,
+            order,
+            parts,
+            signals,
+            sync_pending,
+            merged_runs,
+        );
         Ok(run)
     }
 
@@ -819,20 +878,21 @@ impl Work for Job {
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
-            Job::Joined(queue, lists, order, parts, signals) => {
+            Job::Joined(queue, lists, order, parts, signals, _, merged_runs) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {
                     format!(
-                        "RUN {} parts of submissions in one, {} lists (its thread's)",
-                        1 + parts.len(),
+                        "RUN {} parts of submissions in one ({} joints), {} lists (its thread's)",
+                        1 + merged_runs,
+                        parts.len(),
                         order.len()
                     )
                 });
                 #[cfg(feature = "diagnostics")]
                 crate::host::rtstamps::queued(
                     queue,
-                    1 + parts.len() as u64,
+                    1 + merged_runs as u64,
                     lists.iter().map(|l| l.host().list.key()),
                 );
                 match crate::host::host() {
@@ -840,7 +900,7 @@ impl Work for Job {
                     None => drop(lists),
                 }
                 // (A part that had no list is one all the same.)
-                QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
+                QUEUED.fetch_sub(1 + merged_runs as u64, Relaxed);
                 for (fence, value) in signals {
                     late_or_now(fence, value);
                 }

@@ -146,6 +146,26 @@ pub(crate) fn lock_timed<T>(
     held
 }
 
+pub(crate) fn read_timed<T>(
+    lock: &std::sync::RwLock<T>,
+    which: usize,
+) -> std::sync::RwLockReadGuard<'_, T> {
+    let start = crate::clock::Instant::now();
+    let held = lock.read().unwrap_or_else(|e| e.into_inner());
+    LOCK_WAIT_LONGEST_US[which].fetch_max(start.elapsed().as_micros() as u64, Relaxed);
+    held
+}
+
+pub(crate) fn write_timed<T>(
+    lock: &std::sync::RwLock<T>,
+    which: usize,
+) -> std::sync::RwLockWriteGuard<'_, T> {
+    let start = crate::clock::Instant::now();
+    let held = lock.write().unwrap_or_else(|e| e.into_inner());
+    LOCK_WAIT_LONGEST_US[which].fetch_max(start.elapsed().as_micros() as u64, Relaxed);
+    held
+}
+
 /// The longest fingerprint since the last frame line: microseconds, bytes,
 /// and whether any of them lay on the card (read through the bus, a
 /// hundredth or less of the speed of the PC's memory). Phase 1's longest

@@ -627,7 +627,11 @@ fn record_clamp(
             ]),
             Around::Named(precise, stages) => {
                 if stages != 0 {
-                    crate::waits::record(precise, &crate::waits::after(stages));
+                    crate::waits::record_buffer(
+                        precise,
+                        dst,
+                        &crate::waits::after_scoped(stages, crate::waits::COMPUTE, true),
+                    );
                 }
             }
         }
@@ -650,7 +654,9 @@ fn record_clamp(
                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                 ),
             ]),
-            Around::Named(precise, _) => crate::waits::record(precise, &crate::waits::CLAMPED),
+            Around::Named(precise, _) => {
+                crate::waits::record_buffer(precise, dst, &crate::waits::CLAMPED)
+            }
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -717,10 +723,14 @@ pub(crate) fn renew_budget(list: &HostList, card: &ID3D12Resource, notes: &ID3D1
         l.SetComputeRootUnorderedAccessView(0, card.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(1, notes.GetGPUVirtualAddress());
         l.Dispatch(1, 1, 1);
-        crate::waits::record(precise, &crate::waits::after(crate::waits::COMPUTE));
+        crate::waits::record_buffer(
+            precise,
+            card,
+            &crate::waits::after_scoped(crate::waits::COMPUTE, crate::waits::COMPUTE, true),
+        );
     }
-    list.ran(crate::waits::COMPUTE);
-    list.waited_mem(crate::waits::COMPUTE);
+    list.ran_buf_only(crate::waits::COMPUTE);
+    list.waited_buf_mem_for(crate::waits::COMPUTE, crate::waits::COMPUTE);
     true
 }
 
@@ -817,7 +827,7 @@ pub(crate) fn open_batch(
         signature.as_ref().map(|s| (s, &upload, offset)),
         renew,
     );
-    list.ran(crate::waits::COMPUTE);
+    list.ran_buf_only(crate::waits::COMPUTE);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     let table = unsafe { batch::Table::new(at, base, &ids[..shape.sources], shape) };

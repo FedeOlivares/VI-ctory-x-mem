@@ -1822,6 +1822,12 @@ fn make_ahead(page: usize, rip: usize) {
     let _ = sender.try_send((page, rip));
 }
 
+pub(crate) fn is_protected(at: usize) -> bool {
+    const K64: usize = 64 << 10;
+    let (first, last) = (at / BLOCK, (at + K64).div_ceil(BLOCK));
+    PROTECTED.any(first, last)
+}
+
 pub(crate) fn retire(at: usize) -> bool {
     const K64: usize = 64 << 10;
     let (first, last) = (at / BLOCK, (at + K64).div_ceil(BLOCK));
@@ -3107,6 +3113,39 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     unguard(&g, &blocks);
 }
 
+pub(crate) fn views_mapped_batch(mapped: &[(usize, u64, usize)]) {
+    if mapped.is_empty() {
+        return;
+    }
+    let mut protected_ranges: Vec<(usize, usize)> = Vec::new();
+    for &(section, offset, len) in mapped {
+        let ranges = crate::inplace::views_of_section(section, offset, len);
+        if ranges
+            .iter()
+            .any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK)))
+        {
+            protected_ranges.extend(ranges);
+        }
+    }
+    if protected_ranges.is_empty() {
+        return;
+    }
+    let g = guards(Site::ViewsMapped);
+    let mut blocks: Vec<usize> = protected_ranges
+        .iter()
+        .flat_map(|&(at, n)| {
+            g.protected
+                .range(at / BLOCK..(at + n).div_ceil(BLOCK))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    blocks.sort_unstable();
+    blocks.dedup();
+    #[cfg(feature = "diagnostics")]
+    ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    unguard(&g, &blocks);
+}
+
 /// Held by the runtime while it changes what title memory shows: one
 /// change at a time.
 static MAPPING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -3254,6 +3293,136 @@ pub fn title_memory_views_ready(at: usize, len: usize) {
     if len != 0 {
         crate::descriptor::host::remapped(at, len);
     }
+}
+
+/// Batched [`title_memory_unmapping`] for a group of non-overlapping `(at, len)`
+/// ranges (used by `xmem::bind::apply`): acquires `texback`, `descriptor::host`,
+/// `inplace::VIEWS`, and `watch::GUARDS` once for the entire group instead of
+/// once per ~1.4-page run.
+pub fn title_memory_unmapping_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    crate::texback::remapped_batch(ranges);
+    for &(at, len) in ranges {
+        if len != 0 {
+            forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+        }
+    }
+    crate::descriptor::host::remapped_batch(ranges);
+    crate::inplace::views_gone_batch(ranges);
+    crate::inplace::title_memory_freeing_batch(ranges);
+    let mut g = guards(Site::Changed);
+    let changing = CHANGING.get().0;
+    let mut set_changing = false;
+    let mut absent_blocks = Vec::new();
+    let mut foreign_blocks = Vec::new();
+    let mut aliased_blocks = Vec::new();
+    let mut prot_blocks = Vec::new();
+    for &(at, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let first = at / BLOCK;
+        let last = at.saturating_add(len).div_ceil(BLOCK);
+        absent_blocks.extend(g.absent.range(first..last));
+        foreign_blocks.extend(g.foreign.range(first..last).copied());
+        aliased_blocks.extend(g.aliased.range(first..last));
+        prot_blocks.extend(g.protected.range(first..last));
+        if changing {
+            set_changing = true;
+            match g.changing.last_mut() {
+                Some(before) if before.1 == first => before.1 = last,
+                _ => g.changing.push((first, last)),
+            }
+        }
+    }
+    if set_changing {
+        CHANGING.set((true, true));
+    }
+    for block in absent_blocks {
+        g.absent.remove(block);
+        if g.held.remove(block) {
+            PUBLISHED.clear(block);
+        }
+    }
+    for block in foreign_blocks {
+        g.foreign.remove(&block);
+    }
+    for block in aliased_blocks {
+        g.aliased.remove(block);
+    }
+    for block in prot_blocks {
+        g.protected.remove(block);
+        g.clean.remove(block);
+        PUBLISHED.clear(block);
+        PROTECTED.clear(block);
+    }
+}
+
+/// Batched post-bind registration for `xmem::bind::apply`: performs
+/// `title_memory_remapped`, `title_memory_view`, and `title_memory_views_ready`
+/// for every `(at, len, section, offset, was_open)` run under one lock per
+/// subsystem (skipping redundant `views_gone`/`freeing` on `Replace` runs that
+/// were just cleared by [`title_memory_unmapping_batch`]).
+pub fn title_memory_mapped_batch(runs: &[(usize, usize, usize, u64, bool)]) {
+    if runs.is_empty() {
+        return;
+    }
+    let all_ranges: Vec<(usize, usize)> = runs.iter().map(|&(at, len, ..)| (at, len)).collect();
+    let open_ranges: Vec<(usize, usize)> = runs
+        .iter()
+        .filter(|&&(_, _, _, _, was_open)| was_open)
+        .map(|&(at, len, ..)| (at, len))
+        .collect();
+    if !open_ranges.is_empty() {
+        crate::texback::remapped_batch(&open_ranges);
+        crate::inplace::views_gone_batch(&open_ranges);
+        crate::inplace::title_memory_freeing_batch(&open_ranges);
+    }
+    {
+        let mut g = guards(Site::Changed);
+        let mut absent_blocks = Vec::new();
+        let mut foreign_blocks = Vec::new();
+        let mut aliased_blocks = Vec::new();
+        for &(at, len) in &all_ranges {
+            if len == 0 {
+                continue;
+            }
+            let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+            absent_blocks.extend(g.absent.range(range.clone()));
+            foreign_blocks.extend(g.foreign.range(range.clone()).copied());
+            aliased_blocks.extend(g.aliased.range(range));
+        }
+        for block in absent_blocks {
+            g.absent.remove(block);
+            if g.held.remove(block) {
+                PUBLISHED.clear(block);
+            }
+        }
+        for block in foreign_blocks {
+            g.foreign.remove(&block);
+        }
+        for block in aliased_blocks {
+            g.aliased.remove(block);
+        }
+        for &(at, len) in &all_ranges {
+            if len != 0 {
+                open(&g, at, at.saturating_add(len));
+            }
+        }
+    }
+    let view_runs: Vec<(usize, usize, usize, u64)> = runs
+        .iter()
+        .map(|&(at, len, section, offset, _)| (at, len, section, offset))
+        .collect();
+    let notify = crate::inplace::views_insert_batch(&view_runs);
+    if !notify.is_empty() {
+        views_mapped_batch(&notify);
+    }
+    // Notify placed texture slots once every view in this batch is populated
+    // in `inplace::VIEWS`.
+    crate::descriptor::host::remapped_batch(&all_ranges);
 }
 
 pub fn title_memory_freed(at: usize, len: usize) {

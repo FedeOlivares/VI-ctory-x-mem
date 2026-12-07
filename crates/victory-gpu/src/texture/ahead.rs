@@ -30,23 +30,36 @@ const PENDING: u8 = 1;
 const DONE: u8 = 2;
 pub(crate) const LISTED: u8 = 3;
 
-/// Bytes of title memory on their way at most: past it uploads go into the
-/// lists, as before.
-const MOST: u64 = 96 << 20;
+/// Bytes of title memory on their way at most: new/mip-change textures defer
+/// past `MOST`, while bindless re-uploads defer past `REUPLOAD_MOST` so they
+/// never starve new textures onto direct-queue preludes.
+const MOST: u64 = 64 << 20;
+const REUPLOAD_MOST: u64 = 16 << 20;
 /// Bytes and textures of one submission at most.
-const BATCH: (u64, usize) = (16 << 20, 64);
+const BATCH: (u64, usize) = (4 << 20, 16);
+
+/// [`Job::copy_state`]: still queued or CPU-detiling (stealable by a direct
+/// list); committed to the copy worker for SDMA submit or abort; stolen by
+/// `listed()`.
+const COPY_OPEN: u8 = 0;
+const COPY_COMMITTED: u8 = 1;
+const COPY_STOLEN: u8 = 2;
 
 /// An upload on its way.
 pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
+    prev_ahead: u8,
+    reupload: bool,
     asked: crate::clock::Instant,
+    copy_state: AtomicU8,
     /// What to do when it has run; `None`: it has.
     then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
 }
 
 impl Job {
-    /// Calls `f` when the copy has run: now if it has (never if aborted/unstaged).
+    /// Calls `f` when the copy has run: now if it has (or re-queues the slot
+    /// via `remapped` if aborted/stolen before `then` was attached).
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
         let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
         match then.as_mut() {
@@ -55,6 +68,11 @@ impl Job {
                 drop(then);
                 if self.copy.ahead.load(std::sync::atomic::Ordering::Acquire) == DONE {
                     f();
+                } else {
+                    crate::descriptor::host::remapped(
+                        self.staging.memory as usize,
+                        self.staging.read,
+                    );
                 }
             }
         }
@@ -67,9 +85,17 @@ pub(crate) enum Taken {
     New(Arc<Job>),
     /// One already on its way, or that has run.
     Known(Arc<Job>),
+    /// An upload for this texture is already in flight (or the copy queue is
+    /// temporarily at its byte cap): defer the slot rather than falling back to
+    /// a direct list prelude that would block on `listed()`.
+    Busy,
 }
 
-static QUEUE: (Mutex<VecDeque<Arc<Job>>>, Condvar) = (Mutex::new(VecDeque::new()), Condvar::new());
+/// `(high, low)`: new/mip-change uploads in `high` run before `reupload`s in `low`.
+static QUEUE: (Mutex<(VecDeque<Arc<Job>>, VecDeque<Arc<Job>>)>, Condvar) = (
+    Mutex::new((VecDeque::new(), VecDeque::new())),
+    Condvar::new(),
+);
 /// Those on their way, by host copy ([`HostTexture::serial`]).
 static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
 static LANDED: Condvar = Condvar::new();
@@ -77,62 +103,90 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 /// Since the start: uploads, bytes, microseconds from the asking until the
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Turned-down breakdown: listed, flags, state, host_wrote, alias, cas, no_stg, filt.
+static REJECTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
-/// Takes the first upload of `resource`'s levels from `first` on, `there` of
-/// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
-pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
-    claim(resource, first, there)
+/// Takes an upload (or bindless re-upload of a `COMMON`-state texture never
+/// touched by a direct list) of `resource`'s levels from `first` on, `there`
+/// of whose bytes are mapped (`u64::MAX`: not known). `reupload` is true when
+/// the slot already shows this texture and title memory changed underneath it.
+/// `None`: fall back to the direct list's prelude.
+pub(crate) fn take(resource: This, first: u32, there: u64, reupload: bool) -> Option<Taken> {
+    claim(resource, first, there, reupload)
 }
 
-fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
+fn claim(resource: This, first: u32, there: u64, reupload: bool) -> Option<Taken> {
     workers()?;
-    let turned_down = || {
+    let turned_down = |why: usize| {
         STATS[4].fetch_add(1, Relaxed);
+        REJECTS[why].fetch_add(1, Relaxed);
         None
     };
     let copy = crate::resource::host_copy(resource)?;
-    if copy.ahead.load(Relaxed) == PENDING {
+    let prev = copy.ahead.load(std::sync::atomic::Ordering::Acquire);
+    if prev == PENDING {
+        // On a re-upload whose underlying memory changed while an async upload
+        // is already in flight, defer the slot one frame rather than falling
+        // back to a direct-list prelude (which blocks in `listed()` on LANDED).
+        if reupload {
+            return Some(Taken::Busy);
+        }
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way
             .iter()
-            .find(|(serial, _)| *serial == copy.serial)
-            .map(|(_, job)| Taken::Known(job.clone()));
+            .find(|(serial, job)| *serial == copy.serial && job.staging.first <= first)
+            .map(|(_, job)| Taken::Known(job.clone()))
+            .or(Some(Taken::Busy));
     }
-    let most = MOST;
-    if BYTES.load(Relaxed) >= most
-        || copy.flags() & 0x7 != 0
-        || copy.state.load(Relaxed) != 0
-        || copy.grown.load(Relaxed)
-        || copy
-            .holds
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-        || !crate::pool::fresh(&copy.texture)
-        || super::host_wrote(resource as usize)
-        || crate::resource::alias_of(resource).is_some()
-    {
-        return turned_down();
+    if prev != NONE && prev != DONE {
+        return turned_down(0);
+    }
+    let reupload = reupload && !copy.grown.load(Relaxed);
+    let cap = if reupload { REUPLOAD_MOST } else { MOST };
+    if BYTES.load(Relaxed) >= cap {
+        return Some(Taken::Busy);
+    }
+    if copy.flags() & 0x7 != 0 {
+        return turned_down(1);
+    }
+    if copy.state.load(Relaxed) != 0 {
+        return turned_down(2);
+    }
+    if super::host_wrote(resource as usize) {
+        return turned_down(3);
+    }
+    if crate::resource::alias_of(resource).is_some() {
+        return turned_down(4);
     }
     if copy
         .ahead
-        .compare_exchange(NONE, PENDING, Relaxed, Relaxed)
+        .compare_exchange(
+            prev,
+            PENDING,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
         .is_err()
     {
-        return turned_down();
+        return turned_down(5);
     }
     super::PICKING.set(Some(there));
     let staging = super::staging(resource, &copy, first);
     super::PICKING.set(None);
-    let Some(staging) = staging.filter(|s| {
-        s.first == s.level0
-            && !s.uploaded.load(Relaxed)
-            && s.once.load(Relaxed)
-            && (!crate::um::touches_card(s.memory as usize, s.read))
-    }) else {
-        copy.ahead.store(LISTED, Relaxed);
-        return turned_down();
+    let Some(staging) = staging else {
+        copy.ahead
+            .store(prev, std::sync::atomic::Ordering::Release);
+        return turned_down(6);
     };
+    let ok = (staging.first == staging.level0
+        || staging.footprints.len() == (staging.mips - staging.first) as usize)
+        && !staging.uploaded.load(Relaxed)
+        && staging.once.load(Relaxed);
+    if !ok {
+        copy.ahead
+            .store(prev, std::sync::atomic::Ordering::Release);
+        return turned_down(7);
+    }
     staging.expected.store(
         if there == u64::MAX {
             super::mapped_bytes(staging.memory, staging.read)
@@ -144,7 +198,10 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let job = Arc::new(Job {
         staging,
         copy,
+        prev_ahead: prev,
+        reupload,
         asked: crate::clock::Instant::now(),
+        copy_state: AtomicU8::new(COPY_OPEN),
         then: Mutex::new(Some(Vec::new())),
     });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
@@ -157,30 +214,139 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
 
 /// Sends a job of [`take`] on its way.
 pub(crate) fn send(job: &Arc<Job>) {
-    QUEUE
-        .0
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back(job.clone());
+    if job.copy_state.load(std::sync::atomic::Ordering::Acquire) != COPY_OPEN {
+        return;
+    }
+    let mut queues = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if job.copy_state.load(std::sync::atomic::Ordering::Acquire) != COPY_OPEN {
+        return;
+    }
+    if job.reupload {
+        queues.1.push_back(job.clone());
+    } else {
+        queues.0.push_back(job.clone());
+    }
     QUEUE.1.notify_one();
+}
+
+/// Whether `view`'s host copy currently has an async upload in flight here.
+pub(crate) fn is_pending_view(view: &crate::descriptor::View) -> bool {
+    crate::descriptor::host::shown_copy(view)
+        .is_some_and(|copy| copy.ahead.load(std::sync::atomic::Ordering::Acquire) == PENDING)
 }
 
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
 pub(crate) fn listed(copy: &HostTexture) {
-    if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
-        return;
-    }
-    STATS[5].fetch_add(1, Relaxed);
-    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-    let started = crate::clock::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial)
-        && started.elapsed().as_millis() < 1000
-    {
-        way = LANDED
-            .wait_timeout(way, std::time::Duration::from_millis(50))
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
+    loop {
+        let cur = copy.ahead.load(std::sync::atomic::Ordering::Acquire);
+        if cur == LISTED {
+            return;
+        }
+        if cur == PENDING {
+            // If the job is still queued OR popped by a copy worker that is
+            // still CPU-detiling (not yet committed to SDMA submission), steal
+            // it immediately even when it carries bindless slot-flip callbacks:
+            // dropping `job.then` and re-marking the texture's memory range via
+            // `descriptor::host::remapped` lets `picked_textures` flip the slot
+            // once the direct list's own upload lands, avoiding 30-78 ms
+            // worker-thread stalls behind the async copy-queue backlog.
+            let queued = {
+                let mut queues = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+                let steal_from = |q: &mut VecDeque<Arc<Job>>| {
+                    q.iter()
+                        .position(|job| job.copy.serial == copy.serial)
+                        .and_then(|pos| q.remove(pos))
+                };
+                steal_from(&mut queues.1).or_else(|| steal_from(&mut queues.0))
+            };
+            let stolen = if let Some(job) = queued {
+                if job
+                    .copy_state
+                    .compare_exchange(
+                        COPY_OPEN,
+                        COPY_STOLEN,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+                    way.retain(|(serial, _)| *serial != copy.serial);
+                    copy.ahead
+                        .store(LISTED, std::sync::atomic::Ordering::Release);
+                    LANDED.notify_all();
+                    Some(job)
+                } else {
+                    None
+                }
+            } else {
+                let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+                let candidate = way
+                    .iter()
+                    .position(|(serial, _)| *serial == copy.serial)
+                    .and_then(|pos| {
+                        let job = &way[pos].1;
+                        if job
+                            .copy_state
+                            .compare_exchange(
+                                COPY_OPEN,
+                                COPY_STOLEN,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            Some(way.swap_remove(pos).1)
+                        } else {
+                            None
+                        }
+                    });
+                if candidate.is_some() {
+                    copy.ahead
+                        .store(LISTED, std::sync::atomic::Ordering::Release);
+                    LANDED.notify_all();
+                }
+                candidate
+            };
+            if let Some(job) = stolen {
+                BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+                let had_then = job
+                    .then
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .is_some_and(|v| !v.is_empty());
+                if had_then {
+                    crate::descriptor::host::remapped(job.staging.memory as usize, job.staging.read);
+                }
+                return;
+            }
+            STATS[5].fetch_add(1, Relaxed);
+            let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+            let started = crate::clock::Instant::now();
+            while copy.ahead.load(std::sync::atomic::Ordering::Acquire) == PENDING
+                && started.elapsed().as_millis() < 1000
+            {
+                way = LANDED
+                    .wait_timeout(way, std::time::Duration::from_millis(50))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            continue;
+        }
+        if copy
+            .ahead
+            .compare_exchange(
+                cur,
+                LISTED,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return;
+        }
     }
 }
 
@@ -205,7 +371,7 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..2 {
+            for n in 0..4 {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new()
                     .name(format!("uploads ahead {n}"))
@@ -251,25 +417,48 @@ impl Worker {
         loop {
             let mut jobs = Vec::new();
             {
-                let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-                while queue.is_empty() {
-                    queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+                let mut queues = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+                while queues.0.is_empty() && queues.1.is_empty() {
+                    queues = QUEUE.1.wait(queues).unwrap_or_else(|e| e.into_inner());
                 }
                 let mut bytes = 0;
-                while bytes < BATCH.0
-                    && jobs.len() < BATCH.1
-                    && let Some(job) = queue.pop_front()
-                {
+                while bytes < BATCH.0 && jobs.len() < BATCH.1 {
+                    let Some(job) = queues.0.pop_front().or_else(|| queues.1.pop_front()) else {
+                        break;
+                    };
                     bytes += job.staging.read as u64;
                     jobs.push(job);
                 }
             }
             for job in &jobs {
-                job.staging.refresh();
+                if job.copy_state.load(std::sync::atomic::Ordering::Acquire) == COPY_OPEN {
+                    job.staging.refresh_background();
+                }
             }
-            let (staged, unstaged): (Vec<_>, Vec<_>) = jobs
-                .into_iter()
-                .partition(|job| job.staging.staged.load(std::sync::atomic::Ordering::Acquire));
+            let mut staged = Vec::new();
+            let mut unstaged = Vec::new();
+            for job in jobs {
+                if job
+                    .copy_state
+                    .compare_exchange(
+                        COPY_OPEN,
+                        COPY_COMMITTED,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    // Stolen by a direct list before SDMA submission; the
+                    // stealer already updated `copy.ahead`, `BYTES`, and
+                    // `ON_THEIR_WAY`.
+                    continue;
+                }
+                if job.staging.staged.load(std::sync::atomic::Ordering::Acquire) {
+                    staged.push(job);
+                } else {
+                    unstaged.push(job);
+                }
+            }
             if !unstaged.is_empty() {
                 abort_jobs(unstaged);
             }
@@ -355,7 +544,7 @@ fn abort_jobs(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
         job.copy
             .ahead
-            .store(NONE, std::sync::atomic::Ordering::Release);
+            .store(job.prev_ahead, std::sync::atomic::Ordering::Release);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
         crate::descriptor::host::remapped(job.staging.memory as usize, job.staging.read);
     }
@@ -381,6 +570,12 @@ fn finish(jobs: Vec<Arc<Job>>) {
         if super::ledger::on() {
             super::ledger::filled(&job.staging);
         }
+        // A host copy that replaced one with fewer levels or from an evicted
+        // block: its SDMA copy has already landed, so remake every other slot
+        // viewing it on the next pass.
+        if job.staging.first == job.staging.level0 && job.copy.grown.swap(false, Relaxed) {
+            crate::descriptor::host::levels_changed(job.staging.memory as u64);
+        }
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     {
@@ -396,11 +591,19 @@ fn finish(jobs: Vec<Arc<Job>>) {
         let most = STATS[3].fetch_max(us, Relaxed).max(us);
         if n == 1 || n.is_multiple_of(5000) {
             tracing::info!(
-                "textures uploaded ahead of the lists, since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists",
+                "textures uploaded ahead of the lists, since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down (listed={} flags={} state={} wrote={} alias={} cas={} no_stg={} filt={}), {} waited for by lists",
                 bytes >> 20,
                 all as f64 / n as f64 / 1e3,
                 most as f64 / 1e3,
                 STATS[4].load(Relaxed),
+                REJECTS[0].load(Relaxed),
+                REJECTS[1].load(Relaxed),
+                REJECTS[2].load(Relaxed),
+                REJECTS[3].load(Relaxed),
+                REJECTS[4].load(Relaxed),
+                REJECTS[5].load(Relaxed),
+                REJECTS[6].load(Relaxed),
+                REJECTS[7].load(Relaxed),
                 STATS[5].load(Relaxed)
             );
         }
@@ -410,6 +613,12 @@ fn finish(jobs: Vec<Arc<Job>>) {
         }
     }
     crate::descriptor::host::flip_now();
+}
+
+/// Whether `resource`'s host copy currently has a copy-queue upload in flight.
+pub(crate) fn pending(resource: This) -> bool {
+    crate::resource::made_copy(resource)
+        .is_some_and(|copy| copy.ahead.load(std::sync::atomic::Ordering::Acquire) == PENDING)
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what
@@ -462,12 +671,12 @@ mod tests {
             return;
         }
         assert!(!there(texture));
-        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else {
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX, false) else {
             panic!("not taken")
         };
         let (told, heard) = std::sync::mpsc::channel();
         let also = told.clone();
-        let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX) else {
+        let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX, false) else {
             panic!("not known")
         };
         assert!(Arc::ptr_eq(&job, &same));
@@ -479,7 +688,23 @@ mod tests {
             (heard.recv_timeout(wait), heard.recv_timeout(wait)),
             (Ok(1), Ok(2))
         );
-        assert!(there(texture) && claim(texture, 0, u64::MAX).is_none());
+        // While the uploaded staging stays cached in STAGING, claim refuses;
+        // once unstaged (as bindless texture passes do), a COMMON-state
+        // re-upload is accepted until a direct list calls `listed`.
+        assert!(there(texture) && claim(texture, 0, u64::MAX, false).is_none());
+        crate::texture::unstage(texture);
+        let Some(Taken::New(same_check_rejob)) = claim(texture, 0, u64::MAX, true) else {
+            panic!("reupload not taken after unstage")
+        };
+        assert!(matches!(claim(texture, 0, u64::MAX, true), Some(Taken::Busy)));
+        let rejob = same_check_rejob;
+        let (rtold, rheard) = std::sync::mpsc::channel();
+        rejob.then(move || rtold.send(3).unwrap());
+        send(&rejob);
+        assert_eq!(rheard.recv_timeout(wait), Ok(3));
+        crate::texture::unstage(texture);
+        listed(&copy);
+        assert!(claim(texture, 0, u64::MAX, true).is_none());
         // Level 0 as the card has it, and as the layout says.
         let layout = crate::resource::texture_memory(texture)
             .and_then(|(_, d)| {

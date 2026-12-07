@@ -534,6 +534,10 @@ pub(crate) struct HostPipeline {
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// `crate::waits` stage mask executed by this pipeline.
+    pub(crate) run_stages: u8,
+    /// `crate::waits` stage mask of stages in this pipeline that can store/atomic to UAVs.
+    pub(crate) uav_stages: u8,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -565,6 +569,31 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    fn stage_masks(stages: &[Stage], compute: bool) -> (u8, u8) {
+        if compute {
+            let dirty = if stages.is_empty() || stages.iter().any(|s| s.translated().writes_uav) {
+                crate::waits::COMPUTE
+            } else {
+                0
+            };
+            return (crate::waits::COMPUTE, dirty);
+        }
+        let mut run = crate::waits::DRAWS_NON_PIXEL;
+        let mut dirty = 0u8;
+        for s in stages {
+            let bit = if s.shader.stage == "pixel" {
+                run |= crate::waits::DRAWS_PIXEL;
+                crate::waits::DRAWS_PIXEL
+            } else {
+                crate::waits::DRAWS_NON_PIXEL
+            };
+            if s.translated().writes_uav {
+                dirty |= bit;
+            }
+        }
+        (run, dirty)
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad sample mask
     /// variant (`super::quad_pipeline`).
@@ -841,12 +870,15 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             #[cfg(feature = "diagnostics")]
             crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, true, &format!("{shaders:?}"));
+            let (run_stages, uav_stages) = Self::stage_masks(&bound, true);
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 root,
                 stages: bound,
+                run_stages,
+                uav_stages,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -914,12 +946,15 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             #[cfg(feature = "diagnostics")]
             crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &format!("{shaders:?}"));
+            let (run_stages, uav_stages) = Self::stage_masks(&bound, false);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
                 root,
                 stages: bound,
+                run_stages,
+                uav_stages,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -1047,12 +1082,15 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
+        let (run_stages, uav_stages) = Self::stage_masks(&bound, false);
         Some(HostPipeline {
             compute: false,
             mesh: false,
             pso,
             root,
             stages: bound,
+            run_stages,
+            uav_stages,
             name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),

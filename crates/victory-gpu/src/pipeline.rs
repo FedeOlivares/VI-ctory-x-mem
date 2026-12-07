@@ -165,6 +165,9 @@ pub(crate) struct Translated {
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
+    /// Whether the shader's code can store to any UAV (buffer or image,
+    /// [`stores_any_uav`]); true when its code is not known.
+    pub(crate) writes_uav: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
 }
@@ -267,6 +270,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         used: Vec::new(),
         tables: crate::draw::TablePlan::new(&[], &[]),
         stores: false,
+        writes_uav: false,
         stores_by_address: false,
     }));
     Some(Arc::new(Shader {
@@ -298,6 +302,7 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         crate::shader_cache::host_shader(container)?
     };
     let stores = programs.is_empty() || programs.iter().any(stores);
+    let writes_uav = programs.is_empty() || programs.iter().any(stores_any_uav);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => {
             Some(cs.threads)
@@ -322,6 +327,7 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         used,
         tables,
         stores,
+        writes_uav,
         stores_by_address,
     })
 }
@@ -481,6 +487,32 @@ fn stores(program: &victory_shader::NativeProgram) -> bool {
             | Encoding::Smem
             | Encoding::Flat
             | Encoding::Global => name.is_none_or(|n| {
+                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+            }),
+            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+            _ => false,
+        }
+    })
+}
+
+/// Whether a console program can store to any UAV (buffer OR image/texture) or
+/// has undecodable / indirect-jump code. Used to skip flushing UAV caches on
+/// read-only shader stages during Enhanced Barrier narrowing (`waits.rs`).
+#[cfg(windows)]
+fn stores_any_uav(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        let name = i.name();
+        match i.encoding {
+            Encoding::Mubuf
+            | Encoding::Mtbuf
+            | Encoding::Smem
+            | Encoding::Flat
+            | Encoding::Global
+            | Encoding::Mimg => name.is_none_or(|n| {
                 (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
             }),
             Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),

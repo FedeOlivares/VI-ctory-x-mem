@@ -9,12 +9,12 @@ const NEVER: u64 = 600;
 const BUSY: usize = 512;
 const WHOLE: usize = 64 << 20;
 const READ: usize = 4096;
-const PROBATION: u8 = 10;
+const PROBATION: u8 = 25;
 const WARM: u8 = 2;
 /// Sustained GPU-read ticks (1.6 s) required before moving a `card_written`
 /// page whole to VRAM, so transient Pool 15 pages the CPU reads right after
 /// creation stay in RAM instead of triggering whole-up + `DOWN_TOUCHED` churn,
-/// while persistent live RT BVHs promote fast at `MOST = 384`.
+/// while persistent Pool 7 dynamic buffers and live RT BVHs stay resident.
 const WARM_WRITTEN: u8 = 8;
 const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
@@ -459,11 +459,11 @@ pub fn window_written(window: usize, len: usize) {
     for index in collapsed {
         // A page written through the pool window (e.g., DirectStorage
         // streaming into Pool 15) had its read-only replica revoked: cool
-        // down its heat and hold it off the card for one probation window
-        // so the residency mover does not immediately re-replicate it on
-        // the next tick and ping-pong under `um->lock`.
+        // down its heat and strike it so one-time streamed pages back off
+        // cleanly while repeatedly overwritten streaming slots settle in RAM
+        // after `SETTLED` collisions instead of ping-ponging under `um->lock`.
         paged.hits[index].store(0, Ordering::Relaxed);
-        paged.quiet[index].store(PROBATION, Ordering::Relaxed);
+        strike(&paged, index);
     }
     for index in first..end {
         if let Some(cell) = paged.sums.get(index)
@@ -514,6 +514,10 @@ fn pool(id: usize) -> Option<Arc<Paged>> {
 
 /// A page's move is under way ([`Paged::holds`]).
 const MOVING: u32 = 1 << 31;
+/// A read-only replica copy is under way ([`Paged::holds`]): allows concurrent
+/// [`WindowHold`] reads/writes (which collapse `rep`), while serializing new
+/// `um::map` aliases of the exact same page without taking `um.state()`.
+const COPYING: u32 = 1 << 30;
 
 /// Waits while the atomic `word` holds `seen`, a value of its size (bounded:
 /// a move that takes a second or more is told, and waited for on).
@@ -545,6 +549,15 @@ pub(super) fn wait_word<A, V>(word: &A, seen: V, what: &str) {
 pub struct WindowHold {
     paged: Option<Arc<Paged>>,
     pages: std::ops::Range<usize>,
+}
+
+impl WindowHold {
+    pub(super) fn empty() -> Self {
+        Self {
+            paged: None,
+            pages: 0..0,
+        }
+    }
 }
 
 impl Drop for WindowHold {
@@ -604,7 +617,74 @@ pub fn hold_window(at: usize, len: usize) -> WindowHold {
     }
 }
 
-/// Takes the page for a move: false if a reader or writer holds it.
+/// Holds the pages of `[offset, offset + len)` of paged pool `id` across
+/// `um::map`, waiting only for any in-flight whole move or replica copy on
+/// those exact pages and collapsing existing replicas before a writable alias
+/// is installed.
+pub(super) fn alias_begin(id: usize, offset: u64, len: usize, writable: bool) -> WindowHold {
+    if !ACTIVE.load(Ordering::Relaxed) || len == 0 {
+        return WindowHold::empty();
+    }
+    let Some(paged) = pool(id) else {
+        return WindowHold::empty();
+    };
+    let first = (offset / K64 as u64) as usize;
+    let end = (offset + len as u64)
+        .div_ceil(K64 as u64)
+        .min(paged.pages() as u64) as usize;
+    if first >= end {
+        return WindowHold::empty();
+    }
+    for index in first..end {
+        let hold = &paged.holds[index];
+        loop {
+            let seen = hold.load(Ordering::Acquire);
+            if seen & (MOVING | COPYING) != 0 {
+                wait_word(hold, seen, "mapping a view of a moving page");
+            } else if hold
+                .compare_exchange(seen, seen + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+    }
+    if writable {
+        let collapsed = collapse_pages(&paged, first..end, DOWN_TOUCHED);
+        for index in collapsed {
+            paged.hits[index].store(0, Ordering::Relaxed);
+            strike(&paged, index);
+        }
+    }
+    WindowHold {
+        paged: Some(paged),
+        pages: first..end,
+    }
+}
+
+pub(super) fn any_moving(at: usize, len: usize) -> bool {
+    if !ACTIVE.load(Ordering::Relaxed) || at >= SPACE.1 || len == 0 {
+        return false;
+    }
+    let first = at >> 16;
+    let end = at.saturating_add(len).min(SPACE.1).div_ceil(K64);
+    let pools = POOLS.read().unwrap_or_else(|e| e.into_inner());
+    for page in first..end {
+        let Some((id, index)) = forward(page) else {
+            continue;
+        };
+        if pools
+            .get(id)
+            .and_then(Option::as_ref)
+            .is_some_and(|p| p.holds.get(index).is_some_and(|h| h.load(Ordering::Relaxed) & MOVING != 0))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Takes the page for a move: false if a reader, writer, alias, or copy holds it.
 fn claim(paged: &Paged, index: usize) -> bool {
     paged.holds[index]
         .compare_exchange(0, MOVING, Ordering::AcqRel, Ordering::Acquire)
@@ -614,6 +694,20 @@ fn claim(paged: &Paged, index: usize) -> bool {
 fn unclaim(paged: &Paged, index: usize) {
     use windows_sys::Win32::System::Threading::WakeByAddressAll;
     paged.holds[index].fetch_and(!MOVING, Ordering::Release);
+    // SAFETY: the address of a word the Arc keeps.
+    unsafe { WakeByAddressAll(paged.holds[index].as_ptr().cast()) };
+}
+
+/// Marks the page as undergoing a replica copy: false if any holder or move is active.
+fn claim_copy(paged: &Paged, index: usize) -> bool {
+    paged.holds[index]
+        .compare_exchange(0, COPYING, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+fn unclaim_copy(paged: &Paged, index: usize) {
+    use windows_sys::Win32::System::Threading::WakeByAddressAll;
+    paged.holds[index].fetch_and(!COPYING, Ordering::Release);
     // SAFETY: the address of a word the Arc keeps.
     unsafe { WakeByAddressAll(paged.holds[index].as_ptr().cast()) };
 }
@@ -1231,15 +1325,35 @@ fn tick(ticks: u64) {
                 }
                 if real {
                     hot[HOT_CPU] += 1;
+                    let written = copies() && card_written(paged, index);
+                    if written && flags & STRIKES != 0 {
+                        // Already barred from whole promotion while card-written:
+                        // do not waste retires budget or induce extra CPU faults.
+                        hot[HOT_WRITTEN] += 1;
+                        continue;
+                    }
                     if retires != 0 && flags & STRIKES != STRIKES && moves() {
-                        retires -= 1;
                         let views: Vec<usize> = paged.views_of(index).collect();
-                        if views.iter().all(|&view| {
+                        if views.iter().any(|&view| {
+                            lazy::state(view) == lazy::Kind::Real
+                                && crate::watch::is_protected(view)
+                        }) {
+                            // Write-watched pages cannot retire until the watch lifts:
+                            // hold them off for one probation window without burning
+                            // `retires` budget so unprotected hot pages (e.g., RT BVHs)
+                            // behind them are not starved.
+                            paged.quiet[index].store(PROBATION, Ordering::Relaxed);
+                        } else if views.iter().all(|&view| {
                             lazy::state(view) != lazy::Kind::Real || crate::watch::retire(view)
                         }) {
+                            retires -= 1;
                             paged.flags[index].fetch_or(RETIRED, Ordering::AcqRel);
                             paged.quiet[index].store(PROBATION, Ordering::Relaxed);
                             count(RETIRINGS, 1);
+                        } else {
+                            // Transiently blocked (e.g., kernel guard or busy page):
+                            // retry soon without starving subsequent pages this tick.
+                            paged.quiet[index].store(2, Ordering::Relaxed);
                         }
                     }
                     continue;
@@ -1384,12 +1498,17 @@ fn tick(ticks: u64) {
             }
         }
     }
+    let up_copy_pages: usize = up_copy_items.iter().map(|i| i.2).sum();
     let mut items = std::collections::VecDeque::with_capacity(
         down_items.len() + up_whole_items.len() + up_copy_items.len(),
     );
     items.extend(down_items);
     items.extend(up_whole_items);
-    items.extend(up_copy_items);
+    // Avoid firing a full-GPU-draining anchor_va copy submit for a trickle of
+    // < 16 replica pages; let them accumulate until >= 16 pages or every 4th wave.
+    if up_copy_pages >= 16 || ticks.is_multiple_of(WAVE * 4) {
+        items.extend(up_copy_items);
+    }
     *QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = items;
     for (id, index) in struck {
         if let Some(paged) = by_id(id) {
@@ -1405,14 +1524,16 @@ enum MoveKind {
     UpCopy,
 }
 
-/// Whole-move pages (`Down` and `UpWhole`) whose copies are waited for
-/// together: keeping whole batches at 32 bounds `touch_wait` and `settle`.
-const BATCH: usize = 32;
+/// Whole-move pages promoted up (`UpWhole`) whose copies are waited for
+/// together.
+const BATCH: usize = 16;
 
-/// Zero-stall replica promotion batch size (`UpCopy`): replicas never mark
-/// pages `MOVING` and never block CPU touches, so 64 pages per copy submit
-/// cuts full-GPU-draining RADV swap submits in half while keeping `um->lock`
-/// holds short.
+/// Active CPU-touched pages moved down (`Down`) per settle.
+const DOWN_BATCH: usize = 8;
+
+/// Zero-stall replica promotion batch size (`UpCopy`): 64 pages (4 MiB) keeps
+/// `um->lock` holds and collapse churn low while still cutting RADV copy submits
+/// in half compared to whole moves.
 const COPY_BATCH: usize = 64;
 
 /// The time a tick gives to moves; the rest of the plan waits for the next
@@ -1445,17 +1566,23 @@ fn drain() {
             };
             let limit = match kind {
                 MoveKind::UpCopy => COPY_BATCH,
-                MoveKind::Down | MoveKind::UpWhole => BATCH,
+                MoveKind::UpWhole => BATCH,
+                MoveKind::Down => DOWN_BATCH,
             };
             let mut pages = 0;
-            std::iter::from_fn(|| {
-                let same = queue.front().is_some_and(|run| run.3 == kind);
-                (same && pages < limit)
-                    .then(|| queue.pop_front())
-                    .flatten()
-                    .inspect(|run| pages += run.2)
-            })
-            .collect()
+            let mut out = Vec::new();
+            while pages < limit && queue.front().is_some_and(|run| run.3 == kind) {
+                let mut run = queue.pop_front().expect("checked front");
+                let room = limit - pages;
+                if run.2 > room && kind == MoveKind::Down {
+                    let rest = (run.0, run.1 + room, run.2 - room, run.3, run.4);
+                    run.2 = room;
+                    queue.push_front(rest);
+                }
+                pages += run.2;
+                out.push(run);
+            }
+            out
         };
         if batch.is_empty() {
             break;
@@ -1484,7 +1611,7 @@ fn move_batch(
 ) {
     let by_id = |id: usize| pools.iter().find(|(i, _)| *i == id).map(|(_, p)| p);
     let mut whole: Vec<(usize, usize, bool, usize)> = Vec::new();
-    let mut up: Vec<(&Paged, usize, usize)> = Vec::new();
+    let mut up: Vec<(usize, &Paged, usize, usize)> = Vec::new();
     let mut down_rep: Vec<(&Paged, usize, usize)> = Vec::new();
     let mut down_raw: Vec<(u64, usize, u64)> = Vec::new();
     for &(id, first, n, kind, what) in items {
@@ -1504,12 +1631,16 @@ fn move_batch(
                 continue;
             }
             if card && copies() && !card_written(paged, index) {
-                up.push((&**paged, index, what));
+                up.push((id, &**paged, index, what));
             } else {
                 whole.push((id, index, card, what));
             }
         }
     }
+    // Hold `WARMING` shared so `pool_closing` cannot free a pool window while
+    // driver calls (`collapse_runs`, `replicate_runs`, `place_runs`, `settle`)
+    // use it, without blocking `um.state()` (`reach`, `span`, unrelated `map`).
+    let _live = lazy::warming_read();
     if !down_rep.is_empty() {
         let runs = coalesce_collapse_runs(&mut down_raw);
         um.collapse_runs(&runs);
@@ -1588,12 +1719,9 @@ fn move_batch(
     }
     let mut placing = copied;
     for card in [false, true] {
-        // `map` holds this while it makes a view: none is made of these
-        // pages between the check that all their views are marked and their
-        // move. Held for the batch's moves one way: a first touch (`make`)
-        // takes it too. The pool is still the one planned for (not a new
-        // one at the same window).
-        let maps = um.state();
+        // Every page in `begun` holds `MOVING` (`claim`, serializing `um::map`
+        // on those exact pages via `alias_begin`) and `_live` (`WARMING.read()`)
+        // keeps the pools alive across `place` + `settle` without holding `um.state()`.
         let mut fine: Vec<(&Paged, usize)> = Vec::new();
         let mut whats: Vec<usize> = Vec::new();
         for &(id, index, to_card, what) in &begun {
@@ -1641,12 +1769,12 @@ fn move_batch(
                 }
             }
         }
-        drop(maps);
     }
     // Also after a move that failed part way: its submitted copies end here.
     if placing {
         settle();
     }
+    drop(_live);
     for (id, index) in claimed {
         if let Some(paged) = by_id(id) {
             unclaim(paged, index);
@@ -1657,15 +1785,15 @@ fn move_batch(
     }
 }
 
-/// Gives `pages` (pool, page, what the move is counted as) a copy on the
-/// card in one call of the driver, the copies in one submit: whether any
+/// Gives `pages` (pool id, pool, page, what the move is counted as) a copy on
+/// the card in one call of the driver, the copies in one submit: whether any
 /// was asked for (the caller then settles). The CPU is kept off the page as
 /// for any move up, so that its first touch is seen: that touch takes the
 /// copy away ([`reaching`]) and waits for nothing. A page a writer of the
-/// pool window holds gets none now.
-fn copy_up(um: &Um, pages: &[(&Paged, usize, usize)]) -> bool {
+/// pool window holds gets none now. Caller holds `lazy::warming_read()`.
+fn copy_up(um: &Um, pages: &[(usize, &Paged, usize, usize)]) -> bool {
     let mut ready: Vec<(&Paged, usize, usize)> = Vec::new();
-    for &(paged, index, what) in pages {
+    for &(id, paged, index, what) in pages {
         let views: Vec<usize> = paged
             .views_of(index)
             .filter(|&view| lazy::state(view) == lazy::Kind::Real)
@@ -1676,12 +1804,21 @@ fn copy_up(um: &Um, pages: &[(&Paged, usize, usize)]) -> bool {
             count(KEPT_ON, 1);
             continue;
         }
-        // Marked before the look at the holds: a writer that takes its hold
-        // after the look finds the mark and takes the copy away
-        // (`window_written`), whenever the driver makes it.
-        paged.rep[index].store(1, Ordering::Release);
-        if paged.holds[index].load(Ordering::Acquire) != 0 {
+        // `COPYING` serializes new `um::map` aliases of this exact page without
+        // holding `um.state()`, while still permitting concurrent `WindowHold`
+        // reads/writes (whose `window_written` clears `rep` below).
+        if !claim_copy(paged, index) {
+            count(KEPT_ON, 1);
+            continue;
+        }
+        // Publish `rep = 1` before re-checking window holds (SeqCst total order
+        // with `hold_window` -> `window_written`), and confirm pool liveness.
+        paged.rep[index].store(1, Ordering::SeqCst);
+        if paged.holds[index].load(Ordering::SeqCst) & !(MOVING | COPYING) != 0
+            || !pool(id).is_some_and(|now| std::ptr::eq(&*now, paged))
+        {
             paged.rep[index].store(0, Ordering::Release);
+            unclaim_copy(paged, index);
             count(KEPT_ON, 1);
             continue;
         }
@@ -1690,9 +1827,6 @@ fn copy_up(um: &Um, pages: &[(&Paged, usize, usize)]) -> bool {
     if ready.is_empty() {
         return false;
     }
-    // (As for a move: no view of these pages is made between here and the
-    // look at their views below.)
-    let maps = um.state();
     let runs = runs_of(ready.iter().map(|&(paged, index, _)| (paged, index)));
     let started = Instant::now();
     let made = um.replicate_runs(&runs);
@@ -1716,16 +1850,16 @@ fn copy_up(um: &Um, pages: &[(&Paged, usize, usize)]) -> bool {
                 (index * K64) as u64,
                 paged.page_bytes(index),
             ]]);
-            continue;
+        } else {
+            placed(paged, index, true);
+            for view in paged.views_of(index) {
+                bit(&COPIED, view >> 16, true);
+            }
+            count(what, 1);
+            count(COPIES, 1);
         }
-        placed(paged, index, true);
-        for view in paged.views_of(index) {
-            bit(&COPIED, view >> 16, true);
-        }
-        count(what, 1);
-        count(COPIES, 1);
+        unclaim_copy(paged, index);
     }
-    drop(maps);
     true
 }
 
@@ -1866,9 +2000,9 @@ pub(super) fn reads_line() -> Option<String> {
     ))
 }
 
+/// Dynamic 64 KiB page residency migration (`VICTORY_PAGES=1`; off by default).
 fn moves() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES").is_none_or(|v| v != "0"))
+    pages_requested()
 }
 
 /// Whether pages the card was shown and the CPU never touched go up as well,

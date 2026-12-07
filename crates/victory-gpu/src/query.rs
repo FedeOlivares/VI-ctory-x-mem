@@ -166,6 +166,36 @@ mod host {
     /// Host queries a chunk of a list's slots holds.
     const CHUNK: u32 = 512;
 
+    /// Pooled idle query chunks kept across host-list resets so the hundreds
+    /// of recycled `HostList`s share a small working set instead of each
+    /// allocating and hoarding its own `ID3D12QueryHeap` + readback buffer.
+    const SPARE_CHUNKS_MOST: usize = 64;
+    static SPARE_CHUNKS: std::sync::Mutex<Vec<Chunk>> = std::sync::Mutex::new(Vec::new());
+
+    fn take_chunk() -> Option<Chunk> {
+        if let Some(c) = SPARE_CHUNKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+        {
+            return Some(c);
+        }
+        chunk()
+    }
+
+    fn give_chunks(chunks: &mut Vec<Chunk>) {
+        if chunks.is_empty() {
+            return;
+        }
+        let mut spare = SPARE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+        let room = SPARE_CHUNKS_MOST.saturating_sub(spare.len());
+        if room > 0 {
+            let take = room.min(chunks.len());
+            spare.extend(chunks.drain(..take));
+        }
+        chunks.clear();
+    }
+
     /// The most title queries open on one host list at once; a Begin beyond is
     /// not counted (the old answer).
     const OPEN_MOST: usize = 64;
@@ -285,7 +315,7 @@ mod host {
             }
             let slot = self.used;
             if (slot / CHUNK) as usize >= self.chunks.len() {
-                match chunk() {
+                match take_chunk() {
                     Some(c) => self.chunks.push(c),
                     None => {
                         for q in &mut self.open {
@@ -580,6 +610,7 @@ mod host {
         q.segment = None;
         q.open.clear();
         q.held.clear();
+        give_chunks(&mut q.chunks);
         list.queries().open.store(false, Ordering::Relaxed);
     }
 }

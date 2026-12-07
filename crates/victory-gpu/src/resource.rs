@@ -1573,8 +1573,8 @@ pub(crate) static KINDS: [std::sync::atomic::AtomicU64; 7] =
 /// Every title texture alive (not buffers), by address: for the sweep and
 /// the memory line. A texture leaves the table before it is freed.
 #[cfg(windows)]
-static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static TEXTURES: std::sync::RwLock<std::collections::BTreeSet<usize>> =
+    std::sync::RwLock::new(std::collections::BTreeSet::new());
 
 /// Textures made since the table ([`TEXTURES`]) was last taken: they go
 /// into it then. The sweep holds the table for as long as it walks (26 ms
@@ -1585,21 +1585,68 @@ static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
 #[cfg(windows)]
 static TEXTURES_NEW: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
-/// The table of textures ([`TEXTURES`]), with those made since put in.
+/// Fast flag skipping `TEXTURES.write()` when `TEXTURES_NEW` is empty.
 #[cfg(windows)]
-fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
-    let mut all = crate::texture::action_memory::lock_timed(&TEXTURES, 3);
-    all.extend(
-        TEXTURES_NEW
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..),
-    );
+static TEXTURES_NEW_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Moves any pending newly created textures into [`TEXTURES`].
+#[cfg(windows)]
+fn textures_drain() {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    if !TEXTURES_NEW_PENDING.load(Acquire) {
+        return;
+    }
+    let added: Vec<usize> = {
+        let mut new = TEXTURES_NEW.lock().unwrap_or_else(|e| e.into_inner());
+        TEXTURES_NEW_PENDING.store(false, Release);
+        std::mem::take(&mut *new)
+    };
+    if added.is_empty() {
+        return;
+    }
+    let mut all = crate::texture::action_memory::write_timed(&TEXTURES, 3);
+    all.extend(added);
+}
+
+/// Shared read guard on the table of textures ([`TEXTURES`]), draining pending
+/// additions first.
+#[cfg(windows)]
+fn textures() -> std::sync::RwLockReadGuard<'static, std::collections::BTreeSet<usize>> {
+    textures_drain();
+    crate::texture::action_memory::read_timed(&TEXTURES, 3)
+}
+
+/// Exclusive write guard on [`TEXTURES`], draining pending additions first
+/// (used only by `Drop for Resource`).
+#[cfg(windows)]
+fn textures_write() -> std::sync::RwLockWriteGuard<'static, std::collections::BTreeSet<usize>> {
+    let added: Vec<usize> = if TEXTURES_NEW_PENDING.load(std::sync::atomic::Ordering::Acquire) {
+        let mut new = TEXTURES_NEW.lock().unwrap_or_else(|e| e.into_inner());
+        TEXTURES_NEW_PENDING.store(false, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut *new)
+    } else {
+        Vec::new()
+    };
+    let mut all = crate::texture::action_memory::write_timed(&TEXTURES, 3);
+    if !added.is_empty() {
+        all.extend(added);
+    }
     all
 }
 
 #[cfg(windows)]
 fn sweep_members() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+    static MEMBERS: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    MEMBERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Non-CPU-filled textures (`!fills(&desc)`): targets, depth, UAVs. Kept in a
+/// small dedicated set so `reap_dead_targets` never clones all 170k+ entries
+/// of `TEXTURES` every 5 seconds.
+#[cfg(windows)]
+fn target_members() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
     static MEMBERS: std::sync::Mutex<std::collections::BTreeSet<usize>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     MEMBERS.lock().unwrap_or_else(|e| e.into_inner())
@@ -2144,8 +2191,14 @@ pub(crate) fn targets_room_kept() -> u64 {
         .load(Relaxed)
         .saturating_sub(KINDS[1].load(Relaxed));
     // Once render targets have settled (no >= 64 MiB growth for `settle` ms),
-    // return the unused reserve back to the texture budget (Vertex / HotScarlett).
+    // latch the reserve permanently to 0 so later small RT resizes during play
+    // do not suddenly re-impose a ~1.2 GiB phantom reserve and trigger full-table
+    // eviction sweeps while gigabytes of VRAM remain free.
     static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SETTLED.load(Relaxed) {
+        return 0;
+    }
     const STEP: u64 = 64 << 20;
     let now = crate::host::now_ms();
     let (last, since) = (GREW[0].load(Relaxed), GREW[1].load(Relaxed));
@@ -2159,6 +2212,7 @@ pub(crate) fn targets_room_kept() -> u64 {
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
     if settle > 0 && targets >= most / 2 && now.saturating_sub(since) >= settle {
+        SETTLED.store(true, Relaxed);
         0
     } else {
         most.saturating_sub(targets)
@@ -2333,7 +2387,7 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
     map.get(&(address, key))
         .or_else(|| map.get(&(address, *desc)))
         .map(|&r| Placed::retain(r as This))
@@ -2768,7 +2822,7 @@ pub(crate) static MOVED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync:
 #[cfg(windows)]
 fn move_out(waited: &[usize], budget: u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    const CHUNK: usize = 512;
+    const CHUNK: usize = 128;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = crate::host::now_ms();
     if now < NEXT.load(Relaxed) {
@@ -2777,17 +2831,11 @@ fn move_out(waited: &[usize], budget: u64) {
     NEXT.store(now + 1000, Relaxed);
     let members: Vec<usize> = sweep_members().iter().copied().collect();
     let written = crate::texture::host_written_snapshot();
-    let (mut bytes, mut n) = (0u64, 0u64);
-    let mut starts = Vec::new();
+    // Phase 1 (under `textures()`, zero syscalls): find filled placed textures in `waited` blocks.
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
     for chunk in members.chunks(CHUNK) {
-        if bytes >= budget {
-            break;
-        }
         let all = textures();
         for &at in chunk {
-            if bytes >= budget {
-                break;
-            }
             if !all.contains(&at) {
                 continue;
             }
@@ -2796,36 +2844,78 @@ fn move_out(waited: &[usize], budget: u64) {
             if !fills(&r.desc) || !r.host.placed.load(Relaxed) || written.contains(&at) {
                 continue;
             }
-            let Ok(mut made) = r.host.made.try_lock() else {
+            let Ok(made) = r.host.made.try_lock() else {
                 continue;
             };
             let inside = made.as_ref().is_some_and(|(host, twin)| {
                 twin.is_none() && host.piece.is_some_and(|p| waited.contains(&p.block()))
             });
-            if !inside {
-                continue;
+            if inside {
+                candidates.push((at, r.data() as usize));
             }
-            if !crate::texture::gpu_mapped(r.data().cast_const(), 1) {
-                continue;
-            }
-            // Under the lock, as in `want_level`.
-            crate::texture::unstage(at as This);
-            r.host.grown.store(true, Relaxed);
-            if let Some(old) = made.take() {
-                bytes += old.0.bytes;
-                if old.0.filled {
-                    sweep_members().remove(&at);
+        }
+    }
+    // Phase 2 (outside `textures()`): filter to those whose backing is still mapped.
+    let mapped: Vec<(usize, usize)> = candidates
+        .into_iter()
+        .filter(|&(_, addr)| crate::texture::gpu_mapped(addr as *const u8, 1))
+        .collect();
+    let (mut bytes, mut n) = (0u64, 0u64);
+    let mut starts = Vec::new();
+    for chunk in mapped.chunks(CHUNK) {
+        if bytes >= budget {
+            break;
+        }
+        let mut leaving: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = Vec::new();
+        {
+            let all = textures();
+            for &(at, addr) in chunk {
+                if bytes >= budget {
+                    break;
                 }
-                if old.0.piece.is_some() {
-                    crate::pool::leaving(&old.0.texture);
+                if !all.contains(&at) {
+                    continue;
                 }
-                REPLACED
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((crate::host::moment(), old));
+                // SAFETY: `all` (`textures()`) is held and contains `at`.
+                let r = unsafe { &*(at as *const Resource) };
+                if !fills(&r.desc)
+                    || !r.host.placed.load(Relaxed)
+                    || r.data() as usize != addr
+                    || written.contains(&at)
+                {
+                    continue;
+                }
+                let Ok(mut made) = r.host.made.try_lock() else {
+                    continue;
+                };
+                let inside = made.as_ref().is_some_and(|(host, twin)| {
+                    twin.is_none() && host.piece.is_some_and(|p| waited.contains(&p.block()))
+                });
+                if !inside {
+                    continue;
+                }
+                // Under the lock, as in `want_level`.
+                crate::texture::unstage(at as This);
+                r.host.grown.store(true, Relaxed);
+                if let Some(old) = made.take() {
+                    bytes += old.0.bytes;
+                    if old.0.filled {
+                        sweep_members().remove(&at);
+                    }
+                    if old.0.piece.is_some() {
+                        leaving.push(old.0.texture.clone());
+                    }
+                    REPLACED
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((crate::host::moment(), old));
+                }
+                n += 1;
+                starts.push(r.data() as u64);
             }
-            n += 1;
-            starts.push(r.data() as u64);
+        }
+        for tex in leaving {
+            crate::pool::leaving(&tex);
         }
     }
     if n == 0 {
@@ -2880,17 +2970,6 @@ fn backing_gone_raw(addr: usize, desc: &ResourceDesc, base: u32) -> bool {
     }
     let bytes = desc_bytes_from(desc, base).unwrap_or(0);
     bytes > 0 && crate::texture::mapped_bytes(addr as *const u8, bytes as usize) == 0
-}
-
-/// Whether `r`'s placed title backing memory for `host` has zero mapped bytes
-/// left in guest RAM (`Backing::Gone`).
-#[cfg(windows)]
-fn backing_gone(r: &Resource, host: &HostTexture) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    if !r.host.placed.load(Relaxed) || !fills(&r.desc) {
-        return false;
-    }
-    backing_gone_raw(r.data() as usize, &r.desc, host.base)
 }
 
 /// Proactive unmapped-backing evictions below the pressure line (count, bytes).
@@ -2960,7 +3039,9 @@ fn take_gone_verified(
         return None;
     }
     let (host, _) = {
-        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut made) = r.host.made.try_lock() else {
+            return None;
+        };
         if !sole_idle(r, &made, GONE_IDLE_MS) {
             return None;
         }
@@ -2986,11 +3067,6 @@ fn take_gone_verified(
     KINDS[3].fetch_add(host.bytes, Relaxed);
     GONE_EVICTED[0].fetch_add(1, Relaxed);
     GONE_EVICTED[1].fetch_add(host.bytes, Relaxed);
-    if host.piece.is_some() {
-        crate::pool::leaving(&host.texture);
-    } else if !host.leaving_alone.swap(true, Relaxed) {
-        LEAVING_ALONE.fetch_add(host.bytes, Relaxed);
-    }
     Some(host)
 }
 
@@ -3071,21 +3147,6 @@ fn title_excess_plan(
         .then_some((base, without, rest, bytes))
 }
 
-/// If `host` holds top mip levels that the title no longer views (`first_viewed`)
-/// AND has already unmapped from guest memory while keeping coarse mips mapped,
-/// returns `(new_base, new_bytes)` when shrinking saves >= 64 KiB and >= 50%.
-#[cfg(windows)]
-fn title_excess(r: &Resource, host: &HostTexture) -> Option<(u32, u64)> {
-    use std::sync::atomic::Ordering::Relaxed;
-    if !r.host.placed.load(Relaxed) {
-        return None;
-    }
-    let addr = r.data() as usize;
-    let first = crate::descriptor::host::first_viewed(addr as u64)?;
-    let (base, without, rest, bytes) = title_excess_plan(&r.desc, host.base, host.bytes, first)?;
-    top_mips_unmapped(addr, rest, bytes).then_some((base, without))
-}
-
 /// Held textures shrunk after the title unmapped their top mips (count, bytes saved).
 #[cfg(windows)]
 static SHRUNK: [std::sync::atomic::AtomicU64; 2] =
@@ -3101,7 +3162,7 @@ fn shrink_held(most: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     const INTERVAL_MS: u64 = 1_000;
     const SETTLE_MS: u64 = 1_000;
-    const CHUNK: usize = 512;
+    const CHUNK: usize = 128;
     const TEXTURE_2D: u32 = 3;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static SEEN: std::sync::LazyLock<std::sync::Mutex<HashMap<usize, (u32, u64)>>> =
@@ -3213,43 +3274,59 @@ fn shrink_held(most: u64) {
         if saved_total >= most {
             break;
         }
-        let all = textures();
-        for &(_, at, _) in chunk {
-            if saved_total >= most {
-                break;
+        let mut leaving: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = Vec::new();
+        {
+            let all = textures();
+            for &(_, at, expected_base) in chunk {
+                if saved_total >= most {
+                    break;
+                }
+                if !all.contains(&at) || alias_of(at as This).is_some() {
+                    continue;
+                }
+                // SAFETY: `all` (`textures()`) is held and contains `at`.
+                let r = unsafe { &*(at as *const Resource) };
+                let Ok(mut made) = r.host.made.try_lock() else {
+                    continue;
+                };
+                // Phase 2 already proved `top_mips_unmapped` outside `textures()`;
+                // re-check plan geometry without invoking `VirtualQuery` under the lock.
+                let Some((base, without)) = made.as_ref().and_then(|(h, t)| {
+                    if t.is_some() || !r.host.placed.load(Relaxed) {
+                        return None;
+                    }
+                    let first = viewed.get(&(r.data() as u64)).copied()?;
+                    let (base, without, _, _) =
+                        title_excess_plan(&r.desc, h.base, h.bytes, first)?;
+                    (base == expected_base).then_some((base, without))
+                }) else {
+                    continue;
+                };
+                let Some(old) = made.take() else {
+                    continue;
+                };
+                let saved = old.0.bytes.saturating_sub(without);
+                crate::texture::unstage(at as This);
+                r.host.wanted.store(base, Relaxed);
+                r.host.grown.store(true, Relaxed);
+                if old.0.filled {
+                    sweep_members().remove(&at);
+                }
+                if old.0.piece.is_some() {
+                    leaving.push(old.0.texture.clone());
+                }
+                REPLACED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((crate::host::moment(), old));
+                drop(made);
+                saved_total += saved;
+                shrunk_count += 1;
+                starts.push(r.data() as u64);
             }
-            if !all.contains(&at) || alias_of(at as This).is_some() {
-                continue;
-            }
-            // SAFETY: `all` (`textures()`) is held and contains `at`.
-            let r = unsafe { &*(at as *const Resource) };
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let Some((base, without)) = made.as_ref().and_then(|(h, t)| {
-                t.is_none().then(|| title_excess(r, h)).flatten()
-            }) else {
-                continue;
-            };
-            let Some(old) = made.take() else {
-                continue;
-            };
-            let saved = old.0.bytes.saturating_sub(without);
-            crate::texture::unstage(at as This);
-            r.host.wanted.store(base, Relaxed);
-            r.host.grown.store(true, Relaxed);
-            if old.0.filled {
-                sweep_members().remove(&at);
-            }
-            if old.0.piece.is_some() {
-                crate::pool::leaving(&old.0.texture);
-            }
-            REPLACED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((crate::host::moment(), old));
-            drop(made);
-            saved_total += saved;
-            shrunk_count += 1;
-            starts.push(r.data() as u64);
+        }
+        for tex in leaving {
+            crate::pool::leaving(&tex);
         }
     }
     if !starts.is_empty() {
@@ -3324,7 +3401,9 @@ fn take_idle(
         return None;
     }
     let (host, _) = {
-        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut made) = r.host.made.try_lock() else {
+            return None;
+        };
         if !sole_idle(r, &made, idle_ms) {
             return None;
         }
@@ -3354,11 +3433,6 @@ fn take_idle(
     };
     KINDS[2].fetch_add(1, Relaxed);
     KINDS[3].fetch_add(host.bytes, Relaxed);
-    if host.piece.is_some() {
-        crate::pool::leaving(&host.texture);
-    } else if !host.leaving_alone.swap(true, Relaxed) {
-        LEAVING_ALONE.fetch_add(host.bytes, Relaxed);
-    }
     Some(host)
 }
 
@@ -3449,6 +3523,11 @@ pub(crate) fn let_go_idle() {
     let age = KINDS[3].load(Relaxed);
     let began = crate::clock::Instant::now();
     let mut gone = |host: std::sync::Arc<HostTexture>, at: usize, why: usize| {
+        if host.piece.is_some() {
+            crate::pool::leaving(&host.texture);
+        } else if !host.leaving_alone.swap(true, Relaxed) {
+            LEAVING_ALONE.fetch_add(host.bytes, Relaxed);
+        }
         LET_GO_FOR[why].fetch_add(1, Relaxed);
         LET_GO_FOR[why + 1].fetch_add(host.bytes, Relaxed);
         went += 1;
@@ -3464,7 +3543,7 @@ pub(crate) fn let_go_idle() {
         // (15 s idle, `mapped_bytes == 0`). Walk `sweep_members()` in short
         // locked chunks so every live filled texture is visited promptly.
         const PART: usize = 8192;
-        const CHUNK: usize = 512;
+        const CHUNK: usize = 128;
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let part = if idle_ms < 60_000 { usize::MAX } else { PART };
         let mut cursor = if part == PART { FROM.load(Relaxed) } else { 0 };
@@ -3480,26 +3559,31 @@ pub(crate) fn let_go_idle() {
         let mut check_gone: Vec<(usize, usize, u32, ResourceDesc)> = Vec::new();
         while visited < part && visited < total_members {
             let take = CHUNK.min(part - visited).min(total_members - visited);
-            let all = textures();
-            for _ in 0..take {
-                let at = members[idx];
-                idx += 1;
-                if idx >= total_members {
-                    idx = 0;
-                }
-                visited += 1;
-                looked += 1;
-                cursor = at.saturating_add(1);
-                if !all.contains(&at) {
-                    continue;
-                }
-                if let Some(host) = take_idle(at, idle_ms, age, &mut 0) {
-                    gone(host, at, 2);
-                } else if let Some((addr, base, desc)) = gone_candidate(at) {
-                    check_gone.push((at, addr, base, desc));
+            let mut evicted: Vec<(std::sync::Arc<HostTexture>, usize)> = Vec::new();
+            {
+                let all = textures();
+                for _ in 0..take {
+                    let at = members[idx];
+                    idx += 1;
+                    if idx >= total_members {
+                        idx = 0;
+                    }
+                    visited += 1;
+                    looked += 1;
+                    cursor = at.saturating_add(1);
+                    if !all.contains(&at) {
+                        continue;
+                    }
+                    if let Some(host) = take_idle(at, idle_ms, age, &mut 0) {
+                        evicted.push((host, at));
+                    } else if let Some((addr, base, desc)) = gone_candidate(at) {
+                        check_gone.push((at, addr, base, desc));
+                    }
                 }
             }
-            drop(all);
+            for (host, at) in evicted {
+                gone(host, at, 2);
+            }
         }
         // Probe guest mappings completely outside `textures()` so `picked_textures`
         // never waits behind VirtualQuery/QueryWorkingSetEx checks.
@@ -3509,13 +3593,19 @@ pub(crate) fn let_go_idle() {
             .map(|(at, addr, base, _)| (at, addr, base))
             .collect();
         for chunk in confirmed_gone.chunks(128) {
-            let all = textures();
-            for &(at, addr, base) in chunk {
-                if all.contains(&at)
-                    && let Some(host) = take_gone_verified(at, addr, base, age)
-                {
-                    gone(host, at, 2);
+            let mut evicted: Vec<(std::sync::Arc<HostTexture>, usize)> = Vec::new();
+            {
+                let all = textures();
+                for &(at, addr, base) in chunk {
+                    if all.contains(&at)
+                        && let Some(host) = take_gone_verified(at, addr, base, age)
+                    {
+                        evicted.push((host, at));
+                    }
                 }
+            }
+            for (host, at) in evicted {
+                gone(host, at, 2);
             }
         }
         if part == PART {
@@ -3535,9 +3625,15 @@ pub(crate) fn let_go_idle() {
             }
         }
         // Gently compact <= 2 very sparse blocks (< 35% full) when non-empty
-        // holes exceed 256 MiB so freed Backing::Gone space actually returns
-        // whole 64 MiB heaps to RADV.
-        let draining = if pool_move_on() {
+        // holes exceed 256 MiB and VRAM usage is genuinely approaching the
+        // room line (within 4% of `effective_room_percent`: 86% on 20 GB cards,
+        // 82% on <= 12 GB cards — strictly above `pool::spares()`'s 83% keep
+        // band so we do not spend 60 ms/s compacting blocks that stay pooled).
+        let vram_tight = memory.is_none_or(|[budget, used, ..]| {
+            let line = effective_room_percent(budget).saturating_sub(4);
+            budget == 0 || used.saturating_mul(100) >= budget.saturating_mul(line)
+        });
+        let draining = if vram_tight && pool_move_on() {
             sparse_blocks_to_drain(&blocks)
         } else {
             Vec::new()
@@ -3548,12 +3644,14 @@ pub(crate) fn let_go_idle() {
         }
     } else if !quiet(open && keep.room == 0) {
         // Snapshot the sweep membership set without holding `textures()`, then
-        // inspect and evict in short locked chunks so `picked_textures` never
-        // waits 15-30 ms behind a full table walk or sort.
-        const SCAN_CHUNK: usize = 1024;
+        // inspect in short locked chunks (zero syscalls under `textures()`) and
+        // probe guest mappings outside `textures()` so `picked_textures` and
+        // `Drop for Resource` never wait 15-30 ms behind a table walk.
+        const SCAN_CHUNK: usize = 128;
         const EVICT_CHUNK: usize = 128;
         let members: Vec<usize> = sweep_members().iter().copied().collect();
-        let mut idle: Vec<Idle> = Vec::new();
+        let mut candidates: Vec<(usize, usize, u32, ResourceDesc, bool, u64, u64, Option<crate::pool::Piece>)> =
+            Vec::new();
         for chunk in members.chunks(SCAN_CHUNK) {
             let all = textures();
             for &at in chunk {
@@ -3571,23 +3669,47 @@ pub(crate) fn let_go_idle() {
                 {
                     continue;
                 }
-                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let Ok(made) = r.host.made.try_lock() else {
+                    continue;
+                };
                 if !sole_idle(r, &made, idle_ms) {
                     continue;
                 }
                 let Some((host, _)) = made.as_ref() else {
                     continue;
                 };
-                let dead = backing_gone(r, host);
                 let second = r.host.protect_to.load(Relaxed) > age;
-                idle.push(Idle {
-                    order: (u64::from(!dead) << 33) | (u64::from(second) << 32) | (used & 0xffff_ffff),
+                let probe_addr = if r.host.placed.load(Relaxed) {
+                    r.data() as usize
+                } else {
+                    0
+                };
+                candidates.push((
                     at,
-                    bytes: host.bytes,
-                    piece: host.piece,
-                });
+                    probe_addr,
+                    host.base,
+                    r.desc,
+                    second,
+                    used,
+                    host.bytes,
+                    host.piece,
+                ));
             }
         }
+        let mut idle: Vec<Idle> = candidates
+            .into_iter()
+            .map(|(at, addr, base, desc, second, used, bytes, piece)| {
+                let dead = addr != 0 && backing_gone_raw(addr, &desc, base);
+                Idle {
+                    order: (u64::from(!dead) << 33)
+                        | (u64::from(second) << 32)
+                        | (used & 0xffff_ffff),
+                    at,
+                    bytes,
+                    piece,
+                }
+            })
+            .collect();
         idle.sort_unstable_by_key(|i| i.order);
         looked = idle.len();
         sorted = idle.len();
@@ -3616,13 +3738,19 @@ pub(crate) fn let_go_idle() {
             .map(|i| i.at)
             .collect();
         for chunk in to_empty.chunks(EVICT_CHUNK) {
-            let all = textures();
-            for &at in chunk {
-                if all.contains(&at)
-                    && let Some(host) = take_idle(at, idle_ms, age, &mut 0)
-                {
-                    gone(host, at, 0);
+            let mut evicted: Vec<(std::sync::Arc<HostTexture>, usize)> = Vec::new();
+            {
+                let all = textures();
+                for &at in chunk {
+                    if all.contains(&at)
+                        && let Some(host) = take_idle(at, idle_ms, age, &mut 0)
+                    {
+                        evicted.push((host, at));
+                    }
                 }
+            }
+            for (host, at) in evicted {
+                gone(host, at, 0);
             }
         }
         let unpooled: Vec<usize> = idle
@@ -3634,16 +3762,23 @@ pub(crate) fn let_go_idle() {
             if back >= keep.back {
                 break;
             }
-            let all = textures();
-            for &at in chunk {
-                if back >= keep.back {
-                    break;
+            let mut evicted: Vec<(std::sync::Arc<HostTexture>, usize)> = Vec::new();
+            {
+                let all = textures();
+                for &at in chunk {
+                    if back >= keep.back {
+                        break;
+                    }
+                    if all.contains(&at)
+                        && let Some(host) = take_idle(at, idle_ms, age, &mut 0)
+                    {
+                        back += host.bytes;
+                        evicted.push((host, at));
+                    }
                 }
-                if all.contains(&at)
-                    && let Some(host) = take_idle(at, idle_ms, age, &mut 0)
-                {
-                    back += gone(host, at, 0);
-                }
+            }
+            for (host, at) in evicted {
+                gone(host, at, 0);
             }
         }
         // Reserve-driven trimming may start while admissions are still open.
@@ -3666,19 +3801,26 @@ pub(crate) fn let_go_idle() {
             if room >= keep.room {
                 break;
             }
-            let all = textures();
-            for &at in chunk {
-                if room >= keep.room {
-                    break;
+            let mut evicted: Vec<(std::sync::Arc<HostTexture>, usize)> = Vec::new();
+            {
+                let all = textures();
+                for &at in chunk {
+                    if room >= keep.room {
+                        break;
+                    }
+                    // For room, only what was idle as long as the textures' own
+                    // share of the card asks (`host::vram_plan`): the list is in
+                    // the order of the last use, the longest idle first.
+                    if all.contains(&at)
+                        && let Some(host) = take_idle(at, keep.room_ms, age, &mut grace)
+                    {
+                        room += host.bytes;
+                        evicted.push((host, at));
+                    }
                 }
-                // For room, only what was idle as long as the textures' own
-                // share of the card asks (`host::vram_plan`): the list is in
-                // the order of the last use, the longest idle first.
-                if all.contains(&at)
-                    && let Some(host) = take_idle(at, keep.room_ms, age, &mut grace)
-                {
-                    room += gone(host, at, 2);
-                }
+            }
+            for (host, at) in evicted {
+                gone(host, at, 2);
             }
         }
         // `VICTORY_POOL_MOVE`: the blocks waited out still hold textures in use, so they never empty while
@@ -3691,7 +3833,14 @@ pub(crate) fn let_go_idle() {
         }
         QUIET.store(if went == 0 { 3 } else { 0 }, Relaxed);
     }
-    shrink_held(64 << 20);
+    let shrink_needed = keep.room != u64::MAX
+        || memory.is_none_or(|[budget, used, ..]| {
+            let pct = if budget >= (16 << 30) { 88 } else { 78 };
+            budget == 0 || used.saturating_mul(100) >= budget.saturating_mul(pct)
+        });
+    if shrink_needed {
+        shrink_held(64 << 20);
+    }
     reap_dead_targets();
     if let Some(start) = measured {
         let whole_us = start.elapsed().as_micros() as u64;
@@ -3747,36 +3896,60 @@ fn reap_dead_targets() {
     const INTERVAL_MS: u64 = 5_000;
     const IDLE_MS: u64 = 10_000;
     const IDLE_FRAMES: u64 = 60;
-    const CHUNK: usize = 512;
+    const CHUNK: usize = 64;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = crate::host::now_ms();
     if now < LAST.load(Relaxed) + INTERVAL_MS {
         return;
     }
     LAST.store(now, Relaxed);
-    let all_addrs: Vec<usize> = textures().iter().copied().collect();
+    let target_addrs: Vec<usize> = target_members().iter().copied().collect();
+    if target_addrs.is_empty() {
+        return;
+    }
+    // Phase 1 (under shared `textures()`, zero syscalls): gather idle placed targets.
+    let mut to_probe: Vec<(usize, usize)> = Vec::new();
+    for chunk in target_addrs.chunks(CHUNK) {
+        let all = textures();
+        for &at in chunk {
+            if !all.contains(&at) {
+                continue;
+            }
+            // SAFETY: `all` (`textures()`) is held and contains `at`.
+            let r = unsafe { &*(at as *const Resource) };
+            if fills(&r.desc) || !r.host.placed.load(Relaxed) {
+                continue;
+            }
+            let used = r.host.used.load(Relaxed);
+            if used == 0 || !crate::host::long_ago(used, IDLE_MS, IDLE_FRAMES) {
+                continue;
+            }
+            to_probe.push((at, r.data() as usize));
+        }
+    }
+    // Phase 2 (zero locks held): filter to targets whose guest memory is unmapped.
+    let unmapped: Vec<(usize, usize)> = to_probe
+        .into_iter()
+        .filter(|&(_, addr)| !crate::texture::gpu_mapped(addr as *const u8, 1))
+        .collect();
+    // Phase 3 (short locked chunks, try_lock on `made`): verify and reap.
     let (mut count, mut bytes) = (0u64, 0u64);
-    for chunk in all_addrs.chunks(CHUNK) {
+    for chunk in unmapped.chunks(CHUNK) {
         let mut retired: Vec<Made> = Vec::new();
         {
             let all = textures();
-            for &at in chunk {
+            for &(at, addr) in chunk {
                 if !all.contains(&at) {
                     continue;
                 }
                 // SAFETY: `all` (`textures()`) is held and contains `at`.
                 let r = unsafe { &*(at as *const Resource) };
-                if fills(&r.desc) || !r.host.placed.load(Relaxed) {
+                if fills(&r.desc) || !r.host.placed.load(Relaxed) || r.data() as usize != addr {
                     continue;
                 }
-                let used = r.host.used.load(Relaxed);
-                if used == 0 || !crate::host::long_ago(used, IDLE_MS, IDLE_FRAMES) {
+                let Ok(mut made) = r.host.made.try_lock() else {
                     continue;
-                }
-                if crate::texture::gpu_mapped(r.data().cast_const(), 1) {
-                    continue;
-                }
-                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                };
                 let Some((host, twin)) = made.as_ref() else {
                     continue;
                 };
@@ -3801,7 +3974,7 @@ fn reap_dead_targets() {
                         continue;
                     }
                 }
-                if crate::texture::gpu_mapped(r.data().cast_const(), 1) {
+                if crate::texture::gpu_mapped(addr as *const u8, 1) {
                     continue;
                 }
                 let Some(gone) = made.take() else {
@@ -4038,7 +4211,7 @@ impl Drop for HostTexture {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .len() as u64
 }
@@ -4472,6 +4645,30 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
 }
 
+/// Whether `this` is a texture that may be bound as a CB/DB render or depth
+/// target (or null/buffer -> conservative `true`). Non-renderable UAV textures
+/// only ever go through GL2-coherent shader/transfer clients and never need
+/// `tcc_rb_non_coherent` `WB_L2` flushes on `CmdBeginRendering`.
+pub(crate) fn texture_may_be_renderable(this: This) -> bool {
+    if this.is_null() {
+        return true;
+    }
+    const ALLOW_RENDER_TARGET: u32 = 0x1;
+    const ALLOW_DEPTH_STENCIL: u32 = 0x2;
+    let d = &resource(this).desc;
+    if d.dimension == BUFFER {
+        return true;
+    }
+    if d.flags & (ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL) != 0 {
+        return true;
+    }
+    #[cfg(windows)]
+    if is_depth_desc(d) {
+        return true;
+    }
+    false
+}
+
 impl Resource {
     fn data(&self) -> *mut u8 {
         match self.backing {
@@ -4555,14 +4752,18 @@ fn hand_out_resource_castable(
     #[cfg(windows)]
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        TEXTURES_NEW
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(at);
+        {
+            TEXTURES_NEW
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(at);
+            TEXTURES_NEW_PENDING.store(true, std::sync::atomic::Ordering::Release);
+        }
         if !matches!(resource.backing, Backing::Viewed(_)) {
             crate::texback::replaced(resource.data() as usize);
         }
         if !fills(&desc) {
+            target_members().insert(at);
             TARGETS_AT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4587,9 +4788,11 @@ impl Drop for Resource {
             crate::texback::released(address);
             crate::texlate::gone(address);
             {
-                let mut all = textures();
+                let mut all = textures_write();
                 if fills(&self.desc) {
                     sweep_members().remove(&address);
+                } else {
+                    target_members().remove(&address);
                 }
                 all.remove(&address);
             }
@@ -4826,8 +5029,8 @@ fn hand_out_at(
 /// interface textures), by address and description: a resource at that
 /// address, made the first time a draw reads one.
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static PLACED_TEXTURES: std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 #[cfg(windows)]
 pub(crate) struct Placed(usize);
@@ -4885,7 +5088,7 @@ fn trim_placed_later(length: usize) {
                 let mut removed = Vec::with_capacity(64);
                 while receiver.recv().is_ok() {
                     for _ in 0..32 {
-                        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
                         if map.len() <= KEEP {
                             break;
                         }
@@ -5001,7 +5204,7 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<Placed> 
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = crate::texture::action_memory::read_timed(&PLACED_TEXTURES, 0);
     let found = map
         .get(&(address, key))
         .or_else(|| map.get(&(address, *desc)))?;
@@ -5077,7 +5280,7 @@ pub(crate) fn placed_twins(this: This) -> Vec<(Placed, u32)> {
     // SAFETY: 56 bytes in the description's layout.
     let words = unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() };
     let address = at as u64;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
     map.range((address, [0; 14])..=(address, [u32::MAX; 14]))
         .filter(|&(_, &r)| r != this as usize)
         .filter_map(|((_, k), &r)| {
@@ -5110,34 +5313,42 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     key[1] = 0;
     key[13] = 0;
     let desc = &key;
-    let mut map = crate::texture::action_memory::lock_timed(&PLACED_TEXTURES, 0);
-    if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(Placed::retain(r as This));
+    {
+        let map = crate::texture::action_memory::read_timed(&PLACED_TEXTURES, 0);
+        if let Some(&r) = map.get(&(address, *desc)) {
+            return Some(Placed::retain(r as This));
+        }
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    if d.dimension == BUFFER {
+    if d.dimension == BUFFER || address == 0 {
         return None;
     }
     let mut out = std::ptr::null();
-    if address == 0 {
-        return None;
-    }
     let backing = Backing::Viewed(address as *mut u8);
     let made = hand_out_at(d, backing, std::ptr::null(), &RESOURCE_IIDS[0], &mut out);
     if made != S_OK {
         return None;
     }
-    map.insert((address, *desc), out as usize);
-    crate::texture::placed_in_host_written(address, desc);
-    placed_inside_target(address, out);
     resource(out)
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    let placed = Placed::retain(out);
-    let length = map.len();
-    drop(map);
+    let (placed, duplicate, length) = {
+        let mut map = crate::texture::action_memory::write_timed(&PLACED_TEXTURES, 0);
+        if let Some(&existing) = map.get(&(address, *desc)) {
+            (Placed::retain(existing as This), true, 0)
+        } else {
+            map.insert((address, *desc), out as usize);
+            (Placed::retain(out), false, map.len())
+        }
+    };
+    if duplicate {
+        object::release_boxed::<Resource>(out);
+        return Some(placed);
+    }
+    crate::texture::placed_in_host_written(address, desc);
+    placed_inside_target(address, out);
     trim_placed_later(length);
     Some(placed)
 }

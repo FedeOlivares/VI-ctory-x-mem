@@ -19,6 +19,7 @@ const ROW: usize = 16;
 const ROWS: usize =
     (victory_shader::emit::RECORDS_ENTRIES + victory_shader::emit::RECORDS_SHAPES) as usize;
 const SHARDS: usize = 64;
+const PLACED_SHARDS: usize = 16;
 const AUDIT: u32 = 8192;
 const LONG: u32 = 64;
 const BUSY: u32 = 1 << 30;
@@ -30,6 +31,8 @@ const KICKS: usize = 64;
 const MOST: u64 = 64 << 10;
 
 type Shard = Mutex<HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>>;
+type PlacedShard =
+    Mutex<HashMap<u64, Vec<u32>, std::hash::BuildHasherDefault<crate::host::AddressHash>>>;
 
 pub(crate) struct Canon {
     heap: &'static Heap,
@@ -39,6 +42,9 @@ pub(crate) struct Canon {
     refs: Box<[AtomicU32]>,
     named: Box<[AtomicU32]>,
     shards: Box<[Shard]>,
+    /// Reverse index from inline `PLACED` texture base address to canonical
+    /// slots holding it, eliminating the O(SLOTS) scan in `refresh_texture`.
+    placed_by_start: Box<[PlacedShard]>,
     free: Mutex<VecDeque<u32>>,
     next: AtomicU32,
     cursor: AtomicU32,
@@ -171,6 +177,10 @@ pub(crate) fn before_send() {
 
 fn shard_of(key: u64) -> usize {
     (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize % SHARDS
+}
+
+fn placed_shard(start: u64) -> usize {
+    (start.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize % PLACED_SHARDS
 }
 
 fn key_of(i: u32, generation: u32) -> u64 {
@@ -361,6 +371,9 @@ fn row(at: usize, view: Option<&View>) {
         },
         Some((Kind::Structure, view)) => {
             let at = crate::descriptor::host::view_address(view).unwrap_or(0);
+            if at != 0 {
+                crate::um::lazy::want(at as usize, 64 << 10, crate::um::lazy::Who::Record);
+            }
             crate::um::cpu_pointer(at, 1, "acceleration structure");
             [at as u32, (at >> 32) as u32, u32::MAX, 0]
         }
@@ -470,6 +483,7 @@ impl Canon {
             refs: cells(SLOTS),
             named: cells(SLOTS),
             shards: (0..SHARDS).map(|_| Shard::default()).collect(),
+            placed_by_start: (0..PLACED_SHARDS).map(|_| PlacedShard::default()).collect(),
             free: Mutex::new(VecDeque::new()),
             next: AtomicU32::new(1),
             cursor: AtomicU32::new(1),
@@ -561,6 +575,14 @@ impl Canon {
             }
             self.named[slot as usize].store(frame, Relaxed);
             self.keys[slot as usize].store(key, Release);
+            if let Some(start) = crate::descriptor::placed_key_start(key) {
+                self.placed_by_start[placed_shard(start)]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(start)
+                    .or_default()
+                    .push(slot);
+            }
             let words = [VIEW_TAG, key as u32, (key >> 32) as u32, slot];
             unsafe { (self.handle(slot) as *mut [u32; 4]).write_volatile(words) };
             if !places().is_some_and(|p| p.insert(&self.keys, key, slot))
@@ -658,6 +680,17 @@ impl Canon {
                     p.remove(key, slot);
                 }
                 self.keys[slot as usize].store(0, Release);
+                if let Some(start) = crate::descriptor::placed_key_start(key) {
+                    let mut by = self.placed_by_start[placed_shard(start)]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(slots) = by.get_mut(&start) {
+                        slots.retain(|&s| s != slot);
+                        if slots.is_empty() {
+                            by.remove(&start);
+                        }
+                    }
+                }
                 unsafe { (self.handle(slot) as *mut [u32; 4]).write_volatile([0; 4]) };
             }
             self.host.mirror(slot, self.handle(slot), false);
@@ -894,11 +927,16 @@ pub(crate) fn refresh_texture(entries: &[(u32, u32)], start: u64, remake: bool) 
         c.host.refresh_placed_at(start, remake);
         // Also cover tabled `View::Placed` slots skipped by `HostHeap::placed`
         // (`tabled_lately`): inline placed keys encode `PLACED` and `start`.
-        let limit = (c.next.load(Relaxed) as usize).min(c.keys.len());
-        for slot in 1..limit {
-            let key = c.keys[slot].load(Acquire);
+        let slots: Vec<u32> = {
+            let by = c.placed_by_start[placed_shard(start)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            by.get(&start).cloned().unwrap_or_default()
+        };
+        for slot in slots {
+            let key = c.keys[slot as usize].load(Acquire);
             if crate::descriptor::is_placed_key_at(key, start) {
-                c.host.refresh_slot(slot as u32, key, remake);
+                c.host.refresh_slot(slot, key, remake);
             }
         }
     }

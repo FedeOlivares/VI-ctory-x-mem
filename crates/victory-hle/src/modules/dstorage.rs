@@ -1553,11 +1553,12 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     })
 }
 
-/// `VICTORY_DSTORAGE_LIBDEFLATE=1` (off by default): zlib streams are inflated
-/// by libdeflate in one call into the whole destination instead of by zlib-rs.
-/// Every request knows its destination size, which is what libdeflate needs;
-/// zlib was 48 % of the workers' time in flight (M-lows.md). Same results: a
-/// stream that ends short of `out` passes, one that does not fit fails.
+/// `VICTORY_DSTORAGE_LIBDEFLATE=0` disables libdeflate (on by default): zlib
+/// streams are inflated by libdeflate in one call into the whole destination
+/// instead of by zlib-rs. Every request knows its destination size, which is
+/// what libdeflate needs; zlib was 48 % of the workers' time in flight
+/// (M-lows.md). Same results: a stream that ends short of `out` passes, one
+/// that does not fit fails.
 fn libdeflate_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1570,7 +1571,7 @@ fn libdeflate_on() -> bool {
 }
 
 fn libdeflate_from(text: Option<&str>) -> bool {
-    text.is_some_and(|v| v.trim() == "1")
+    text.is_none_or(|v| v.trim() != "0")
 }
 
 /// [`inflate`] by libdeflate (one decompressor per worker).
@@ -2758,7 +2759,7 @@ mod tests {
 
     #[test]
     fn the_libdeflate_switch_reads_as_documented() {
-        assert!(!libdeflate_from(None));
+        assert!(libdeflate_from(None));
         assert!(!libdeflate_from(Some("0")));
         assert!(libdeflate_from(Some("1")));
     }

@@ -129,11 +129,11 @@ pub(crate) fn record(host: &crate::host::HostList, list: &ID3D12GraphicsCommandL
             if !batching || batch.push(j.dst.as_raw() as usize, j.args[0], j.args[1]) || i == 0 {
                 if let Some(list7) = precise.as_ref() {
                     let b = if i == 0 {
-                        crate::waits::after(crate::waits::SHADERS)
+                        crate::waits::after_scoped(crate::waits::SHADERS, crate::waits::COMPUTE, true)
                     } else {
                         crate::waits::COMPUTE_UAV
                     };
-                    crate::waits::record(list7, &b);
+                    crate::waits::record_buffer(list7, &j.dst, &b);
                 } else {
                     list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
                 }
@@ -146,7 +146,7 @@ pub(crate) fn record(host: &crate::host::HostList, list: &ID3D12GraphicsCommandL
             host.keep(&j.dst);
         }
         if let Some(list7) = precise.as_ref() {
-            crate::waits::record(list7, &crate::waits::COMPUTE_TO_ALL_UAV);
+            crate::waits::record_buffer(list7, &jobs[0].dst, &crate::waits::COMPUTE_TO_ALL_UAV);
         } else {
             list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
         }

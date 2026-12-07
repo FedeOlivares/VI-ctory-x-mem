@@ -90,6 +90,22 @@ pub fn title_memory_freeing(at: usize, len: usize) {
     STATS[7].fetch_add(gone, Ordering::Relaxed);
 }
 
+pub(crate) fn title_memory_freeing_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() || STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0
+    {
+        return;
+    }
+    let mut gone = 0u64;
+    for &(at, len) in ranges {
+        if len != 0 {
+            gone += crate::shadow::in_place_let_go(at as u64, len as u64);
+        }
+    }
+    if gone != 0 {
+        STATS[7].fetch_add(gone, Ordering::Relaxed);
+    }
+}
+
 /// Opens a heap on `bytes` of private memory at `at`, a committed part of a
 /// `VirtualAlloc` allocation.
 pub(crate) fn open(
@@ -299,6 +315,111 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
     crate::watch::views_mapped(section, offset, len);
+}
+
+/// Batched version of [`title_memory_view`]: inserts every `(at, len, section, offset)`
+/// under a single `VIEWS` write lock and returns the distinct `(section, offset, len)`
+/// spans for batched alias unguarding (`crate::watch::views_mapped_batch`).
+pub(crate) fn views_insert_batch(runs: &[(usize, usize, usize, u64)]) -> Vec<(usize, u64, usize)> {
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let mut v = views_mut();
+    let mut notify = Vec::with_capacity(runs.len());
+    for &(at, len, section, offset) in runs {
+        if len == 0 {
+            continue;
+        }
+        v.generation.entry(section).or_insert_with(next_version);
+        v.extend(at, at + len, section, offset);
+        v.views.insert(at, (len, section, offset));
+        let mut aliased = false;
+        for k in 0..len.div_ceil(K64) {
+            let page = v
+                .pages
+                .entry((section, offset + (k * K64) as u64))
+                .or_default();
+            page.remapped();
+            if *page.version.get_mut() != 0 {
+                OBSERVED.set(at / K64 + k);
+            }
+            let shown = &mut page.shown;
+            shown.push(at + k * K64);
+            let n_shown = shown.len();
+            v.pages_twice += usize::from(n_shown == 2);
+            if n_shown >= 2 {
+                aliased = true;
+            }
+        }
+        if aliased {
+            notify.push((section, offset, len));
+        }
+    }
+    notify
+}
+
+/// Batched version of [`views_gone`]: removes all overlapping views for `ranges`
+/// under a single `VIEWS` write lock.
+pub(crate) fn views_gone_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut v = views_mut();
+    if v.views.is_empty() {
+        return;
+    }
+    let mut gone: Vec<usize> = Vec::new();
+    for &(at, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let end = at.saturating_add(len);
+        let first = v
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(base, view)| *base + view.0 > at)
+            .map(|(base, _)| *base);
+        gone.extend(first);
+        gone.extend(
+            v.views
+                .range(at.saturating_add(1)..end)
+                .map(|(base, _)| *base),
+        );
+    }
+    for base in gone {
+        let Some((bytes, section, offset)) = v.views.remove(&base) else {
+            continue;
+        };
+        v.cut(base, base + bytes);
+        for k in 0..bytes.div_ceil(K64) {
+            let key = (section, offset + (k * K64) as u64);
+            if let Some(entry) = v.pages.get_mut(&key) {
+                entry.remapped();
+                let pages = &mut entry.shown;
+                let page = base + k * K64;
+                if *entry.version.get_mut() != 0 {
+                    OBSERVED.clear(page / K64);
+                }
+                let before = pages.len();
+                pages.retain(|&shown| shown != page);
+                let after = pages.len();
+                if after == 0 {
+                    let observed = *entry.version.get_mut() != 0;
+                    v.pages.remove(&key);
+                    if observed {
+                        v.watched
+                            .get_mut()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&key);
+                    }
+                }
+                v.pages_twice = v
+                    .pages_twice
+                    .saturating_sub(usize::from(before >= 2 && after < 2));
+            }
+        }
+    }
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
