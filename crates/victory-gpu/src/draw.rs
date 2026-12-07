@@ -1074,6 +1074,11 @@ pub(crate) static HEAP_TEXTURES_BLANK: [AtomicU64; 2] = [const { AtomicU64::new(
 /// all zeros while awaiting DirectStorage or CPU streaming fill.
 pub(crate) static HEAP_TEXTURES_BLANK_DEFERRED: AtomicU64 = AtomicU64::new(0);
 
+/// Since the start: placed texture slots deferred because a DirectStorage read
+/// was still queued/in-flight for their exact bytes (including recycled
+/// non-zero physical pages).
+pub(crate) static HEAP_TEXTURES_QUEUED_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
 /// Since the last frame line, looks at uploaded textures picked by index:
 /// those that found the memory as it was, those that found it changed with
 /// nothing to tell of it (the title fills a texture after it wrote its
@@ -4085,6 +4090,9 @@ impl State {
         if room && (baking) {
             host.texture_slots_room(frame);
         }
+        // Unmake stale same-VA canonical slots whose page 0 was remapped or
+        // overwritten by DirectStorage before processing the remaining queue.
+        host.invalidate_reused(frame);
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
         host.texture_slots_remapped(frame);
@@ -4496,11 +4504,27 @@ impl State {
                             continue;
                         }
                     }
+                    let whole = crate::resource::first_whole_level(&resource, effective, mapped);
+                    let check_len = crate::resource::placed_bytes_from(&resource, whole)
+                        .unwrap_or(mapped)
+                        .min(len);
+                    if !baking
+                        && crate::watch::queued(
+                            address as usize,
+                            address.saturating_add(check_len) as usize,
+                        )
+                    {
+                        HEAP_TEXTURES_QUEUED_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                        host.texture_slot_later(index, write, frame, 1);
+                        if let Some(handle) = heap.handle(index) {
+                            host.texture_slot_wait_neutral(index, handle);
+                        }
+                        continue;
+                    }
                     partly = Some(mapped);
                     if crate::resource::partly_clamp() {
                         // Clamp SRVs to the first fully mapped mip level so
                         // unmapped sharper mips do not sample as black.
-                        let whole = crate::resource::first_whole_level(&resource, effective, mapped);
                         placed_clamp = Some((address, whole));
                         if let Some(known) = crate::resource::placed_known(address, &resource)
                             && crate::resource::show_whole_from(known.this(), whole)
@@ -4510,15 +4534,24 @@ impl State {
                     }
                 } else {
                     if !baking
+                        && crate::watch::queued(
+                            address as usize,
+                            address.saturating_add(len) as usize,
+                        )
+                    {
+                        HEAP_TEXTURES_QUEUED_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                        host.texture_slot_later(index, write, frame, 1);
+                        if let Some(handle) = heap.handle(index) {
+                            host.texture_slot_wait_neutral(index, handle);
+                        }
+                        continue;
+                    }
+                    if !baking
                         && !crate::resource::placed_is_small_dummy(&resource)
                         && crate::texture::is_all_zero_quick(address, len)
                     {
-                        let queued = crate::watch::queued(
-                            address as usize,
-                            address.saturating_add(len) as usize,
-                        );
-                        let max_looks = if queued { u8::MAX } else { BLANK_GRACE_LOOKS };
-                        if host.texture_slot_defer_blank(index, write, frame, 2, max_looks) {
+                        if host.texture_slot_defer_blank(index, write, frame, 2, BLANK_GRACE_LOOKS)
+                        {
                             HEAP_TEXTURES_BLANK_DEFERRED.fetch_add(1, Ordering::Relaxed);
                             if let Some(handle) = heap.handle(index) {
                                 host.texture_slot_wait_neutral(index, handle);

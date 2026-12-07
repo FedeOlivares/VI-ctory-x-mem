@@ -4626,3 +4626,47 @@ Auditing Enhanced Barrier translation and RADV cache synchronization during inve
 - Additional `AGENTS.md` metrics (`go 19:36:05Z .. 19:41:35Z`, `VICTORY_PAGES=0`): `picked_textures` max `touch_wait/settle/page_move = 0.0 ms`, `print_parts = [5.22, 13.6, 5.2] ms`; `texture_late` deltas (`go → end`): `written_to_shown` `24.90 ms`, `new_texture` `47.54 ms` (`22` `> 50 ms`, peak `78.9 ms`), `sharper_level` `47.38 ms` (`23` `> 50 ms`, peak `68.3 ms`), `away_to_upload` `261.07 ms`; `picked_blank / filled later = 447 / 15` (`35,540` blank deferrals, `729` sharp clamps); `VRAM 14.2 GB`, `RAM 5.0 GB`, `card busy 99.9%`, `sysfs gpu_busy 97.6%`, `mem_busy 7.3%`, `power 191.5 W`, `sclk 2,755.5 MHz`, `mclk 1,249 MHz`.
 
 **Expectation vs. measured:** Preserved exact **`21.9` 1% low** (`34.2` avg, `gpu_wait 15.95 ms` vs `16.08 ms`, `>60 ms` `13 → 11`, `max 114.3 → 109.6 ms`) while eliminating all 6 barrier/cache scope bugs (`skipped 52 → 4`, `full RAW 153 → 209`). Live driving confirmed the pre-existing `main` 1-frame road surface blotches were still present, pointing to a separate non-barrier cause (isolated in the pause-burst capture below).
+
+---
+
+## 1-Frame Wrong-Texture Road Flash Diagnosis & Fix (`perf/stability-benchmarks`, 2026-12-07)
+
+### Symptom & Root Cause
+Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produced occasional 1-frame (~33 ms) dark blotches / wrong textures on road surfaces (pre-existing on `main` `b2676d6`, independent of RT, `RADV_LAZY_L2_WRITEBACK`, DCC stores, and heap clears). Frame-by-frame inspection of 3 pause-burst captures (`zoom_f5655.png`, `zoom_f3954.png`, `zoom_f5812.png`) paired with `play-20261207-214131.log` showed each glitch was a **valid, decoded, unrelated texture** (manhole/grate atlas on asphalt, crosswalk stripes on a road strip, checkered pattern on a manhole cover) rendered for 1 frame before snapping to the true texture on frame `N + 1`, driven by three gaps:
+1. **Stand-in content verification (`TailKey`):** `Kin::Moved` / `Kin::Sized` stand-in matching checked descriptor format/swizzle without verifying that the new VA's mip tail matched the previous texture's content.
+2. **Same-VA canonical slot reuse & `Spans` identity gap (H1):** Placed texture canonical keys `(shape, address)` carry no generation. Because `AWAY_MS = 3000` unmade `0` slots (`Canon::rest` ~5 s), a new texture arriving at a reused VA (e.g., `0xe9c9a4000` reused by 7 textures in 3.5 s) hit `quick_key == key` in `records::told_at`, bypassing `mirror`/stand-in and immediately rendering the prior texture's stale `HostTexture` for 1 frame until `remapped` / `written_under` (`42.15/f`, max `110.30/f`; `written_uploaded_again = 34.99/f`, max `93.67/f`; `pass_ms = 6.55 ms`, max `13.76 ms`) overwrote it in place. Meanwhile, `Spans::by_start` compared only byte length `end`, missing same-byte-size different-geometry reuse (`512×512 BC7` vs. `1024×512 BC1`).
+3. **DirectStorage queued over recycled non-zero physical pages (H2):** `draw.rs` only checked `watch::queued` inside `if is_all_zero_quick`, `Staging::refresh_timed` checked `watch::coming` but not `watch::queued`, `QUEUED_SPANS` rounded to 64 KiB and only tracked VA views mapped at `Submit` time (missing late VA mappings of `PAGE_DESTINATION` pages), and `dstorage.rs` dropped `Queued` after `execute()` (`stream_completed`/`pages_written`) rather than before. Recycled `xmem` physical pages carrying a prior texture's non-zero BC bytes therefore uploaded stale pixels on frame `N` before DirectStorage completed on frame `N + 1`.
+
+### What Changed (`0` shader/pipeline rewarm, `0` Mesa changes)
+- **`crates/victory-gpu/src/resource.rs` & `crates/victory-gpu/src/texture.rs`:** Added `TailKey` (mip-tail probe span + content hash) recorded on upload (`Held::tail`, `texture_tail`, `tail_probe_span`, `tail_key_of`, `matches_tail`), `UploadedMips::reset()` + `resource::invalidate_uploaded()` (clearing `holds`, resetting `uploaded`, unstaging), and guarded `Staging::refresh_timed` with `watch::coming(start, end) || watch::queued(start, end)`.
+- **`crates/victory-gpu/src/inplace.rs`, `crates/victory-gpu/src/watch.rs`, `crates/victory-gpu/src/lib.rs`, `crates/victory-hle/src/modules/xmem.rs`, `crates/victory-hle/src/modules/dstorage.rs`:** Made `watch::QUEUED_SPANS` byte-exact; added `inplace::mapped_physical_runs()`, `xmem::physical_spans()`, and `watch::title_memory_queued_physical()` so `watch::queued()` tracks both VA and physical `(section, lo, hi)` spans across late VA mappings; updated `dstorage::execute_with_queued` to drop `Queued` immediately after `drop(coming)` and before `stream_completed`/`pages_written`; wired `descriptor::host::reused_heads` / `reused_heads_batch` into `title_memory_remapped`, `title_memory_mapped_batch`, `stream_completed`, `title_memory_queued`, and `title_memory_queued_physical`.
+- **`crates/victory-gpu/src/descriptor/host.rs`, `crates/victory-gpu/src/records.rs`, `crates/victory-gpu/src/draw.rs`, `crates/victory-gpu/src/host.rs`:**
+  - Verified `moved_same_tail` against `TailKey` (rejecting stand-in if `watch::queued || watch::coming`).
+  - Stored normalized `placed_identity(resource)` alongside `end` in `Spans::by_start` so same-byte-size different-geometry textures mark older slots stale while UNORM/sRGB views of the same texture coexist.
+  - Added `HostHeap::invalidate_reused(frame)` (called at the start of `records::round` before `told_at`, and in `draw.rs` before `texture_slots_remapped`, preserving `made.lock(slot) -> textures.lock() -> placed.lock()`): for any made placed texture whose offset-0 mip tail falls inside a newly mapped or DirectStorage range, keeps it if `!queued && !coming && matches_tail`, otherwise unmakes it to neutral, evicts dead slots (`canon_ref_count == 0`) from `TextureQueue`/`Spans`, re-queues live slots (`refs > 0`) at `frame`, and resets stale `UploadedMips`/`holds`.
+  - Updated `written_slots` to wake deferred slots (`due > frame && looks > 0`) on the same frame DirectStorage finishes; checked `watch::queued` unconditionally before `is_all_zero_quick` in `draw.rs`; added `queued deferrals` and `va_reuse kept=... dead=... live=...` telemetry to `host.rs`.
+
+### Verification & Measured Live Driving Run
+- **Offline tests (`0` warnings):** `victory-gpu` **427 passed, 5 failed** (subset of exact 6 known failures; all 4 new `TailKey` / `watch::queued` / `Spans` / `invalidate_reused` unit tests passed), `victory-hle` **174 passed, 5 failed** (exact 5 known failures).
+- **Live driving run (`play-20261207-221742.log` + `samples-20261207-221744.csv`, gameplay `21:18:38Z .. 21:20:34Z`, 24 × 5 s windows) vs. pre-fix drive (`play-20261207-214131.log`, 31 × 5 s windows):**
+  - **Visual verdict:** User confirmed the 1-frame road wrong-texture / dark-blotch flashes are **completely gone**.
+
+| Metric (gameplay 5 s windows) | Before (`play-20261207-214131`, 31w) | **After (`play-20261207-221742`, 24w)** |
+|---|---|---|
+| Visual 1-frame road flashes | Consistent while driving | **Gone (confirmed)** |
+| `written_uploaded_again` (avg / max per frame) | `34.99` / `93.67` | **`3.25` / `13.50` (`-90.7%`, 10.8× less)** |
+| `written_under` (avg / max per frame) | `42.15` / `110.30` | **`8.80` / `52.47` (`-79.1%`, 4.8× less)** |
+| `picked_textures pass_ms` (avg / max) | `6.55 ms` / `13.76 ms` | **`5.07 ms` / `10.24 ms` (`-1.48 ms`)** |
+| `cut_for_time` (avg per frame) | `0.34` | **`0.22`** |
+| `va_reuse` (`kept / dead / live`) | — | **`4,927 / 125,171 / 9,743`** |
+| `queued deferrals` / `blank deferrals` | `— / 15,997` | **`2,666 / 2,923`** |
+| `away_to_upload` count (`texture_late` delta) | `33,430` (`225.08 ms`) | **`2,332` (`-93.0%`, `322.11 ms`)** |
+| `new_texture` / `sharper_level` (`>50 ms` windows) | `37.73 ms` (`2`) / `37.68 ms` (`3`) | **`36.09 ms` (`1`, peak `53.5`) / `34.82 ms` (`1`, peak `51.5`)** |
+| `written_to_shown` (`>50 ms` windows) | `10.69 ms` (`1`, peak `94.8`) | **`12.65 ms` (`1`, peak `80.3`)** |
+| `slots shown after upload` | `0.67 f` (neutral `110,775 / 210,000`) | **`0.65 f` (neutral `92,860 / 170,000`)** |
+| `fps` / `frame_ms` / `prep_ms` / `gpu_wait_ms` / `draws` | `32.19` / `31.37` / `4.31` / `16.87` / `7,512` | **`32.79` / `30.74` / `3.93` / `16.40` / `7,266`** |
+| `picked_textures` max `touch_wait / settle / page_move` | `0.0 / 0.0 / 0.0 ms` | **`0.0 / 0.0 / 0.0 ms`** (`print_parts [2.42, 6.08, 3.95] ms`) |
+| Errors / gameplay clock gaps `> 1.4 s` | `0` / `0` | **`0` / `0`** (`1` loading gap `1.94 s` at `21:18:10Z`) |
+
+- Additional `samples-20261207-221744.csv` telemetry (`21:18:38Z..21:20:34Z`): `card busy 98.7%`, `sysfs gpu_busy 97.6%`, `mem_busy 7.9%`, `power 191.6 W`, `sclk 2,728.4 MHz`, `mclk 1,249 MHz`, `4-6k / 6-8k / 8-10k / 10-12k = 35.8 / 33.7 / 30.2 / 29.5 fps`, `worst-10% 29.4 fps`.
+- **Expectation vs. measured:** Matched both visual and streaming expectations — invalidating stale same-VA slots on head remap/DirectStorage (`dead=125,171`, `live=9,743`, `kept=4,927`) and gating uploads on byte-exact/physical `watch::queued` (`2,666` deferrals) eliminated the 1-frame road wrong-texture flashes and cut wasted `written_uploaded_again` re-uploads by 10.8× (`pass_ms` `-1.48 ms`). A clean 6-min 1440p `run.conf` RT `downtown` benchmark was deferred at user request to merge to `main` and publish to `origin/rdna2-3` first.

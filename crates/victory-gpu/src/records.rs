@@ -942,8 +942,21 @@ pub(crate) fn refresh_texture(entries: &[(u32, u32)], start: u64, remake: bool) 
     }
 }
 
+pub(crate) fn canon_ref_count(slot: u32) -> u32 {
+    let at = READY.load(Acquire);
+    if at == 0 {
+        return 0;
+    }
+    // SAFETY: `READY` stores `&'static Canon` with `Release` once initialized.
+    let c = unsafe { &*(at as *const Canon) };
+    c.refs
+        .get(slot as usize)
+        .map_or(0, |r| r.load(Acquire) & !BUSY)
+}
+
 pub(crate) fn round(required: bool) {
     let c = canon();
+    c.host.invalidate_reused(crate::frame::current());
     let mut all = 0u64;
     let mut sweep = 0u32;
     crate::descriptor::title_view_heaps(|heap| {

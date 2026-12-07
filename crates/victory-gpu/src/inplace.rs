@@ -525,6 +525,17 @@ fn view_runs(v: &Views, start: usize, end: usize) -> impl Iterator<Item = (usize
     )
 }
 
+/// Physical `(section, byte_start, byte_end)` runs currently mapped in
+/// `[start, end)`. Drops the `VIEWS` lock before returning so callers never
+/// nest `VIEWS` with another mutex.
+pub(crate) fn mapped_physical_runs(start: usize, end: usize) -> Vec<(usize, u64, u64)> {
+    if start >= end {
+        return Vec::new();
+    }
+    let v = views();
+    view_runs(&v, start, end).collect()
+}
+
 pub(crate) struct WriteMapping(Vec<(usize, usize, usize, u64, u64)>);
 
 impl WriteMapping {

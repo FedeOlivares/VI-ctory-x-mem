@@ -2966,6 +2966,7 @@ pub fn stream_completed(at: usize, len: usize) {
     }
     writing(at, len);
     crate::inplace::texture_write(at, len, "storage");
+    crate::descriptor::host::reused_heads(at, len);
 }
 
 static COMING_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2977,55 +2978,126 @@ static COMING_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 static QUEUED_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static QUEUED_SPANS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static QUEUED_PHYS_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static QUEUED_PHYS: Mutex<Vec<(usize, u64, u64)>> = Mutex::new(Vec::new());
 
 /// Guard held from DirectStorage `Submit` until the request finishes writing
-/// ([`title_memory_queued`]). Blank texture uploads check [`queued`] so they
-/// defer instead of publishing all-zero committed pages while a DirectStorage
-/// read for those pages is still sitting in the queue.
-pub struct Queued(Vec<(usize, usize)>);
+/// ([`title_memory_queued`] / [`title_memory_queued_physical`]). Texture
+/// uploads check [`queued`] so they defer instead of publishing stale recycled
+/// or all-zero pages while a DirectStorage read for those exact bytes is still
+/// sitting in the queue or running.
+pub struct Queued {
+    va: Vec<(usize, usize)>,
+    phys: Vec<(usize, u64, u64)>,
+}
 
 impl Drop for Queued {
     fn drop(&mut self) {
-        if self.0.is_empty() {
-            return;
-        }
-        let mut spans = QUEUED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
-        for range in &self.0 {
-            if let Some(pos) = spans.iter().position(|r| r == range) {
-                spans.swap_remove(pos);
+        if !self.va.is_empty() {
+            let mut spans = QUEUED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+            for range in &self.va {
+                if let Some(pos) = spans.iter().position(|r| r == range) {
+                    spans.swap_remove(pos);
+                }
             }
+            QUEUED_ACTIVE.fetch_sub(self.va.len(), std::sync::atomic::Ordering::Release);
         }
-        QUEUED_ACTIVE.fetch_sub(self.0.len(), std::sync::atomic::Ordering::Release);
+        if !self.phys.is_empty() {
+            let mut spans = QUEUED_PHYS.lock().unwrap_or_else(|e| e.into_inner());
+            for range in &self.phys {
+                if let Some(pos) = spans.iter().position(|r| r == range) {
+                    spans.swap_remove(pos);
+                }
+            }
+            QUEUED_PHYS_ACTIVE.fetch_sub(self.phys.len(), std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
-/// Marks `ranges` `(at, len)` as queued for a DirectStorage write until the
-/// returned guard is dropped.
+/// Marks exact virtual byte `ranges` `(at, len)` as queued for a DirectStorage
+/// write until the returned guard is dropped.
 pub fn title_memory_queued(ranges: &[(usize, usize)]) -> Queued {
     use std::sync::atomic::Ordering;
-    let pages: Vec<(usize, usize)> = ranges
+    let va: Vec<(usize, usize)> = ranges
         .iter()
         .filter(|r| r.1 > 0)
-        .map(|&(at, len)| (at / PAGE, at.saturating_add(len).div_ceil(PAGE)))
+        .map(|&(at, len)| (at, at.saturating_add(len)))
         .collect();
-    if !pages.is_empty() {
+    if !va.is_empty() {
         let mut spans = QUEUED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
-        spans.extend_from_slice(&pages);
-        QUEUED_ACTIVE.fetch_add(pages.len(), Ordering::Release);
+        spans.extend_from_slice(&va);
+        QUEUED_ACTIVE.fetch_add(va.len(), Ordering::Release);
+        drop(spans);
+        crate::descriptor::host::reused_heads_batch(ranges);
     }
-    Queued(pages)
+    Queued {
+        va,
+        phys: Vec::new(),
+    }
 }
 
-/// Whether a submitted DirectStorage read is queued or running for any 64 KiB
-/// page of `[start, end)`.
+/// Marks exact physical byte spans `(section, byte_start, byte_end)` as queued
+/// for a DirectStorage write until the returned guard is dropped (covering both
+/// already-mapped views and views mapped after `Submit`). Also notifies any
+/// currently-mapped virtual ranges `shown` so stale same-VA slots are unmade.
+pub fn title_memory_queued_physical(
+    phys_ranges: &[(usize, u64, u64)],
+    shown: &[(usize, usize)],
+) -> Queued {
+    use std::sync::atomic::Ordering;
+    let phys: Vec<(usize, u64, u64)> = phys_ranges
+        .iter()
+        .copied()
+        .filter(|&(_, lo, hi)| hi > lo)
+        .collect();
+    if !phys.is_empty() {
+        let mut spans = QUEUED_PHYS.lock().unwrap_or_else(|e| e.into_inner());
+        spans.extend_from_slice(&phys);
+        QUEUED_PHYS_ACTIVE.fetch_add(phys.len(), Ordering::Release);
+        drop(spans);
+    }
+    if !shown.is_empty() {
+        crate::descriptor::host::reused_heads_batch(shown);
+    }
+    Queued {
+        va: Vec::new(),
+        phys,
+    }
+}
+
+/// Whether a submitted DirectStorage read is queued or running for any byte of
+/// `[start, end)` (checked byte-exactly against both virtual destinations and
+/// physical `PAGE_DESTINATION` section spans).
 pub(crate) fn queued(start: usize, end: usize) -> bool {
     use std::sync::atomic::Ordering::Acquire;
-    if start >= end || QUEUED_ACTIVE.load(Acquire) == 0 {
+    if start >= end {
         return false;
     }
-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let spans = QUEUED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
-    spans.iter().any(|&(f, l)| f < last && l > first)
+    let has_va = QUEUED_ACTIVE.load(Acquire) != 0;
+    let has_phys = QUEUED_PHYS_ACTIVE.load(Acquire) != 0;
+    if !has_va && !has_phys {
+        return false;
+    }
+    if has_va {
+        let spans = QUEUED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+        if spans.iter().any(|&(s, e)| s < end && e > start) {
+            return true;
+        }
+    }
+    if has_phys {
+        let runs = crate::inplace::mapped_physical_runs(start, end);
+        if !runs.is_empty() {
+            let spans = QUEUED_PHYS.lock().unwrap_or_else(|e| e.into_inner());
+            if runs.iter().any(|&(sec, lo, hi)| {
+                spans
+                    .iter()
+                    .any(|&(qsec, qlo, qhi)| qsec == sec && qlo < hi && qhi > lo)
+            }) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Guard held while DirectStorage is actively writing bytes into title memory
@@ -3304,6 +3376,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         at,
         at.saturating_add(len),
     );
+    crate::descriptor::host::reused_heads(at, len);
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -3476,6 +3549,7 @@ pub fn title_memory_mapped_batch(runs: &[(usize, usize, usize, u64, bool)]) {
     // Notify placed texture slots once every view in this batch is populated
     // in `inplace::VIEWS`.
     crate::descriptor::host::remapped_batch(&all_ranges);
+    crate::descriptor::host::reused_heads_batch(&all_ranges);
 }
 
 pub fn title_memory_freed(at: usize, len: usize) {
@@ -5844,5 +5918,33 @@ mod rearm_tests {
         assert!(queued(base, base + PAGE));
         drop(g2);
         assert!(!queued(base, base + 2 * PAGE));
+    }
+
+    #[test]
+    fn title_memory_queued_is_byte_exact_and_tracks_physical_views() {
+        let base = 0x7_4000_0000usize;
+        // Two small textures sharing one 64 KiB page do not collide.
+        let g = title_memory_queued(&[(base, 4096)]);
+        assert!(queued(base, base + 4096));
+        assert!(queued(base + 2048, base + 8192));
+        assert!(
+            !queued(base + 4096, base + 8192),
+            "sibling texture in the same 64 KiB page must not be deferred"
+        );
+        drop(g);
+        assert!(!queued(base, base + 4096));
+
+        // Physical-page queued span submitted BEFORE the VA view is mapped still
+        // catches reads once the view is bound to those physical bytes.
+        let section = 0x5555_1234usize;
+        let va = 0x7_4100_0000usize;
+        let gp = title_memory_queued_physical(&[(section, 0, 4096)], &[]);
+        assert!(!queued(va, va + 4096));
+        crate::inplace::title_memory_view(va, PAGE, section, 0);
+        assert!(queued(va, va + 4096));
+        assert!(!queued(va + 4096, va + 8192));
+        drop(gp);
+        assert!(!queued(va, va + 4096));
+        crate::inplace::views_gone(va, PAGE);
     }
 }

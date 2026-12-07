@@ -906,6 +906,44 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
     runs
 }
 
+/// Exact physical byte spans `(section_handle, byte_start, byte_end)` covered
+/// by `[offset, offset + len)` of `pages`, merged across contiguous pages in
+/// the same section. Used by DirectStorage to guard queued writes even when
+/// pages are mapped into a virtual address after `Submit`.
+pub(crate) fn physical_spans(
+    pages: &[usize],
+    offset: usize,
+    len: usize,
+) -> Vec<(usize, u64, u64)> {
+    let Some(end) = offset.checked_add(len) else {
+        return Vec::new();
+    };
+    let first = offset / PAGE;
+    let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
+        return Vec::new();
+    };
+    let table = page_table();
+    let mut runs: Vec<(usize, u64, u64)> = Vec::new();
+    for (i, page) in touched.iter().enumerate() {
+        let Some(slice) = table.pages.get(page) else {
+            continue;
+        };
+        let lo = if i == 0 { offset % PAGE } else { 0 };
+        let hi = (end - (first + i) * PAGE).min(PAGE);
+        if hi <= lo {
+            continue;
+        }
+        let sec = slice.section.handle as usize;
+        let base = (slice.index * PAGE) as u64;
+        let (a, b) = (base + lo as u64, base + hi as u64);
+        match runs.last_mut() {
+            Some((last_sec, _, last_hi)) if *last_sec == sec && *last_hi == a => *last_hi = b,
+            _ => runs.push((sec, a, b)),
+        }
+    }
+    runs
+}
+
 /// DirectStorage has put bytes `[offset, offset + len)` of `pages` into memory,
 /// through a view of our own: the GPU side is told where the title sees them,
 /// so that what it copied there before they arrived (a texture uploaded when

@@ -1287,15 +1287,43 @@ impl UploadedMips {
         };
         prev_best != u32::MAX && mip < prev_best
     }
+
+    /// Resets upload tracking when the texture's backing VA is reused for a
+    /// different texture so stale `landed` mip levels from the previous
+    /// texture cannot bypass clamping or `ready_only` checks.
+    pub(crate) fn reset(&self) {
+        use std::sync::atomic::Ordering::Release;
+        self.landed.store(u32::MAX, Release);
+        self.direct.store(u64::MAX, Release);
+    }
 }
 
 /// What a host copy was filled with last.
 #[cfg(windows)]
 pub(crate) type Holds = std::sync::Mutex<Option<Held>>;
 
+/// Non-zero content hash of a texture's coarsest mip (or mip tail) in title
+/// memory, invariant across `first_mip` changes on the same `resource_desc`
+/// (`Kin::Moved`), used to verify content identity before allowing an old
+/// texture to stand in for a new one while the new texture uploads.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TailKey {
+    /// Mip level whose bytes are probed (`<= first_tail_mip` when the texture
+    /// has a mip tail, else `mips - 1`); valid for any view with `first <= mip`.
+    pub(crate) mip: u32,
+    /// Byte offset from the texture's base address.
+    pub(crate) offset: u32,
+    /// Number of bytes probed (`1..=4096`).
+    pub(crate) len: u32,
+    /// Non-zero 64-bit hash of those bytes (never computed from all-zero data).
+    pub(crate) hash: u64,
+}
+
 /// The title memory a host copy was filled from: the first level of it,
-/// the bytes read, their hash, and their fingerprint as a look at the
-/// memory takes it (`crate::texture::fingerprint_blank`; 0: not known).
+/// the bytes read, their hash, their fingerprint as a look at the memory
+/// takes it (`crate::texture::fingerprint_blank`; 0: not known), and a small
+/// coarsest-mip content key for stand-in verification.
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 pub(crate) struct Held {
@@ -1304,6 +1332,7 @@ pub(crate) struct Held {
     pub(crate) bytes: u64,
     pub(crate) hash: crate::texture::Digest,
     pub(crate) print: u64,
+    pub(crate) tail: Option<TailKey>,
 }
 
 /// [`HostTexture::serial`] of the last one made.
@@ -5405,6 +5434,33 @@ pub(crate) fn placed_twins(this: This) -> Vec<(Placed, u32)> {
             twin_levels(k, &words).map(|levels| (Placed::retain(r as This), levels))
         })
         .collect()
+}
+
+/// Coarsest-mip / tail content key recorded when `resource`'s host copy was
+/// last uploaded, or `None` if unuploaded or all-zero.
+#[cfg(windows)]
+pub(crate) fn texture_tail(resource: This) -> Option<TailKey> {
+    made_copy(resource)?
+        .holds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .and_then(|held| held.tail)
+}
+
+/// Invalidates cached upload metadata (`holds`, `uploaded` mip range, and
+/// staging buffer) on a title-filled placed texture whose backing VA has been
+/// reused for new contents, unless an async `ahead` copy is currently pending.
+#[cfg(windows)]
+pub(crate) fn invalidate_uploaded(resource: This) {
+    let Some(copy) = made_copy(resource) else {
+        return;
+    };
+    if !copy.is_title_filled() || crate::texture::ahead::pending(resource) {
+        return;
+    }
+    *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    copy.uploaded.reset();
+    crate::texture::unstage(resource);
 }
 
 /// From which level on the title texture's host copy was filled, and from

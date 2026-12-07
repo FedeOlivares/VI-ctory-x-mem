@@ -877,7 +877,7 @@ fn record_key(handle: u64) -> u64 {
 /// No host heap is needed, so it is tested without one.
 #[derive(Default)]
 pub(crate) struct Spans {
-    by_start: std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>)>,
+    by_start: std::collections::BTreeMap<u64, (u64, [u32; 12], std::collections::BTreeSet<u32>)>,
     by_slot: std::collections::HashMap<u32, u64>,
     /// The level each slot's view starts at, and where what it is read from
     /// ends ([`Spans::shows`]).
@@ -886,6 +886,28 @@ pub(crate) struct Spans {
     /// out once for each (a title writes the views of a few thousand
     /// descriptions, thousands of times a frame).
     sizes: std::collections::HashMap<[u32; 14], Option<u64>>,
+}
+
+/// Normalized identity of a placed texture resource description for [`Spans`]:
+/// drops padding words (`[1]`, `[13]`) and normalizes format (`[8]`) to its
+/// DXGI format family so UNORM/sRGB views of the same texture coexist while
+/// same-byte-size textures of different dimensions/formats (e.g. 512x512 BC7 vs
+/// 1024x512 BC1) immediately mark older slots stale.
+fn placed_identity(resource: &[u32; 14]) -> [u32; 12] {
+    [
+        resource[0],
+        resource[2],
+        resource[3],
+        resource[4],
+        resource[5],
+        resource[6],
+        resource[7],
+        crate::resource::family(resource[8]),
+        resource[9],
+        resource[10],
+        resource[11],
+        resource[12],
+    ]
 }
 
 /// The first bytes of a placed texture that are its own: the 4 KiB block
@@ -935,9 +957,21 @@ impl Spans {
     /// out of the queue and off the card, for good.) Otherwise (a draw made
     /// the slot from what it held) a view that clashes with other spans is
     /// left out.
+    #[cfg(test)]
     fn note(&mut self, index: u32, start: u64, end: u64, newer: bool) -> Vec<u32> {
-        let same = |span: Option<&(u64, std::collections::BTreeSet<u32>)>| {
-            span.is_some_and(|s| s.0 == end)
+        self.note_with_id(index, start, end, [0; 12], newer)
+    }
+
+    fn note_with_id(
+        &mut self,
+        index: u32,
+        start: u64,
+        end: u64,
+        identity: [u32; 12],
+        newer: bool,
+    ) -> Vec<u32> {
+        let same = |span: Option<&(u64, [u32; 12], std::collections::BTreeSet<u32>)>| {
+            span.is_some_and(|s| s.0 == end && s.1 == identity)
         };
         if self.by_slot.get(&index) == Some(&start) && same(self.by_start.get(&start)) {
             return Vec::new();
@@ -960,7 +994,7 @@ impl Spans {
             if !newer {
                 return stale;
             }
-            if let Some((old_end, slots)) = self.by_start.remove(&at) {
+            if let Some((old_end, _, slots)) = self.by_start.remove(&at) {
                 crate::um::lazy::tex_span(at, old_end, false);
                 // The first of them are said with both spans, to tell a
                 // replacement from a neighbour in one launch's log.
@@ -986,9 +1020,9 @@ impl Spans {
             .entry(start)
             .or_insert_with(|| {
                 crate::um::lazy::tex_span(start, end, true);
-                (end, Default::default())
+                (end, identity, Default::default())
             })
-            .1
+            .2
             .insert(index);
         self.by_slot.insert(index, start);
         stale
@@ -1009,7 +1043,7 @@ impl Spans {
     fn first_viewed(&self, start: u64) -> Option<u32> {
         self.by_start
             .get(&start)?
-            .1
+            .2
             .iter()
             .filter_map(|slot| self.first.get(slot))
             .map(|&(first, _)| first)
@@ -1018,7 +1052,7 @@ impl Spans {
 
     /// Merges the lowest viewed mip level of every texture in `self` into `out`.
     fn collect_first_viewed(&self, out: &mut std::collections::HashMap<u64, u32>) {
-        for (&start, (_, slots)) in &self.by_start {
+        for (&start, (_, _, slots)) in &self.by_start {
             if let Some(first) = slots
                 .iter()
                 .filter_map(|slot| self.first.get(slot))
@@ -1036,7 +1070,7 @@ impl Spans {
     fn slots_at(&self, start: u64) -> Vec<u32> {
         self.by_start
             .get(&start)
-            .map(|span| span.1.iter().copied().collect())
+            .map(|span| span.2.iter().copied().collect())
             .unwrap_or_default()
     }
 
@@ -1047,9 +1081,9 @@ impl Spans {
             return;
         };
         if let Some(span) = self.by_start.get_mut(&start) {
-            span.1.remove(&index);
-            if span.1.is_empty()
-                && let Some((old_end, _)) = self.by_start.remove(&start)
+            span.2.remove(&index);
+            if span.2.is_empty()
+                && let Some((old_end, _, _)) = self.by_start.remove(&start)
             {
                 crate::um::lazy::tex_span(start, old_end, false);
             }
@@ -1061,7 +1095,7 @@ impl Spans {
         self.overlapping(start, end)
             .iter()
             .filter_map(|at| self.by_start.get(at))
-            .flat_map(|span| span.1.iter().copied())
+            .flat_map(|span| span.2.iter().copied())
             .filter(|&slot| self.reaches(slot, start))
             .collect()
     }
@@ -1087,7 +1121,7 @@ impl Spans {
         before
             .into_iter()
             .chain(self.by_start.range(start..end).map(|(_, span)| span))
-            .flat_map(|span| span.1.iter().copied())
+            .flat_map(|span| span.2.iter().copied())
             .filter(|&slot| self.reaches(slot, start))
             .collect()
     }
@@ -1095,7 +1129,7 @@ impl Spans {
 
 impl Drop for Spans {
     fn drop(&mut self) {
-        for (&start, &(end, _)) in &self.by_start {
+        for (&start, &(end, _, _)) in &self.by_start {
             crate::um::lazy::tex_span(start, end, false);
         }
     }
@@ -1163,6 +1197,69 @@ pub(crate) static CONTENT_SLOTS: [std::sync::atomic::AtomicU64; 2] =
 /// Title memory the runtime mapped, unmapped or is about to write since a
 /// texture pass last took the ranges ([`remapped`]).
 static REMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Newly mapped or DirectStorage-targeted ranges whose head (offset 0) may
+/// reuse a virtual address previously occupied by an already-made canonical
+/// placed texture slot ([`HostHeap::invalidate_reused`]).
+static REUSED_HEADS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static REUSED_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Since the start: made placed slots checked on VA head remap/stream that
+/// kept their tail (same texture), dead slots (`refs == 0`) unmade and removed
+/// from `Spans`/`TextureQueue`, and live slots (`refs > 0`) unmade and re-queued
+/// immediately at `frame`.
+pub(crate) static REUSED_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Records `[at, at + len)` as newly mapped or targeted by DirectStorage so
+/// already-made canonical slots starting inside `[at, at + len)` are verified
+/// against their mip-tail hash / queued state before `records::round` or
+/// `picked_textures` hands them out to draws.
+pub(crate) fn reused_heads(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    reused_heads_batch(&[(at, len)]);
+}
+
+pub(crate) fn reused_heads_batch(batch: &[(usize, usize)]) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    const MOST: usize = 1 << 15;
+    if batch.is_empty() {
+        return;
+    }
+    let lo = SPANNED[0].load(Relaxed);
+    let hi = SPANNED[1].load(Relaxed);
+    let any = batch.iter().any(|&(at, len)| {
+        len != 0 && (at.saturating_add(len) as u64) > lo && (at as u64) < hi
+    });
+    if !any {
+        return;
+    }
+    let mut ranges = REUSED_HEADS.lock().unwrap_or_else(|e| e.into_inner());
+    for &(at, len) in batch {
+        if len == 0 {
+            continue;
+        }
+        let (start, end) = (at as u64, at.saturating_add(len) as u64);
+        if end <= lo || start >= hi {
+            continue;
+        }
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            continue;
+        }
+        if ranges.len() >= MOST {
+            ranges.clear();
+        }
+        ranges.push((start, end));
+    }
+    if !ranges.is_empty() {
+        REUSED_PENDING.store(true, Release);
+    }
+}
 
 /// The lowest start and the highest end of any span of [`Spans`] so far
 /// (the start is `u64::MAX` until there is one): what the runtime does to
@@ -2913,6 +3010,126 @@ impl HostHeap {
             .mapped(index)
     }
 
+    /// Unmakes already-made placed texture slots whose base address (offset 0,
+    /// the mip tail) lies inside a newly mapped or DirectStorage-written range
+    /// whenever the tail bytes no longer match the uploaded copy or a
+    /// DirectStorage write to the tail is still queued.
+    ///
+    /// Called at the start of `records::round` (before `told_at` resolves title
+    /// descriptors) and at the start of `picked_textures` so same-VA texture
+    /// reuse never renders a previous texture's stale `HostTexture` for 1 frame.
+    pub(crate) fn invalidate_reused(&self, frame: u64) {
+        self.invalidate_reused_with(frame, |slot| crate::records::canon_ref_count(slot) > 0);
+    }
+
+    fn invalidate_reused_with(&self, frame: u64, is_live: impl Fn(u32) -> bool) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if self.sampler || !REUSED_PENDING.load(Acquire) {
+            return;
+        }
+        let mut ranges = {
+            let mut pending = REUSED_HEADS.lock().unwrap_or_else(|e| e.into_inner());
+            REUSED_PENDING.store(false, Release);
+            std::mem::take(&mut *pending)
+        };
+        if ranges.is_empty() {
+            return;
+        }
+        join(&mut ranges);
+        let candidates: Vec<(u64, Vec<u32>)> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for &(start, end) in &ranges {
+                for (&tex_start, span) in placed.by_start.range(start..end) {
+                    out.push((tex_start, span.2.iter().copied().collect()));
+                }
+            }
+            out
+        };
+        for (tex_start, slots) in candidates {
+            let mut invalidated: Vec<crate::resource::Placed> = Vec::new();
+            let mut any_kept = false;
+            for slot in slots {
+                if self.made.get(slot).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let _made = self.made.lock(slot);
+                let Some(key) = self.made.get(slot).filter(|&k| k != 0) else {
+                    continue;
+                };
+                if self.tabled_lately(slot, frame) {
+                    any_kept = true;
+                    continue;
+                }
+                let Some(View::Placed(false, resource, desc)) =
+                    view_at(key as u32, (key >> 32) as u32)
+                else {
+                    continue;
+                };
+                let addr = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+                if addr != tex_start || !crate::resource::placed_title_fills(&resource) {
+                    any_kept = true;
+                    continue;
+                }
+                let tex = crate::resource::texture_at_made(tex_start, &resource);
+                if tex
+                    .as_ref()
+                    .is_some_and(|t| crate::texture::host_wrote(t.this() as usize))
+                {
+                    any_kept = true;
+                    continue;
+                }
+                let tail_still_valid = if let Some(t) = &tex
+                    && let Some(tail) = crate::resource::texture_tail(t.this())
+                {
+                    let probe_lo = (tex_start as usize).saturating_add(tail.offset as usize);
+                    let probe_hi = probe_lo.saturating_add(tail.len as usize);
+                    !crate::watch::queued(probe_lo, probe_hi)
+                        && !crate::watch::coming(probe_lo, probe_hi)
+                        && crate::texture::matches_tail(tex_start, tail)
+                } else {
+                    let head_end = (tex_start as usize).saturating_add(4096);
+                    !crate::watch::queued(tex_start as usize, head_end)
+                        && !crate::watch::coming(tex_start as usize, head_end)
+                };
+                if tail_still_valid {
+                    REUSED_STATS[0].fetch_add(1, Relaxed);
+                    any_kept = true;
+                    continue;
+                }
+                self.unmake(slot);
+                if is_live(slot) {
+                    self.textures
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .changed(slot, frame, frame);
+                    REUSED_STATS[2].fetch_add(1, Relaxed);
+                } else {
+                    self.textures
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(slot);
+                    self.placed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .forget(slot);
+                    self.spanned.remove(slot);
+                    REUSED_STATS[1].fetch_add(1, Relaxed);
+                }
+                if let Some(t) = tex
+                    && !invalidated.iter().any(|existing| existing.this() == t.this())
+                {
+                    invalidated.push(t);
+                }
+            }
+            if !any_kept {
+                for tex in invalidated {
+                    crate::resource::invalidate_uploaded(tex.this());
+                }
+            }
+        }
+    }
+
     /// Takes the ranges of title memory the runtime mapped, unmapped or
     /// wrote since the last call ([`remapped`]) and makes the slots whose
     /// placed texture lies there due from the next frame (by when a write
@@ -2990,12 +3207,13 @@ impl HostHeap {
         let held = slots.len();
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         // Uploaded before: out of the queue, or in it after an upload (in
-        // part, or whole and being looked at again).
+        // part, or whole and being looked at again), or previously deferred
+        // waiting on queued DirectStorage/mapping so it wakes on the same frame.
         slots.retain(|slot| {
             textures
                 .slots
                 .get(slot)
-                .is_none_or(|w| w.mapped > 0 || w.checked.2 != 0)
+                .is_none_or(|w| w.mapped > 0 || w.checked.2 != 0 || (w.due > frame && w.looks > 0))
         });
         CONTENT_SLOTS[0].fetch_add(held as u64, Relaxed);
         CONTENT_SLOTS[1].fetch_add(slots.len() as u64, Relaxed);
@@ -3246,10 +3464,7 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| match kin(&old, &view) {
-                Kin::Same => true,
-                kin => kin.kept(KEEP_SHOWN),
-            });
+            let kept = old.is_some_and(|old| can_stand_in(&old, &view));
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
@@ -3702,16 +3917,17 @@ impl HostHeap {
                 Some((
                     start,
                     start.saturating_add(placed.bytes(resource)?),
+                    placed_identity(resource),
                     first,
                     held,
                 ))
             });
             match span {
-                Some((start, end, first, held)) => {
+                Some((start, end, identity, first, held)) => {
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     self.spanned.put(index);
-                    let stale = placed.note(index, start, end, !seen);
+                    let stale = placed.note_with_id(index, start, end, identity, !seen);
                     placed.shows(index, first, held);
                     // (Under the lock of `placed`: a later write of one of
                     // them comes by here before it makes the slot.)
@@ -3910,10 +4126,7 @@ impl HostHeap {
         let (Some(old), Some(new)) = (view(shown), view(key)) else {
             return false;
         };
-        let kin = kin(&old, &new);
-        if !is_texture_view(&old)
-            || !(kin == Kin::Same || kin.kept(KEEP_SHOWN))
-        {
+        if !is_texture_view(&old) || !can_stand_in(&old, &new) {
             return false;
         }
         let _made = self.made.lock(to);
@@ -4253,9 +4466,12 @@ impl HostHeap {
                     return Some(view);
                 }
                 // And of another texture that can stand for it: black, then
-                // grey for a frame or two is what popped.
+                // grey for a frame or two is what popped. Only allow a moved
+                // texture to stand in when its coarsest mip tail matches the
+                // new address's bytes so recycled descriptor slots never flash
+                // an unrelated texture (e.g. manhole atlas or crosswalk on a road).
                 if is_texture_view(&old) {
-                    let kept = kin.kept(KEEP_SHOWN);
+                    let kept = can_stand_in(&old, &view);
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
@@ -4289,10 +4505,7 @@ impl HostHeap {
                     return Some(view);
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| match kin(&old, &view) {
-                    Kin::Same => true,
-                    kin => kin.kept(KEEP_SHOWN),
-                });
+                let kept = old.is_some_and(|old| can_stand_in(&old, &view));
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
@@ -6226,6 +6439,7 @@ enum Kin {
     None,
 }
 
+#[cfg(test)]
 impl Kin {
     /// Whether the slot goes on showing what it shows: `keep` 1 where the
     /// new view is of the same texture, 2 of another that can stand for it.
@@ -6279,11 +6493,52 @@ fn kin(old: &View, new: &View) -> Kin {
     }
 }
 
-/// Which texture a slot that is written with a view of another goes on
-/// showing until the new one is made and its upload has run: 1: one of the
-/// same kind in another place or size (2 would be any of the same dimension;
-/// with 0 it reads as zeros, then as the neutral texture).
-const KEEP_SHOWN: u8 = 1;
+/// Whether `old` (already uploaded) may stand in for `new` while `new` uploads:
+/// - `Kin::Same` (same placed texture address and description, e.g. sharper mip
+///   range at the same address): always safe.
+/// - `Kin::Moved` (same description at another address): only when `old`'s
+///   uploaded coarsest mip tail matches `new`'s current bytes in title memory,
+///   proving the title relocated/streamed the same texture rather than recycling
+///   a descriptor slot for an unrelated texture.
+/// - `Kin::Sized` / `Kin::Other` / `Kin::None`: never.
+fn can_stand_in(old: &View, new: &View) -> bool {
+    match kin(old, new) {
+        Kin::Same => true,
+        Kin::Moved => moved_same_tail(old, new),
+        Kin::Sized | Kin::Other | Kin::None => false,
+    }
+}
+
+/// Checks whether a `Kin::Moved` pair (`old`, `new`) shares identical non-zero
+/// coarsest-mip / tail bytes between `old`'s last uploaded host copy and `new`'s
+/// current title memory.
+fn moved_same_tail(old: &View, new: &View) -> bool {
+    let (View::Placed(false, old_res, old_desc), View::Placed(false, _, new_desc)) = (old, new)
+    else {
+        return false;
+    };
+    let old_addr = u64::from(old_desc[10]) | (u64::from(old_desc[11]) << 32);
+    let new_addr = u64::from(new_desc[10]) | (u64::from(new_desc[11]) << 32);
+    if old_addr == 0 || new_addr == 0 {
+        return false;
+    }
+    let Some(old_tex) = crate::resource::texture_at_made(old_addr, old_res) else {
+        return false;
+    };
+    let Some(tail) = crate::resource::texture_tail(old_tex.this()) else {
+        return false;
+    };
+    let new_first = crate::resource::first_mip(new_desc);
+    if new_first > tail.mip {
+        return false;
+    }
+    let probe_lo = (new_addr as usize).saturating_add(tail.offset as usize);
+    let probe_hi = probe_lo.saturating_add(tail.len as usize);
+    if crate::watch::queued(probe_lo, probe_hi) || crate::watch::coming(probe_lo, probe_hi) {
+        return false;
+    }
+    crate::texture::matches_tail(new_addr, tail)
+}
 
 /// Slots that showed a texture and were written with a view of another,
 /// since the start, by [`Kin`] (moved, sized, other, none), and those of
@@ -6950,6 +7205,13 @@ mod tests {
         ] {
             assert_eq!([0, 1, 2].map(|keep| kin.kept(keep)), kept, "{kin:?}");
         }
+        // `can_stand_in` allows `Kin::Same`, rejects `Kin::Sized` / `Kin::Other` /
+        // `Kin::None`, and rejects `Kin::Moved` without a verified matching tail.
+        assert!(can_stand_in(&old, &view(texture, 98, 4, 0x1000_0000)));
+        assert!(!can_stand_in(&old, &view(texture, 98, 4, 0x2000_0000)));
+        assert!(!can_stand_in(&old, &view(twice, 98, 4, 0x2000_0000)));
+        assert!(!can_stand_in(&old, &view(square, 98, 4, 0x2000_0000)));
+        assert!(!can_stand_in(&old, &view(texture, 98, 9, 0x2000_0000)));
     }
 
     /// A null 3D UAV made on the real device leaves it alive.
@@ -7807,14 +8069,18 @@ mod tests {
         let mut a = Spans::default();
         let mut b = Spans::default();
         // Texture 0x1000: mip 0 in heap A, mip 2 in heap B -> global min is 0 (filtered out).
-        a.by_start.insert(0x1000, (0x2000, [1].into_iter().collect()));
+        a.by_start
+            .insert(0x1000, (0x2000, [0; 12], [1].into_iter().collect()));
         a.shows(1, 0, 0x2000);
-        b.by_start.insert(0x1000, (0x2000, [2].into_iter().collect()));
+        b.by_start
+            .insert(0x1000, (0x2000, [0; 12], [2].into_iter().collect()));
         b.shows(2, 2, 0x2000);
         // Texture 0x4000: mip 3 in heap A, mip 2 in heap B -> global min is 2.
-        a.by_start.insert(0x4000, (0x5000, [3].into_iter().collect()));
+        a.by_start
+            .insert(0x4000, (0x5000, [0; 12], [3].into_iter().collect()));
         a.shows(3, 3, 0x5000);
-        b.by_start.insert(0x4000, (0x5000, [4].into_iter().collect()));
+        b.by_start
+            .insert(0x4000, (0x5000, [0; 12], [4].into_iter().collect()));
         b.shows(4, 2, 0x5000);
         let mut out = std::collections::HashMap::new();
         a.collect_first_viewed(&mut out);
@@ -8019,5 +8285,97 @@ mod tests {
         let (_, write2) = q.due(17, 8)[0];
         assert!(q.defer_blank(slot, write2, 17, 2, 1));
         assert!(!q.defer_blank(slot, write2, 19, 2, 1));
+    }
+
+    #[test]
+    fn spans_distinguishes_same_size_different_geometry_and_keeps_same_family() {
+        let mut spans = Spans::default();
+        let at = 0x7_5000_0000u64;
+        let end = at + 0x60000; // 384 KiB for both 512x512 BC7 and 1024x512 BC1
+        let bc7_512 = [3, 0, 0, 0, 512, 0, 512, (8 << 16) | 1, 98, 1, 0, 0x105, 0, 0];
+        let bc1_1024_unorm = [3, 0, 0, 0, 1024, 0, 512, (8 << 16) | 1, 71, 1, 0, 0x105, 0, 0];
+        let bc1_1024_srgb = [3, 0, 0, 0, 1024, 0, 512, (8 << 16) | 1, 72, 1, 0, 0x105, 0, 0];
+
+        assert!(spans.note_with_id(1, at, end, placed_identity(&bc7_512), true).is_empty());
+        // Different geometry/format with the exact same byte length marks slot 1 stale.
+        assert_eq!(
+            spans.note_with_id(2, at, end, placed_identity(&bc1_1024_unorm), true),
+            vec![1]
+        );
+        // Same texture viewed in another format of the same family (UNORM + sRGB) coexists.
+        assert!(
+            spans
+                .note_with_id(3, at, end, placed_identity(&bc1_1024_srgb), true)
+                .is_empty()
+        );
+        assert_eq!(spans.slots_at(at), vec![2, 3]);
+    }
+
+    #[test]
+    fn invalidate_reused_unmakes_stale_and_wakes_deferred_slots() {
+        let Some(heap) = HostHeap::new(false, 16) else {
+            return; // no host GPU
+        };
+        let at = 0x7fed_4000_0000u64;
+        let res = [3, 0, 0, 0, 256, 0, 256, (7 << 16) | 1, 98, 1, 0, 0x105, 0, 0];
+        let mut desc = [0u32; 16];
+        desc[0] = 98;
+        desc[1] = 4; // TEXTURE2D
+        desc[2] = 5768;
+        desc[5] = 7;
+        (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+        let view = View::Placed(false, res, desc);
+        let [i, generation] = crate::descriptor::words_for(view.clone());
+        let key = (u64::from(generation) << 32) | u64::from(i);
+
+        // Register two slots at `at`: slot 1 (dead: refs == 0) and slot 2 (live: refs > 0).
+        assert!(heap.note_buffer(1, Some(&view), false).is_empty());
+        assert!(heap.note_buffer(2, Some(&view), false).is_empty());
+        {
+            let _l1 = heap.made.lock(1);
+            heap.made.set(1, key);
+            heap.quick_is(1, key);
+        }
+        {
+            let _l2 = heap.made.lock(2);
+            heap.made.set(2, key);
+            heap.quick_is(2, key);
+        }
+
+        // A remap past `at` (sharper mips at offset +64 KiB) must not unmake either slot.
+        reused_heads((at + 0x10000) as usize, 0x10000);
+        heap.invalidate_reused_with(50, |s| s == 2);
+        assert_eq!(heap.made.get(1), Some(key));
+        assert_eq!(heap.made.get(2), Some(key));
+
+        // DirectStorage queued at `at` triggers head reuse invalidation:
+        // slot 1 (dead) is unmade and removed from Spans/TextureQueue;
+        // slot 2 (live) is unmade and made due immediately at frame 50.
+        let guard = crate::watch::title_memory_queued(&[(at as usize, 4096)]);
+        heap.invalidate_reused_with(50, |s| s == 2);
+        assert_eq!(heap.made.get(1), Some(0));
+        assert_eq!(heap.quick_key(1), 0);
+        assert_eq!(heap.made.get(2), Some(0));
+        assert_eq!(heap.quick_key(2), 0);
+        assert_eq!(heap.placed.lock().unwrap().slots_at(at), vec![2]);
+        let due: Vec<(u32, u64)> = heap.texture_slots_due(50, 8).0;
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, 2);
+        let write = due[0].1;
+
+        // Deferring slot 2 (`looks = 1, due = 51`) while queued, then completing
+        // DirectStorage wakes slot 2 immediately on frame 50 via `written_slots`.
+        assert!(heap.texture_slot_later(2, write, 50, 1));
+        assert!(heap.texture_slots_due(50, 8).0.is_empty());
+        drop(guard);
+        assert_eq!(heap.written_slots([(at, at + 4096)].into_iter(), 50), 1);
+        assert_eq!(
+            heap.texture_slots_due(50, 8)
+                .0
+                .into_iter()
+                .map(|d| d.0)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
     }
 }

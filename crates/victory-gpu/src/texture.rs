@@ -103,6 +103,8 @@ struct Last {
     hash: Option<Digest>,
     /// The fingerprint of the bytes `hash` is of ([`print_of`]); 0: none.
     print: u64,
+    /// Small coarsest-mip / tail content key for stand-in identity verification.
+    tail: Option<crate::resource::TailKey>,
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
@@ -1991,6 +1993,7 @@ impl Staging {
             None
         };
         last.print = 0;
+        last.tail = None;
         last.partial = None;
         if dirty != 0 {
             if dirty.count_ones() < self.footprints.len() as u32 {
@@ -2021,9 +2024,9 @@ impl Staging {
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`], [`held_print`]).
     fn note_held(&self) {
-        let (hash, print) = {
+        let (hash, print, tail) = {
             let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-            (last.hash, last.print)
+            (last.hash, last.print, last.tail)
         };
         let valid_first = self
             .valid_first
@@ -2036,6 +2039,7 @@ impl Staging {
                 bytes: self.read as u64,
                 hash,
                 print,
+                tail,
             });
     }
 
@@ -2098,7 +2102,9 @@ impl Staging {
         if alone && last.hash.is_some() {
             return 0;
         }
-        if crate::watch::coming_waits() && crate::watch::coming(start, end) {
+        if crate::watch::coming_waits()
+            && (crate::watch::coming(start, end) || crate::watch::queued(start, end))
+        {
             crate::watch::note_coming_deferred();
             last.asked = 0;
             crate::descriptor::host::remapped(start, size);
@@ -2231,8 +2237,10 @@ impl Staging {
                 last.hash = Some(hash);
                 last.print = print_of(read, Some((hash, blank))).0;
                 if blank {
+                    last.tail = None;
                     return false;
                 }
+                last.tail = tail_key_of(&self.layout, self.first, read);
                 self.detile_nonblank(read, false);
                 self.staged
                     .store(true, std::sync::atomic::Ordering::Release);
@@ -2266,6 +2274,11 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 last.print = print_of(tiled, Some((hash, blank))).0;
+                last.tail = if blank {
+                    None
+                } else {
+                    tail_key_of(&self.layout, self.first, tiled)
+                };
                 found_blind();
                 self.detile_nonblank(tiled, blank);
                 self.staged
@@ -2307,6 +2320,11 @@ impl Staging {
         }
         last.hash = Some(hash);
         last.print = print_of(tiled, Some((hash, blank))).0;
+        last.tail = if blank {
+            None
+        } else {
+            tail_key_of(&self.layout, self.first, tiled)
+        };
         self.staged
             .store(true, std::sync::atomic::Ordering::Release);
         found_blind();
@@ -2439,6 +2457,115 @@ pub(crate) fn first_nonzero_mip(
         mip_idx += 1;
     }
     mip_idx
+}
+
+/// Maximum bytes probed from a texture's coarsest mip / mip tail for stand-in
+/// content verification (`tail_probe_span` / `matches_tail`).
+const TAIL_PROBE_MAX: usize = 4096;
+
+/// Byte range `(mip, offset, len)` within slice 0 of `layout` belonging strictly
+/// to one coarse mip level (`first_tail_mip` when in the tail and `first <= first_tail_mip`,
+/// else the coarsest mip included in `[first .. mips)`), capped at `TAIL_PROBE_MAX`
+/// and guaranteed to lie inside `[0 .. read)`.
+pub(crate) fn tail_probe_span(
+    layout: &victory_formats::texture::Layout,
+    first: u32,
+    read: usize,
+) -> Option<(u32, u32, u32)> {
+    let mips = layout.desc.mips;
+    if mips == 0 || read == 0 {
+        return None;
+    }
+    let (mip_idx, lo, avail) = if layout.first_tail_mip < mips {
+        let mip_idx = layout.first_tail_mip.max(first).min(mips - 1);
+        let mip = layout.mips.get(mip_idx as usize)?;
+        let tail = mip.tail?;
+        let base = usize::try_from(mip.offset).ok()?;
+        let lo = base.checked_add(tail.offset as usize)?;
+        let next_tail_off = if mip_idx == layout.first_tail_mip {
+            usize::try_from(layout.alignment).ok()?
+        } else {
+            layout
+                .mips
+                .get(mip_idx as usize - 1)
+                .and_then(|m| m.tail)
+                .map(|t| t.offset as usize)
+                .unwrap_or(layout.alignment as usize)
+        };
+        let hi_bound = base.saturating_add(next_tail_off).min(read);
+        (mip_idx, lo, hi_bound.saturating_sub(lo))
+    } else {
+        let mip_idx = mips - 1;
+        let mip = layout.mips.get(mip_idx as usize)?;
+        let lo = usize::try_from(mip.offset).ok()?;
+        let mip_bytes = (u64::from(mip.pitch)
+            * u64::from(mip.rows)
+            * u64::from(layout.desc.element_bytes)
+            * u64::from(mip.depth_pitch.max(1))) as usize;
+        let hi_bound = lo.saturating_add(mip_bytes).min(read);
+        (mip_idx, lo, hi_bound.saturating_sub(lo))
+    };
+    let len = avail.min(TAIL_PROBE_MAX);
+    if len == 0 {
+        return None;
+    }
+    Some((mip_idx, u32::try_from(lo).ok()?, len as u32))
+}
+
+/// Non-zero 64-bit content hash for a stand-in tail probe slice; returns `None`
+/// when `bytes` is empty or all zeros (so unstreamed zero pages never match).
+pub(crate) fn tail_hash_of(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let (d, blank) = digest_and_zero(bytes);
+    if blank {
+        return None;
+    }
+    Some((d.0 as u64 ^ (d.0 >> 64) as u64) | 1)
+}
+
+/// Computes the [`crate::resource::TailKey`] of `tiled` for `layout` starting at
+/// `first`, or `None` if the probed tail bytes are empty or all zeros.
+pub(crate) fn tail_key_of(
+    layout: &victory_formats::texture::Layout,
+    first: u32,
+    tiled: &[u8],
+) -> Option<crate::resource::TailKey> {
+    let (mip, offset, len) = tail_probe_span(layout, first, tiled.len())?;
+    let slice = tiled.get(offset as usize..offset as usize + len as usize)?;
+    let hash = tail_hash_of(slice)?;
+    Some(crate::resource::TailKey {
+        mip,
+        offset,
+        len,
+        hash,
+    })
+}
+
+/// Returns true iff title memory at `at + tail.offset` (`tail.len` bytes) is
+/// CPU-readable (not on VRAM), non-zero, and matches `tail.hash`.
+pub(crate) fn matches_tail(at: u64, tail: crate::resource::TailKey) -> bool {
+    let len = tail.len as usize;
+    if at == 0 || len == 0 || len > TAIL_PROBE_MAX {
+        return false;
+    }
+    let Some(start) = (at as usize).checked_add(tail.offset as usize) else {
+        return false;
+    };
+    if crate::um::touches_card(start, len) {
+        return false;
+    }
+    if let Some(window) = crate::um::lazy::linear(start, len) {
+        let _held = crate::um::hold_window(window, len);
+        // SAFETY: `window` is a mapped linear RAM window of at least `len`
+        // bytes pinned by `_held` for the duration of this read.
+        let slice = unsafe { std::slice::from_raw_parts(window as *const u8, len) };
+        return tail_hash_of(slice) == Some(tail.hash);
+    }
+    let mut buf = [0u8; TAIL_PROBE_MAX];
+    crate::host::copy_mapped(buf.as_mut_ptr(), start as *const u8, len, false);
+    tail_hash_of(&buf[..len]) == Some(tail.hash)
 }
 
 /// Fast check for whether committed CPU-accessible memory `[at, at + len)` reads
@@ -3826,5 +3953,75 @@ mod allocation_costs {
         let mip0_off = layout.mips[0].offset as usize;
         tiled[mip0_off + 32] = 0xFF;
         assert_eq!(super::first_nonzero_mip(&layout, 0, &tiled), 0);
+    }
+
+    #[test]
+    fn tail_key_distinguishes_relocated_texture_from_unrelated_and_blank_memory() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        // 1024x1024 BC7 9-mip 64KB_S (standard streamed world road / decal texture).
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 1024,
+            height: 1024,
+            depth: 1,
+            mips: 9,
+            element_bytes: 16, // BC7
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle(9), // SW_64KB_S
+        };
+        let layout = Layout::new(&desc).expect("BC7 1024x1024 layout");
+        assert!(layout.first_tail_mip < desc.mips);
+        let read_fm3 = layout.bytes_from(3) as usize;
+        let read_fm0 = layout.bytes_from(0) as usize;
+
+        // All-zero texture must never produce a TailKey.
+        let zero_buf = vec![0u8; read_fm0];
+        assert_eq!(super::tail_key_of(&layout, 3, &zero_buf), None);
+
+        // Fill texture A ("manhole atlas") and texture B ("asphalt road") with distinct bytes.
+        let mut buf_a = vec![0u8; read_fm0];
+        let mut buf_b = vec![0u8; read_fm0];
+        for (i, b) in buf_a.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37)) ^ 0xA5) as u8;
+        }
+        for (i, b) in buf_b.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(73)) ^ 0x3C) as u8;
+        }
+
+        // TailKey computed from fm=3 must match TailKey computed from fm=0 (invariant across
+        // streaming sharper mips) and match a relocated copy of texture A.
+        let key_fm3 = super::tail_key_of(&layout, 3, &buf_a[..read_fm3]).expect("non-zero tail");
+        let key_fm0 = super::tail_key_of(&layout, 0, &buf_a[..read_fm0]).expect("non-zero tail");
+        assert_eq!(key_fm3, key_fm0);
+        assert_eq!(key_fm3.mip, layout.first_tail_mip);
+        assert!(key_fm3.len > 0 && key_fm3.len <= 4096);
+
+        let buf_a_relocated = buf_a.clone();
+        assert!(super::matches_tail(
+            buf_a_relocated.as_ptr() as u64,
+            key_fm3
+        ));
+        assert!(!super::matches_tail(buf_b.as_ptr() as u64, key_fm3));
+        assert!(!super::matches_tail(zero_buf.as_ptr() as u64, key_fm3));
+
+        // Single-mip (no mip tail) texture also probes cleanly.
+        let single_desc = Desc {
+            mips: 1,
+            width: 64,
+            height: 64,
+            swizzle: Swizzle(5), // SW_4KB_S
+            ..desc
+        };
+        let single_layout = Layout::new(&single_desc).expect("single mip layout");
+        let mut single_a = vec![0x42u8; single_layout.size as usize];
+        let mut single_b = vec![0x99u8; single_layout.size as usize];
+        let single_key = super::tail_key_of(&single_layout, 0, &single_a).expect("single tail");
+        assert_eq!(single_key.mip, 0);
+        assert!(super::matches_tail(single_a.as_ptr() as u64, single_key));
+        assert!(!super::matches_tail(single_b.as_ptr() as u64, single_key));
+        single_a[single_key.offset as usize] ^= 1;
+        assert!(!super::matches_tail(single_a.as_ptr() as u64, single_key));
+        let _ = &mut single_b;
     }
 }

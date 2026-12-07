@@ -803,7 +803,7 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let result = execute_with_queued(&job.request, &mut job.queued);
         let _ = job.queued.take();
         reading.end();
         walls_request(&job.request, &result, started);
@@ -1131,8 +1131,9 @@ fn queue_span(request: &Request) -> Option<victory_gpu::Queued> {
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let pages = read_list(request.destination.cast(), offset, len);
+    let phys = super::xmem::physical_spans(&pages, offset, len);
     let shown = super::xmem::shown_at(&pages, offset, len);
-    (!shown.is_empty()).then(|| victory_gpu::title_memory_queued(&shown))
+    (!phys.is_empty()).then(|| victory_gpu::title_memory_queued_physical(&phys, &shown))
 }
 
 /// An enqueued request, and what the trace knows of it.
@@ -1474,7 +1475,16 @@ extern "system" fn close(this: QueueRef) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
+#[cfg(test)]
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    let mut none = None;
+    execute_with_queued(request, &mut none)
+}
+
+fn execute_with_queued(
+    request: &Request,
+    queued: &mut Option<victory_gpu::Queued>,
+) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1503,8 +1513,10 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        return into_destination(request, size, queued, |out| {
+            read_into(request, out).map(|()| size)
+        })
+        .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
@@ -1521,7 +1533,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
+    into_destination(request, size, queued, |out| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
@@ -1741,11 +1753,12 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 fn into_destination(
     request: &Request,
     len: usize,
+    queued: &mut Option<victory_gpu::Queued>,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
         if victory_gpu::um::lazy::bound(request.destination as usize, len) {
-            return into_bound(request.destination as usize, len, fill);
+            return into_bound(request.destination as usize, len, queued, fill);
         }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
@@ -1767,6 +1780,9 @@ fn into_destination(
                 return Err(e);
             }
         };
+        // Release the queued guard right before notifying the GPU side so the
+        // woken texture pass can upload immediately without an extra frame wait.
+        let _ = queued.take();
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         victory_gpu::stream_completed(request.destination as usize, n);
@@ -1780,7 +1796,7 @@ fn into_destination(
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
     for _ in 0..3 {
-        into_pages(&pages, offset, len, &mut fill)?;
+        into_pages(&pages, offset, len, queued, &mut fill)?;
         let now = read_list(list, offset, len);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
@@ -1801,6 +1817,7 @@ fn into_destination(
 fn into_bound(
     at: usize,
     len: usize,
+    queued: &mut Option<victory_gpu::Queued>,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     let coming = victory_gpu::title_memory_coming(&[(at, len)]);
@@ -1834,6 +1851,7 @@ fn into_bound(
             return Err(e);
         }
     };
+    let _ = queued.take();
     victory_gpu::stream_completed(at, n);
     Ok(())
 }
@@ -1843,6 +1861,7 @@ fn into_pages(
     pages: &[usize],
     offset: usize,
     len: usize,
+    queued: &mut Option<victory_gpu::Queued>,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     let shown = super::xmem::shown_at(pages, offset, len);
@@ -1855,7 +1874,10 @@ fn into_pages(
         let res = fill(window.bytes());
         drop(coming);
         match res {
-            Ok(n) if n <= len => super::xmem::pages_written(pages, offset, n),
+            Ok(n) if n <= len => {
+                let _ = queued.take();
+                super::xmem::pages_written(pages, offset, n);
+            }
             Ok(_) => return Err(E_INVALIDARG),
             Err(e) => {
                 for (at, bytes) in super::xmem::shown_at(pages, offset, len) {
@@ -1886,6 +1908,7 @@ fn into_pages(
     }
     drop(coming);
     if written {
+        let _ = queued.take();
         super::xmem::pages_written(pages, offset, n);
         if tries > 0 {
             tracing::info!(

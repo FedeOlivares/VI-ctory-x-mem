@@ -8881,7 +8881,7 @@ impl Meter {
                 "draws without a host pipeline: {making} being made; \
                      texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                     {picked_waiting} waiting, {picked_away} passed over unmapped, {picked_blank} uploaded from memory that read all zeros ({picked_filled} of them filled later; {picked_blank_deferred} blank deferrals, {sharp_zero_clamped} sharp-mip zero clamps); depth textures with \
+                     {picked_waiting} waiting, {picked_away} passed over unmapped, {picked_blank} uploaded from memory that read all zeros ({picked_filled} of them filled later; {picked_blank_deferred} blank deferrals, {picked_queued_deferred} queued deferrals, {sharp_zero_clamped} sharp-mip zero clamps; va_reuse kept={reused_kept} dead={reused_dead} live={reused_live}); depth textures with \
                      unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x, \
                      unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
@@ -8891,7 +8891,11 @@ impl Meter {
                 picked_blank = crate::draw::HEAP_TEXTURES_BLANK[0].load(Ordering::Relaxed),
                 picked_filled = crate::draw::HEAP_TEXTURES_BLANK[1].load(Ordering::Relaxed),
                 picked_blank_deferred = crate::draw::HEAP_TEXTURES_BLANK_DEFERRED.load(Ordering::Relaxed),
+                picked_queued_deferred = crate::draw::HEAP_TEXTURES_QUEUED_DEFERRED.load(Ordering::Relaxed),
                 sharp_zero_clamped = crate::texture::SHARP_MIP_ZERO_CLAMPED.load(Ordering::Relaxed),
+                reused_kept = crate::descriptor::host::REUSED_STATS[0].load(Ordering::Relaxed),
+                reused_dead = crate::descriptor::host::REUSED_STATS[1].load(Ordering::Relaxed),
+                reused_live = crate::descriptor::host::REUSED_STATS[2].load(Ordering::Relaxed),
                 du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
                 du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
