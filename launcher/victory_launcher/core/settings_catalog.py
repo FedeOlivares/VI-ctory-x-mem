@@ -230,7 +230,7 @@ _CURATED: dict[str, SettingMeta] = {
             "Renders the 3D scene at a lower internal resolution and upscales it with AMD FSR 4 to your Output Resolution. "
             "Requires running './setup.sh fsr4' once. Lower tiers give more FPS with a slightly softer image."
         ),
-        default_label="Default (Off — Native rendering)",
+        default_label="Default (Off — Built-in upscaler at 2/3 scale)",
         choice_labels={
             "quality": "Quality — Sharpest image, solid FPS boost",
             "balanced": "Balanced — Good balance of sharpness and FPS",
@@ -263,6 +263,25 @@ _CURATED: dict[str, SettingMeta] = {
         ),
         default_label="Default (Off)",
         choice_labels={"0": "Off", "1": "On — Route game's upscaler to FSR 4"},
+    ),
+    "VICTORY_RENDER_SCALE": SettingMeta(
+        key="VICTORY_RENDER_SCALE",
+        title="Built-in Render Scale (Native Resolution)",
+        group="Upscaling & Display",
+        summary=(
+            "Sets the internal render scale for the game's built-in console upscaler on Series X when "
+            "FSR 4 Upscaling is Off. Unset uses the console default (2/3, e.g. 1706×960 for 1440p); "
+            "set to 1.0 for true native output resolution with no upscaling."
+        ),
+        default_label="Default (2/3 — Console built-in upscaler)",
+        choice_labels={
+            "0.5": "0.50 (50%) — Half resolution",
+            "0.67": "0.67 (67%) — Default console 2/3 scale",
+            "0.75": "0.75 (75%) — Higher internal resolution",
+            "0.85": "0.85 (85%) — Near-native resolution",
+            "1.0": "1.00 (100%) — True native resolution (no upscaling)",
+        },
+        impacts=("FPS: High", "Requires FSR 4 Upscaling = Off"),
     ),
     "VICTORY_FIDELITYFX_FRAMEGEN": SettingMeta(
         key="VICTORY_FIDELITYFX_FRAMEGEN",
