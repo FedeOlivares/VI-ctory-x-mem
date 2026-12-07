@@ -32,7 +32,7 @@ readonly RUNTIME_REF="org.gnome.Platform/x86_64/51"
 readonly SDK_REF="org.gnome.Sdk/x86_64/51"
 readonly FLATHUB_REPO="https://dl.flathub.org/repo/flathub.flatpakrepo"
 
-readonly RELEASE_REPO="${XMEMLAUNCHER_RELEASE_REPO:-Tim-van-Oudheusden/VIctory-xmem-RDNA3}"
+readonly RELEASE_REPO="${XMEMLAUNCHER_RELEASE_REPO:-lobomfz/VIctory-xmem}"
 readonly RELEASE_TAG="${XMEMLAUNCHER_RELEASE_TAG:-xmemlauncher-latest}"
 readonly HOST_ARCH="$(uname -m)"
 readonly BUNDLE_NAME="xmemlauncher-${HOST_ARCH}.flatpak"

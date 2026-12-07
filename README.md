@@ -4,20 +4,20 @@
 
 [Install](#install) · [Xmemlauncher](#xmemlauncher) · [Settings](#all-settings) · [Troubleshooting](#when-something-goes-wrong) ·
 [Report a bug](https://github.com/lobomfz/VIctory-xmem/issues/new) ·
-[Open questions](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/issues?q=is%3Aissue+is%3Aopen+label%3Ainvestigate)
+[Open questions](https://github.com/lobomfz/VIctory-xmem/issues?q=is%3Aissue+is%3Aopen+label%3Ainvestigate)
 
-[![Xmemlauncher build](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/actions/workflows/xmemlauncher-release.yml/badge.svg?branch=main)](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/actions/workflows/xmemlauncher-release.yml)
-[![Xmemlauncher Flatpak](https://img.shields.io/badge/Xmemlauncher-Flatpak%20%C2%B7%20GNOME%2051-4A90D9?logo=flatpak&logoColor=white)](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/releases/tag/xmemlauncher-latest)
+[![Xmemlauncher build](https://github.com/lobomfz/VIctory-xmem/actions/workflows/xmemlauncher-release.yml/badge.svg?branch=main)](https://github.com/lobomfz/VIctory-xmem/actions/workflows/xmemlauncher-release.yml)
+[![Xmemlauncher Flatpak](https://img.shields.io/badge/Xmemlauncher-Flatpak%20%C2%B7%20GNOME%2051-4A90D9?logo=flatpak&logoColor=white)](https://github.com/lobomfz/VIctory-xmem/releases/tag/xmemlauncher-latest)
 [![AMD RDNA 2, 3 and 4](https://img.shields.io/badge/AMD-RDNA%202%20%7C%203%20%7C%204-ED1C24?logo=amd&logoColor=white)](#what-you-need)
 [![RADV from Mesa 26.3.1](https://img.shields.io/badge/RADV-Mesa%2026.3.1-AC162C?logo=vulkan&logoColor=white)](#patches)
 [![Proton](https://img.shields.io/badge/Proton-GE%20%7C%20Experimental-1A9FFF?logo=steam&logoColor=white)](#what-you-need)
 [![Rust 1.98.1](https://img.shields.io/badge/Rust-1.98.1-CE422B?logo=rust&logoColor=white)](rust-toolchain.toml)
-[![Open questions](https://img.shields.io/github/issues/Tim-van-Oudheusden/VIctory-xmem-RDNA3/investigate?label=open%20questions&color=8250DF)](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/issues?q=is%3Aissue+is%3Aopen+label%3Ainvestigate)
-[![Licence](https://img.shields.io/github/license/Tim-van-Oudheusden/VIctory-xmem-RDNA3)](LICENSE)
-[![Last commit](https://img.shields.io/github/last-commit/Tim-van-Oudheusden/VIctory-xmem-RDNA3)](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/commits/main)
+[![Open questions](https://img.shields.io/github/issues/lobomfz/VIctory-xmem/investigate?label=open%20questions&color=8250DF)](https://github.com/lobomfz/VIctory-xmem/issues?q=is%3Aissue+is%3Aopen+label%3Ainvestigate)
+[![Licence](https://img.shields.io/github/license/lobomfz/VIctory-xmem)](LICENSE)
+[![Last commit](https://img.shields.io/github/last-commit/lobomfz/VIctory-xmem)](https://github.com/lobomfz/VIctory-xmem/commits/main)
 
 VIctory xmem was created by [lobomfz](https://github.com/lobomfz).<br>
-It is now developed and maintained by [Tim van Oudheusden](https://github.com/Tim-van-Oudheusden) and goldfishdev.
+It is now developed and maintained by [Tim van Oudheusden](https://github.com/Tim-van-Oudheusden) and [goldfishdev](https://github.com/goldfishdev).
 
 </div>
 
@@ -26,7 +26,7 @@ It is now developed and maintained by [Tim van Oudheusden](https://github.com/Ti
 Open a terminal in the folder you want VIctory xmem in (for example `~/Games`) and run:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/lobomfz/VIctory-xmem/main/install.sh | bash
 ```
 
 > [!IMPORTANT]
@@ -90,13 +90,13 @@ runs the same steps by hand.
 ### With Xmemlauncher
 
 ```sh
-git clone https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3.git VIctory-xmem
+git clone https://github.com/lobomfz/VIctory-xmem.git
 cd VIctory-xmem
 ./install-launcher.sh
 ```
 
 `install-launcher.sh` downloads the launcher's Flatpak bundle from the
-[`xmemlauncher-latest` release](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/releases/tag/xmemlauncher-latest),
+[`xmemlauncher-latest` release](https://github.com/lobomfz/VIctory-xmem/releases/tag/xmemlauncher-latest),
 checks its SHA-256 sum and installs it for your user. It needs `flatpak`, `python3`, and `curl` or `wget`, which most
 distributions have. Flatpak fetches the GNOME 51 runtime from Flathub if you do not have it yet. The script writes the
 path of your checkout to `~/.config/xmemlauncher/launcher.json` so the launcher can find it, and it does not create or
@@ -160,7 +160,7 @@ When the download fails and `flatpak-builder` is installed, the plain `./install
 instead.
 
 The bundle also installs without the script. Download `xmemlauncher-x86_64.flatpak` from the
-[release](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/releases/tag/xmemlauncher-latest) and run:
+[release](https://github.com/lobomfz/VIctory-xmem/releases/tag/xmemlauncher-latest) and run:
 
 ```sh
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
@@ -472,7 +472,7 @@ not for a PortWatch 4K submission. A `VICTORY_BENCH_ROUTE=...` run without `VICT
 ### Working on the code
 
 Open questions that someone could pick up are filed as
-[issues with the label `investigate`](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/issues?q=is%3Aissue+is%3Aopen+label%3Ainvestigate).
+[issues with the label `investigate`](https://github.com/lobomfz/VIctory-xmem/issues?q=is%3Aissue+is%3Aopen+label%3Ainvestigate).
 Each starts with a short explanation in plain words and continues with what is known, which files to read and what
 result would settle it.
 
@@ -671,7 +671,7 @@ through [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX),
 cxy0072019-sketch and [gassy](https://codeberg.org/erry/coasting/src/branch/sex) for being a larper
 
 VIctory xmem was created by [lobomfz](https://github.com/lobomfz) ([VIctory-xmem](https://github.com/lobomfz/VIctory-xmem))
-and is developed and maintained by Tim van Oudheusden and goldfishdev, with its contributors. Changes taken from pull
+and is developed and maintained by [Tim van Oudheusden](https://github.com/Tim-van-Oudheusden) and [goldfishdev](https://github.com/goldfishdev), with its contributors. Changes taken from pull
 requests keep their authors in the commit log.
 
 [RDNA-proton-line](https://github.com/kroeeee-eeee/RDNA-proton-line) by kroeeee-eeee and

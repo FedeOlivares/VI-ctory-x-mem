@@ -14,7 +14,7 @@ The quickest way is the one-line installer in the main README (`install.sh`), wh
 ./install-launcher.sh
 ```
 
-- Downloads the prebuilt `xmemlauncher-x86_64.flatpak` bundle (~87 KB) from the [`xmemlauncher-latest` GitHub Release](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/releases/tag/xmemlauncher-latest), verifies its SHA-256 checksum, and installs `io.github.tim_van_oudheusden.Xmemlauncher` (`stable`) for your user.
+- Downloads the prebuilt `xmemlauncher-x86_64.flatpak` bundle (~87 KB) from the [`xmemlauncher-latest` GitHub Release](https://github.com/lobomfz/VIctory-xmem/releases/tag/xmemlauncher-latest), verifies its SHA-256 checksum, and installs `io.github.tim_van_oudheusden.Xmemlauncher` (`stable`) for your user.
 - **Only `flatpak` is required** (no `flatpak-builder` and no GNOME SDK — Flatpak automatically fetches the `org.gnome.Platform//51` runtime from Flathub if needed). If offline and `flatpak-builder` is installed, the script falls back to building from source automatically.
 - Updates an older Xmemlauncher in place with `flatpak install --reinstall` (falling back to uninstall + install), keeping its settings, and removes any prior `VictoryLauncher`, legacy `master`-branch or system-wide install so there are no duplicate app-menu entries. It prints the version it updated from and to.
 - Records your repository folder in `~/.config/xmemlauncher/launcher.json` (preserving/migrating any prior launcher preferences).

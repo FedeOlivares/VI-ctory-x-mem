@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One-line install of VIctory xmem and Xmemlauncher:
 #
-#   curl -fsSL https://raw.githubusercontent.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/lobomfz/VIctory-xmem/main/install.sh | bash
 #
 # Downloads (git clone) the repository into a folder named VIctory-xmem inside the folder you run
 # it from, after asking you to confirm that folder, then installs or updates Xmemlauncher with
@@ -18,7 +18,7 @@
 # XMEM_ALLOW_ROOT=1 (run as root, e.g. inside a container).
 set -euo pipefail
 
-REPO_URL="${XMEM_REPO_URL:-https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3.git}"
+REPO_URL="${XMEM_REPO_URL:-https://github.com/lobomfz/VIctory-xmem.git}"
 BRANCH="${XMEM_BRANCH:-main}"
 FOLDER_NAME="VIctory-xmem"
 TARGET="${XMEM_DIR:-}"

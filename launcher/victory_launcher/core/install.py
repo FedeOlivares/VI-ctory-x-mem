@@ -14,7 +14,7 @@ from pathlib import Path
 from victory_launcher.core.commands import HostCommand
 
 # Where the code lives. `git clone` of this URL gives a checkout the launcher can use.
-CLONE_URL = "https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3.git"
+CLONE_URL = "https://github.com/lobomfz/VIctory-xmem.git"
 DEFAULT_CHECKOUT_NAME = "VIctory-xmem"
 DEFAULT_DISTROBOX_NAME = "development"
 DEFAULT_DISTROBOX_IMAGE = "registry.fedoraproject.org/fedora:latest"

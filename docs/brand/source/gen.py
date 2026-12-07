@@ -317,23 +317,23 @@ def b03():
         )
 
     lines = (
-        prompt("git clone https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3.git")
-        + prompt("cd VIctory-xmem-RDNA3")
-        + prompt("./install-launcher.sh", "~/VIctory-xmem-RDNA3")
+        prompt("git clone https://github.com/lobomfz/VIctory-xmem.git")
+        + prompt("cd VIctory-xmem")
+        + prompt("./install-launcher.sh", "~/VIctory-xmem")
         + f'<div style="color: {D};">Downloading prebuilt Xmemlauncher bundle (xmemlauncher-latest)…</div>'
         + f'<div style="color: {G};">SHA-256 checksum verified.</div>'
         + f'<div style="color: {D};">Installing io.github.tim_van_oudheusden.Xmemlauncher from bundle…</div>'
         + '<div style="height: 8px;"></div>'
         + f'<div style="color: {Y}; font-weight: 700;">Xmemlauncher installed successfully!</div>'
         + f'<div style="color: {D};">  Run from app menu:   <span style="color: {Wt};">Xmemlauncher</span></div>'
-        + f'<div><span style="color: {B}; font-weight: 700;">~/VIctory-xmem-RDNA3</span><span style="color: {G}; font-weight: 700;"> $ </span>'
+        + f'<div><span style="color: {B}; font-weight: 700;">~/VIctory-xmem</span><span style="color: {G}; font-weight: 700;"> $ </span>'
         f'<span style="display: inline-block; width: 9px; height: 17px; vertical-align: -3px; background: {Wt};"></span></div>'
     )
 
     term = f"""
 <div style="position: absolute; left: 556px; top: 46px; width: 700px; height: 308px; border-radius: 14px; overflow: hidden; background: #1c1b22; border: 1px solid rgba(255,255,255,.10); box-shadow: 0 36px 80px rgba(0,0,0,.6); z-index: 2; display: flex; flex-direction: column;">
   <div style="height: 40px; flex: none; display: flex; align-items: center; justify-content: center; position: relative; background: #2a2930; border-bottom: 1px solid rgba(0,0,0,.4);">
-    <div style="font-size: 13px; font-weight: 700; color: rgba(255,255,255,.85);">~/VIctory-xmem-RDNA3</div>
+    <div style="font-size: 13px; font-weight: 700; color: rgba(255,255,255,.85);">~/VIctory-xmem</div>
     <div style="position: absolute; right: 12px; top: 11px; display: flex; gap: 8px;">
       <span style="width: 18px; height: 18px; border-radius: 9px; background: rgba(255,255,255,.10);"></span>
       <span style="width: 18px; height: 18px; border-radius: 9px; background: rgba(255,255,255,.10);"></span>

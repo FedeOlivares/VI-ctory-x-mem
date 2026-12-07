@@ -5,7 +5,7 @@ name: Xmemlauncher Flatpak Release
 # `flatpak` (no `flatpak-builder` and no GNOME SDK).
 on:
   push:
-    branches: [main]
+    branches: [main, rdna2-3]
     paths:
       - 'launcher/**'
       - 'install-launcher.sh'
@@ -72,7 +72,7 @@ jobs:
   publish:
     name: Publish xmemlauncher-latest GitHub Release
     needs: bundle
-    if: github.repository == 'Tim-van-Oudheusden/VIctory-xmem-RDNA3'
+    if: github.repository == 'lobomfz/VIctory-xmem' || github.repository == 'Tim-van-Oudheusden/VIctory-xmem-RDNA3'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
