@@ -26,6 +26,7 @@ from victory_launcher.core.commands import (
     parse_active_scopes,
     parse_distrobox_list,
     stop_scopes_command,
+    which_command,
 )
 from victory_launcher.core.hardware import (
     HardwareProfile,
@@ -392,3 +393,31 @@ def open_directory(path: Path, *, create: bool = True) -> tuple[bool, str]:
     except OSError as exc:
         return False, f"Could not open folder in file manager: {exc}"
     return True, str(path)
+
+
+def query_gamescope() -> tuple[bool, str]:
+    """Whether `gamescope` is on the host PATH, and its version when it says."""
+    from victory_launcher.core.gamescope import parse_gamescope_version
+
+    res = run_sync(which_command("gamescope"), timeout=5.0)
+    if res.returncode != 0:
+        return False, ""
+    ver = run_sync(HostCommand(argv=("sh", "-c", "gamescope --version 2>&1 | head -n 3")), timeout=5.0)
+    return True, parse_gamescope_version(ver.stdout)
+
+
+def query_host_os() -> tuple[str, bool]:
+    """(host os-release text, whether the host is an ostree/immutable image)."""
+    res = run_sync(HostCommand(argv=("cat", "/etc/os-release")), timeout=5.0)
+    text = res.stdout if res.returncode == 0 else ""
+    ostree = run_sync(HostCommand(argv=("test", "-e", "/run/ostree-booted")), timeout=5.0).returncode == 0
+    return text, ostree
+
+
+def diagnostic_runner(cmd: HostCommand) -> tuple[int, str]:
+    """Runner for core.diagnostics: stdout and stderr together, 20 s per probe."""
+    res = run_sync(cmd, timeout=20.0)
+    out = res.stdout
+    if res.stderr.strip():
+        out = f"{out}\n{res.stderr}" if out.strip() else res.stderr
+    return res.returncode, out

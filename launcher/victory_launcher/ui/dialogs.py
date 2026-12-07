@@ -233,3 +233,139 @@ def show_update_details_dialog(
 
     dialog.connect("response", _on_resp)
     dialog.present(parent)
+
+
+def open_uri(parent: Gtk.Window, uri: str) -> None:
+    """Open a web address in the default browser (through the OpenURI portal in Flatpak)."""
+    Gtk.UriLauncher.new(uri).launch(parent, None, None, None)
+
+
+def show_in_folder(parent: Gtk.Window, path: Path) -> None:
+    """Open the file manager at `path`, with the file selected where the file manager supports it."""
+    Gtk.FileLauncher.new(Gio.File.new_for_path(str(path))).open_containing_folder(parent, None, None, None)
+
+
+def show_diagnostic_report_dialog(
+    parent: Gtk.Window,
+    *,
+    report_path: Path,
+    issue_url: str,
+    highlights: list[str],
+    fluxer_note: str,
+    on_copy: Callable[[], None],
+) -> None:
+    """Tell the user where the report is and how to send it (GitHub issue or Fluxer DM)."""
+    found = (
+        f"It found {len(highlights)} line{'s' if len(highlights) != 1 else ''} that look like errors; "
+        "they are listed at the top of the file."
+        if highlights
+        else "No error-looking lines were found, so describe what happened as well as you can."
+    )
+    dialog = Adw.AlertDialog(
+        heading="Diagnostic Report Created",
+        body=(
+            f"{found}\n\n"
+            "Report on GitHub opens a new issue with your system details filled in. Attach the file by "
+            "dragging it into the issue's text box.\n\n"
+            f"{fluxer_note}"
+        ),
+    )
+
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    path_label = Gtk.Label(label=report_path.name, xalign=0, selectable=True, wrap=True)
+    path_label.add_css_class("report-path")
+    path_label.set_tooltip_text(str(report_path))
+    folder_label = Gtk.Label(label=str(report_path.parent), xalign=0, wrap=True, selectable=True)
+    folder_label.add_css_class("caption")
+    folder_label.add_css_class("dimmed")
+    copy_btn = Gtk.Button()
+    copy_btn.add_css_class("flat")
+    copy_content = Adw.ButtonContent(icon_name="edit-copy-symbolic", label="Copy Report Text")
+    copy_btn.set_child(copy_content)
+
+    def _copied(_b: Gtk.Button) -> None:
+        on_copy()
+        copy_content.set_label("Copied")
+
+    copy_btn.connect("clicked", _copied)
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    card.add_css_class("card")
+    card.set_margin_top(4)
+    inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_top=10, margin_bottom=10,
+                    margin_start=12, margin_end=12)
+    inner.append(path_label)
+    inner.append(folder_label)
+    card.append(inner)
+    folder_btn = Gtk.Button()
+    folder_btn.add_css_class("flat")
+    folder_btn.set_child(Adw.ButtonContent(icon_name="folder-open-symbolic", label="Show in Folder"))
+    folder_btn.connect("clicked", lambda _b: show_in_folder(parent, report_path))
+    actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, halign=Gtk.Align.CENTER)
+    actions.append(folder_btn)
+    actions.append(copy_btn)
+    box.append(card)
+    box.append(actions)
+    dialog.set_extra_child(box)
+
+    dialog.add_response("close", "Close")
+    dialog.add_response("github", "Report on GitHub")
+    dialog.set_response_appearance("github", Adw.ResponseAppearance.SUGGESTED)
+    dialog.set_default_response("github")
+    dialog.set_close_response("close")
+
+    def _on_resp(_dlg: Adw.AlertDialog, resp: str) -> None:
+        if resp == "github":
+            show_in_folder(parent, report_path)
+            open_uri(parent, issue_url)
+
+    dialog.connect("response", _on_resp)
+    dialog.present(parent)
+
+
+def ask_clone_location(
+    parent: Gtk.Window,
+    *,
+    default_parent: Path,
+    on_confirm: Callable[[Path, str], None],
+) -> None:
+    """Ask where to put a new checkout: a parent folder and a folder name."""
+    dialog = Adw.AlertDialog(
+        heading="Download VIctory xmem",
+        body=(
+            "The launcher clones the repository with git into a new folder. Builds, caches and saves "
+            "will live there too, so pick a disk with about 20 GB free."
+        ),
+    )
+    chosen = {"parent": default_parent}
+    group = Adw.PreferencesGroup()
+    parent_row = make_action_row("Inside", str(default_parent))
+    browse = Gtk.Button(label="Change…", valign=Gtk.Align.CENTER)
+    parent_row.add_suffix(browse)
+    name_row = Adw.EntryRow(title="Folder Name")
+    name_row.set_text("VIctory-xmem")
+    group.add(parent_row)
+    group.add(name_row)
+    dialog.set_extra_child(group)
+
+    def _picked(path: Path) -> None:
+        chosen["parent"] = path
+        parent_row.set_subtitle(str(path))
+
+    browse.connect(
+        "clicked",
+        lambda _b: choose_folder(parent, title="Folder to Download Into", initial_path=str(chosen["parent"]),
+                                 on_selected=_picked),
+    )
+    dialog.add_response("cancel", "Cancel")
+    dialog.add_response("clone", "Download")
+    dialog.set_response_appearance("clone", Adw.ResponseAppearance.SUGGESTED)
+    dialog.set_default_response("clone")
+    dialog.set_close_response("cancel")
+
+    def _on_resp(_dlg: Adw.AlertDialog, resp: str) -> None:
+        name = name_row.get_text().strip()
+        if resp == "clone" and name:
+            on_confirm(chosen["parent"], name)
+
+    dialog.connect("response", _on_resp)
+    dialog.present(parent)

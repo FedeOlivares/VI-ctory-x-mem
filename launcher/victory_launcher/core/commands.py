@@ -63,11 +63,18 @@ def run_script_command(
     *,
     extra_vars: Mapping[str, str] | None = None,
     run_stale: bool = False,
+    wrapper: Sequence[str] = (),
 ) -> HostCommand:
-    """Build command for `./run.sh play|shaders|warm`."""
+    """Build command for `./run.sh play|shaders|warm`.
+
+    `wrapper` (for example `gamescope -f --`) goes in front of `bash run.sh`; it is only
+    accepted for `play`, so shader translation and warming never open a compositor.
+    """
     if mode not in {"play", "shaders", "warm"}:
         raise ValueError(f"Unsupported run.sh mode: {mode!r}")
-    argv: list[str] = ["bash", str(repo / "run.sh"), mode]
+    if wrapper and mode != "play":
+        raise ValueError("A launch wrapper is only used for run.sh play")
+    argv: list[str] = [*wrapper, "bash", str(repo / "run.sh"), mode]
     if extra_vars:
         for k, v in extra_vars.items():
             argv.append(f"{k}={v}")
@@ -179,6 +186,11 @@ PROFILE_DIR_REL = Path(
 def profile_dir_path(repo: Path) -> Path:
     """Return the saves & profile directory path for `repo`."""
     return repo / PROFILE_DIR_REL
+
+
+def which_command(program: str) -> HostCommand:
+    """`command -v <program>` on the host (exit 0 when it is installed)."""
+    return HostCommand(argv=("sh", "-c", 'command -v "$1"', "sh", program))
 
 
 def open_path_command(path: Path) -> HostCommand:

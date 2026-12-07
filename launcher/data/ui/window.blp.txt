@@ -53,6 +53,11 @@ template $VictoryLauncherWindow: Adw.ApplicationWindow {
                 title: "Game Settings";
                 icon-name: "preferences-system-symbolic";
               }
+
+              Adw.SidebarItem gamescope_item {
+                title: "Gamescope";
+                icon-name: "video-display-symbolic";
+              }
             }
 
             Adw.SidebarSection {
@@ -122,6 +127,13 @@ template $VictoryLauncherWindow: Adw.ApplicationWindow {
           }
 
           [top]
+          Adw.Banner launcher_update_banner {
+            revealed: false;
+            button-label: "Update";
+            button-clicked => $on_launcher_update_clicked();
+          }
+
+          [top]
           Adw.Banner hardware_banner {
             revealed: false;
             button-label: "Review Recommendations";
@@ -141,6 +153,13 @@ template $VictoryLauncherWindow: Adw.ApplicationWindow {
             StackPage {
               name: "settings";
               child: Box settings_slot {
+                orientation: vertical;
+              };
+            }
+
+            StackPage {
+              name: "gamescope";
+              child: Box gamescope_slot {
                 orientation: vertical;
               };
             }
@@ -178,6 +197,11 @@ menu primary_menu {
     item ("_Open Saves & Profile Folder", "win.open-profile-dir")
     item ("_Check for Updates", "win.check-updates")
     item ("_Reload run.conf", "win.reload-conf")
+  }
+
+  section {
+    item ("Create _Diagnostic Report", "win.diagnostic-report")
+    item ("_Report a Problem on GitHub", "win.report-issue")
   }
 
   section {
