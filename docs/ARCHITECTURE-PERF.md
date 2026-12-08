@@ -4698,3 +4698,42 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
   - Frame-time stability: **`median 24.6 ms`**, `p90 28.7 ms`, `p95 29.9 ms`, `p99 34.7 ms`, **`longest 58.5 ms`** (exact match with `analyze.py` `58.5 ms`), **`<= 50 ms: 99.9%` (`> 50 ms: 2`, `>= 60 ms: 0`, `> 100 ms: 0`)**.
   - Memory & VRAM growth: peak **`15.2 GB` VRAM** / **`4.6 GB` RAM**; 6-point VRAM timeline `14.87 -> 14.97 -> 15.01 -> 15.16 -> 15.18 -> 15.18 GB` (exact match to HUD `15.18/17.54 GB`).
   - Route & artifacts: `hold_z` stepped `300 -> 150` and ground loaded in `5.1 s`; `route=downtown`, `route_status=ran`; `0` errors / `0` refused / `0` clock gaps `> 1.4 s`; clean `2560×1440` `screenshot.png`, `bench_stats.txt`, `bench_results.txt`, `buildwatch_report.txt`, and `buildwatch_benchmark.json` (`meta.valid = true`, `verdict = "Playable (30+ FPS Target Met)"`); exited cleanly with `BENCH_NO_RESTART=1` and zero leftover scopes/processes.
+
+---
+
+## Save-Load GPUVM Fault Fix — Committed Resource Publication Fence & RADV Probe (`fix/save-load-descriptor-fence`, 2026-12-08)
+
+### Diagnosis of Bug Report (`play-20261208-023621.log`, Loading an Existing Save)
+- **Fault:** `radv: GPUVM fault detected at address 0x8026f842e000` (`GCVM_L2_PROTECTION_FAULT_STATUS: 0x401031`, `CLIENT_ID: (TCP) 0x8`, `WALKER_ERROR: 0`, `PERMISSION_FAULTS: 3` [Valid=0 / unmapped PTE], `MAPPING_ERROR: 0`, `RW: 0` [shader read]) at `01:40:53.75Z`, followed by a `2.03 s` hang and `0x887A0005` (`DXGI_ERROR_DEVICE_REMOVED`).
+- **Address proof:** Unified-memory mirror lines show `um->arena_va` spanning `0x8002_5ea0_0000..0x8022_5ea0_0000` (128 GiB). `0x8026_f842_e000` lies **`+18.40 GiB` above `um->arena_va`** in the host Vulkan BO VA range (not unified memory; `VICTORY_PAGES=0`).
+- **Trigger burst (`01:40:53.372..01:40:53.750`, 377 ms right as the loaded save entered the world with 13 submissions in flight: `started 7744`, `finished 7731`):**
+  - `39` brand-new `depth texture with unordered access` resources (`twin=true` → `78` committed VRAM textures) were created and published immediately into shared `HostHeap` slots, including `1 × 2048×2048` (`8 MiB`) + `10 × 1024×1024` (`2 MiB`) and their twins = **`22` dedicated (`mem->image != NULL`) Vulkan allocations** (`vkd3d_allocate_image_memory_prefers_dedicated` triggers at `VKD3D_VA_BLOCK_SIZE = 2 MiB`), plus `28` smaller textures spilling new vkd3d default-VRAM suballocator chunks.
+  - At `01:40:53.691` (59 ms before the fault), `upload` allocated a brand-new `4 MiB` arena (`0x1058000000`) outside unified memory → `shadow::two_sided` created a new `4 MiB` `shared_buffer` (`GTT`, `!is_local` — not `VM_ALWAYS_VALID`, PTEs not mapped until a subsequent `cs_submit`) + `4 MiB` `uav_buffer` (`VRAM`, `DEVICE_ADDRESS_BIT`), published immediately into `HostHeap`.
+- **Two interacting root causes confirmed in source:**
+  1. **Unverified assumption in `image_fence.rs` (`0627ba6`) + reporter's pre-`0627ba6` Mesa:** `image_fence::guard()` disabled itself whenever `um::active()` was true, assuming RADV waited inline on `RADEON_FLAG_VM_UPDATE_WAIT` for every new private BO. Line `18302` of the report (`unified memory on the card: ...`, missing `0627ba6`'s `(reclaimed %u shown in %u spans)`) proved the reporter ran post-`0627ba6` `victory.exe` on a pre-`0627ba6` Mesa with **zero** `RADEON_FLAG_UM_IMAGE_WAIT` (because `0627ba6` did not bump `RADV_BUILD_ID`).
+  2. **Unsynchronized host BO classes still present on `main` even with rebuilt Mesa:** `radv_device_memory.c:171-175` restricted `RADEON_FLAG_UM_IMAGE_WAIT` to `mem->image == NULL && mem->buffer == NULL && alloc_size >= 16 MiB` without `DEVICE_ADDRESS_BIT`, leaving **all dedicated committed VRAM images (`>= 2 MiB`, `mem->image != NULL`)** and **all committed buffers (`shared_buffer`, `uav_buffer`, including non-local `GTT >= 4 MiB` `shadow::two_sided`)** unsynchronized before `HostHeap` publication (`image_fence::allocated()` also explicitly skipped `D3D12_RESOURCE_DIMENSION_BUFFER`, and `buffer_srv`/`buffer_uav`/`constant_twinned`/`raw_at`/`raw_uav_at`/`camera_depth_at` never called `image_fence::before()`). In addition, `HostHeap::texture_slot_flip_ahead` / `texture_slot_show_ahead` hardcoded `Flip.after = 0` instead of `pool::begun_before()`.
+- **Secondary lifetime defects found in the same audit:** `shadow::unregister()` dropped removed buffer `Arc<Shadow>` entries synchronously during world/save teardown instead of calling `host::retire()`, and `HostList::place_source()` copied from `&from.buffer` without calling `self.keep(&from.buffer)`.
+
+### What Changed (`0` shader/pipeline rewarm — exempt Mesa files only, `RADV_BUILD_ID` unchanged)
+- **RADV (`patches/mesa.patch`: `radv_um.h`, `radv_device_memory.c`, `winsys/amdgpu/radv_amdgpu_bo.c`):**
+  - Extended `RADEON_FLAG_UM_IMAGE_WAIT` in `radv_alloc_memory` to cover dedicated application VRAM images (`!is_internal && mem->image != NULL`) alongside `>= 16 MiB` pure image-only VRAM heaps/chunks, still excluding internal BOs, `DEVICE_ADDRESS_BIT` chunks, and GTT/small buffers.
+  - Added `VK_MEMORY_ALIAS_IMAGE_WAIT_BIT_RADV` (`0x00200000u`) capability probe answered in `radv_amdgpu_winsys_bo_alias_map` once `um->space_end != 0` (older/un-rebuilt Mesa rejects `size == 0` with `VK_ERROR_MEMORY_MAP_FAILED`).
+- **UM probe & sound `image_fence` (`crates/victory-gpu/src/um.rs`, `host/image_fence.rs`, `descriptor/host.rs`, `texture/ahead.rs`):**
+  - Added `um::image_vm_wait()` probing `VK_MEMORY_ALIAS_IMAGE_WAIT_BIT_RADV` at UM startup (logging a clear warning to rebuild Mesa when absent).
+  - Replaced `image_fence::guard()` with a unit-tested `Policy` + `BirthTable`: committed buffers are **always** fenced by default before `HostHeap` publication (`0` steady-state driving waits — `shadow::two_sided`/`hole` only allocate at startup/save-load), while committed textures automatically fall back to full host-fence guarding whenever `!um::image_vm_wait()` (older/un-rebuilt/stock Mesa) and skip redundant per-image full-frame fence drains when RADV confirms inline `RADEON_FLAG_UM_IMAGE_WAIT`. Cleared settled entries after wait completion.
+  - Wired `image_fence::before()` into `constant_twinned`, `buffer_srv`, `buffer_uav`, `camera_depth_at`, `raw_at`, and `raw_uav_at`.
+  - Added `texture::ahead::Job::begun_before()` and propagated it into `Flip.after` in `HostHeap::texture_slot_flip_ahead` and `texture_slot_show_ahead`.
+- **Buffer lifetime fixes (`crates/victory-gpu/src/shadow.rs`, `host/place.rs`) & docs (`README.md`):**
+  - `shadow::unregister()` now retires removed `entry.shadow` asynchronously via `crate::host::retire()`.
+  - `HostList::place_source()` now retains `&from.buffer` via `self.keep(&from.buffer)`.
+  - Deduplicated and updated the `VICTORY_IMAGE_FENCE` entry in `README.md`.
+
+### Offline Verification & Expected Run Behavior
+- **Builds (`0` warnings, `0` rewarm):** `./setup.sh mesa` rebuilt RADV cleanly with unchanged `RADV_BUILD_ID`; `victory-gpu`, `victory-hle`, and `victory` release builds clean.
+- **Tests (Wine on RX 7900 XT + rebuilt RADV):**
+  - `victory-gpu`: **430 passed (+4 new tests), 6 failed** (exact 6 known failures: 2 `indirect::tests::host_list_*`, 4 `watch`), including `image_fence::tests::policy_*`, `birth_table_*`, `radv_um_advertises_inline_image_wait_when_active` (confirming `um::image_vm_wait() == true`), and `shadow::window_tests::unregister_retires_buffer_shadow_instead_of_dropping_immediately`.
+  - `um::tests::pages_move_between_ram_and_card_with_their_bytes --ignored`: **passed** (`13.89 s`).
+  - `victory-hle`: **174 passed, 5 failed** (exact 5 known failures).
+- **Expected behavior on measured run `[inference]`:**
+  - Loading an existing save mid-session completes cleanly with **0 GPUVM faults** / **0 `0x887A0005` device removals** both on rebuilt Mesa (`image_vm_wait=true`) and on older/un-rebuilt Mesa (`image_vm_wait=false`, automatic fallback).
+  - Steady-state 1440p `downtown` benchmarks stay flat against `56f83d7` (`~40.1` avg / `~28.8` 1% low on 2-min BuildWatch non-RT, `~34.2` avg / `~21.9` 1% low on 6-min `run.conf` RT) because `shadow::two_sided`/`hole` buffer allocations are `0` during steady-state driving and `< 2 MiB` depth+UAV suballocations continue to rely on RADV's inline chunk VM wait (`0` per-texture full graphics-fence stalls).
