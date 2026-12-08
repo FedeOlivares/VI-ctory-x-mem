@@ -4737,3 +4737,24 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
 - **Expected behavior on measured run `[inference]`:**
   - Loading an existing save mid-session completes cleanly with **0 GPUVM faults** / **0 `0x887A0005` device removals** both on rebuilt Mesa (`image_vm_wait=true`) and on older/un-rebuilt Mesa (`image_vm_wait=false`, automatic fallback).
   - Steady-state 1440p `downtown` benchmarks stay flat against `56f83d7` (`~40.1` avg / `~28.8` 1% low on 2-min BuildWatch non-RT, `~34.2` avg / `~21.9` 1% low on 6-min `run.conf` RT) because `shadow::two_sided`/`hole` buffer allocations are `0` during steady-state driving and `< 2 MiB` depth+UAV suballocations continue to rely on RADV's inline chunk VM wait (`0` per-texture full graphics-fence stalls).
+
+### Measured 2-Min BuildWatch 1440p `downtown` Check (`20261208-034239-nort-buildwatch`)
+- **Command:** `./run.sh play VICTORY_BENCH=nort BENCH_PROFILE=buildwatch VICTORY_BENCH_MINUTES=2 VICTORY_BENCH_ROUTE=downtown BENCH_NO_RESTART=1 MUTE=1` (`play-bench-nort-buildwatch-savefix.log`, `samples-20261208-034240.csv`, measured window `2026-12-08T02:44:08Z..02:45:38Z` after 30 s skip).
+- **Startup probe:** `victory_gpu::um` logged `image_vm_wait=true` (`0` warnings), confirming rebuilt RADV answered `VK_MEMORY_ALIAS_IMAGE_WAIT_BIT_RADV`. `135` `depth texture with unordered access` creations occurred across the run (`0` `shadow::two_sided` buffers outside UM).
+- **Results beside prior `56f83d7` run (`20261208-013221-nort-buildwatch`):**
+
+| Metric (90 s measured, 1440p FSR 4 Quality, RT off) | `56f83d7` (`20261208-013221`) | **`1615c35` (`20261208-034239`)** |
+|---|---:|---:|
+| Bench `Average / 1% Low / 0.1% Low / Min Equiv` (FPS) | `40.1 / 28.8 / 21.8 / 17.1` | **`41.6 / 29.0 / 24.2 / 14.4`** |
+| Bench `Lowest / Highest` (1 s FPS, frames) | `33.4 / 49.8` (`3,608`) | **`34.3 / 52.1` (`3,748`)** |
+| Frame time `median / p90 / p95 / p99 / longest` (ms) | `24.6 / 28.7 / 29.9 / 34.7 / 58.5` | **`23.5 / 28.1 / 29.4 / 34.4 / 69.6`** |
+| `<= 50 ms` / `> 50 ms` / `>= 60 ms` / `> 100 ms` | `99.9%` / `2` / `0` / `0` | **`100.0%` / `1` / `1` / `0`** |
+| `analyze.py` `mean / med / worst-10%` (FPS) | `40.7 / 41.5 / 35.5` | **`41.5 / 40.5 / 35.7`** |
+| `frame_ms / gpu_wait_ms / prep_ms / copy_ms` (ms) | `24.73 / 10.56 / 3.79 / 0.74` | **`24.38 / 10.08 / 3.91 / 0.82`** |
+| `draws/f` & `4–6k / 6–8k / 8–10k` (FPS) | `6,778` (`43.9 / 40.4 / 36.7`) | **`6,512` (`43.7 / 40.5 / 36.3`)** |
+| `card busy` / `sysfs gpu_busy` / `sclk` / `mclk` / `power` | `99.7%` / `97.9%` / `2,735` / `1,249` / `214.4 W` | **`99.8%` / `97.9%` / `2,743` / `1,249` / `213.6 W`** |
+| Peak `VRAM / RAM` (GB) & growth | `15.2 / 4.6` (`14.87 -> 15.18`) | **`15.1 / 4.7` (`14.97 -> 13.87`)** |
+| Errors / GPUVM faults / refused / clock gaps `> 1.4 s` | `0 / 0 / 0 / 0` | **`0 / 0 / 0 / 0`** |
+
+- **Additional telemetry (`02:44:08..02:45:32`):** `picked_textures` max `touch_wait/settle/page_move = 0.0 / 0.0 / 0.0 ms`; `texture_late` deltas `new_texture 37.69 ms` (`0` `>50 ms`), `sharper_level 38.82 ms` (`0` `>50 ms`), `written_to_shown 16.69 ms` (`1` `>50 ms`, peak `78.7 ms`), `away_to_upload 147.02 ms`; second half (`42 s`, `1,848` frames) had `0` frames `>= 45 ms` (`max 44.8 ms`, worst 1 s `34.6 fps`). Clean `2560×1440` `screenshot.png`.
+- **Expectation vs. measured:** Matched expectation — zero steady-state regression (`41.6` avg / `29.0` 1% low / `24.2` 0.1% low vs `40.1 / 28.8 / 21.8`; draw-normalized `4–6k / 6–8k / 8–10k` flat within `0.4 fps`). The single `69.6 ms` frame at `02:44:36–37` coincided with a one-time uncached mesh PSO compile (`9aff566ca0fa7c98` / `ade80bd3184e52df`) and a 10-source decoration bake burst (`frame=21214..21224`), unrelated to `image_fence` or RADV image wait. Live existing-save-load check remains for manual play confirmation.
